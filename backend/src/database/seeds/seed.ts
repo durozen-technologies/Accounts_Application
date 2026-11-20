@@ -1,3 +1,4 @@
+
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import * as dotenv from 'dotenv';
@@ -14,6 +15,7 @@ import { Customer } from '../../modules/customers/entities/customer.entity';
 import { Vendor } from '../../modules/vendors/entities/vendor.entity';
 import { Invoice } from '../../modules/invoices/entities/invoice.entity';
 import { InvoiceItem } from '../../modules/invoices/entities/invoice-item.entity';
+import { CreditNote } from '../../modules/invoices/entities/credit-note.entity';
 import { CustomerPayment } from '../../modules/receivables/entities/customer-payment.entity';
 import { PaymentAllocation } from '../../modules/receivables/entities/payment-allocation.entity';
 import { VendorBill } from '../../modules/vendor-bills/entities/vendor-bill.entity';
@@ -49,7 +51,7 @@ const dataSource = new DataSource({
   port: Number(process.env.DB_PORT) || 5432,
   username: process.env.DB_USER || 'postgres',
   password: process.env.DB_PASSWORD || 'user',
-  database: process.env.DB_NAME || 'durozen_accounts',
+  database: process.env.DB_NAME || 'accounts_software_db',
   entities: [
     User,
     CompanySettings,
@@ -61,6 +63,7 @@ const dataSource = new DataSource({
     Vendor,
     Invoice,
     InvoiceItem,
+    CreditNote,
     CustomerPayment,
     PaymentAllocation,
     VendorBill,
@@ -247,6 +250,7 @@ async function runSeed() {
     { tax_name: 'SGST 9%', rate: 9, tax_type: TaxType.SGST },
     { tax_name: 'GST 28%', rate: 28, tax_type: TaxType.IGST },
   ];
+
   for (const r of defaultRates) {
     const existing = await taxRepo.findOne({ where: { tax_name: r.tax_name } });
     if (!existing) {
@@ -277,6 +281,7 @@ async function runSeed() {
     { name: 'Training', code: '5600' },
     { name: 'Miscellaneous', code: '5600' },
   ];
+
   for (const c of categories) {
     const existing = await expCatRepo.findOne({ where: { name: c.name } });
     if (!existing) {

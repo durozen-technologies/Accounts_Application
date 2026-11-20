@@ -43,7 +43,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
         port: configService.get<number>('DB_PORT', 5432),
         username: configService.get<string>('DB_USER', 'postgres'),
         password: configService.get<string>('DB_PASSWORD', 'postgres'),
-        database: configService.get<string>('DB_NAME', 'durozen_accounts'),
+        database: configService.get<string>('DB_NAME', 'Account_db'),
         autoLoadEntities: true,
         synchronize: true, // Auto schema sync in development
         logging: false,
