@@ -1,5 +1,5 @@
 'use client';
-
+import type { LucideIcon } from 'lucide-react';
 import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
@@ -27,7 +27,7 @@ import { useAuthStore } from '../store/auth.store';
 interface NavItem {
   name: string;
   href: string;
-  icon: any;
+  icon: LucideIcon;
 }
 
 const navItems: NavItem[] = [
@@ -35,7 +35,7 @@ const navItems: NavItem[] = [
   { name: 'Customers', href: '/customers', icon: UserCheck },
   { name: 'Sales & Invoices', href: '/invoices', icon: FileText },
   { name: 'Receivables', href: '/receivables', icon: ArrowDownToLine },
-  { name: 'Purchases (Bills)', href: '/vendor-bills', icon: ShoppingCart },
+  { name: 'Purchases (Bills active)', href: '/vendor-bills', icon: ShoppingCart },
   { name: 'Vendors', href: '/vendors', icon: Building2 },
   { name: 'Payables', href: '/payables', icon: ArrowUpFromLine },
   { name: 'Expenses', href: '/expenses', icon: Receipt },
