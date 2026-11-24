@@ -27,35 +27,39 @@ export default function Header({
   };
 
   return (
-    <header className="h-16 border-b border-[#e8edf3] bg-white/90 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-20">
-      <div>
+    <header className="min-h-16 py-3 border-b border-[#e8edf3] bg-white/95 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-20 gap-4">
+      <div className="min-w-0 flex-1">
         {eyebrow && (
-          <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5] mb-0.5">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5] mb-0.5 truncate">
             {eyebrow}
           </p>
         )}
-        <h1 className="text-lg font-bold text-[#17223a] tracking-tight">
+        <h1 className="text-base sm:text-lg font-bold text-[#17223a] tracking-tight truncate">
           {title || 'Financial Management Dashboard'}
         </h1>
-        {subtitle && <p className="text-xs text-[#758195] font-normal">{subtitle}</p>}
+        {subtitle && (
+          <p className="text-xs text-[#758195] font-normal line-clamp-1 sm:line-clamp-none mt-0.5">
+            {subtitle}
+          </p>
+        )}
       </div>
 
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2.5 shrink-0 ml-auto">
         {/* Financial Year Badge */}
-        <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#edf6f4] border border-[#c8ddfb] text-[#173e48] text-xs font-semibold">
-          <Calendar className="h-3.5 w-3.5 text-[#173e48]" />
+        <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#edf6f4] border border-[#c8ddfb] text-[#173e48] text-xs font-semibold whitespace-nowrap shrink-0">
+          <Calendar className="h-3.5 w-3.5 text-[#173e48] shrink-0" />
           <span>FY 2026-27</span>
-          <span className="h-1.5 w-1.5 rounded-full bg-[#1b9e76] animate-pulse"></span>
+          <span className="h-1.5 w-1.5 rounded-full bg-[#1b9e76] animate-pulse shrink-0"></span>
         </div>
 
         {/* Currency & Timezone */}
-        <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] text-[11px] font-medium">
-          <Clock className="h-3 w-3 text-[#8993a5]" />
+        <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] text-[11px] font-medium whitespace-nowrap shrink-0">
+          <Clock className="h-3 w-3 text-[#8993a5] shrink-0" />
           <span>INR (₹) • Asia/Kolkata</span>
         </div>
 
         {/* Role Quick Switcher */}
-        <div className="flex items-center bg-[#f6f8fb] p-1 rounded-lg border border-[#e8edf3]">
+        <div className="flex items-center bg-[#f6f8fb] p-1 rounded-lg border border-[#e8edf3] shrink-0 whitespace-nowrap">
           <button
             onClick={() => switchRole('CEO')}
             className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all ${
@@ -80,7 +84,7 @@ export default function Header({
 
         {/* Notifications Icon */}
         <button
-          className="relative p-2 text-[#758195] hover:text-[#17223a] rounded-lg hover:bg-[#f6f8fb] transition-colors"
+          className="relative p-2 text-[#758195] hover:text-[#17223a] rounded-lg hover:bg-[#f6f8fb] transition-colors shrink-0"
           title="Notifications"
         >
           <Bell className="h-4 w-4" />

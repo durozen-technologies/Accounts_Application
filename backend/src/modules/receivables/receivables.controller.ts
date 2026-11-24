@@ -4,12 +4,23 @@ import {
   Post,
   Param,
   Body,
+  Query,
   UseGuards,
+  Headers,
+  Res,
 } from '@nestjs/common';
-import { ReceivablesService, CreateReceiptDto } from './receivables.service';
+import type { Response } from 'express';
+import {
+  ReceivablesService,
+  CreateReceiptDto,
+  AllocateAdvanceDto,
+  ReverseReceiptDto,
+} from './receivables.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('receipts')
@@ -17,13 +28,8 @@ export class ReceivablesController {
   constructor(private readonly receivablesService: ReceivablesService) {}
 
   @Get()
-  findAll() {
-    return this.receivablesService.findAll();
-  }
-
-  @Post()
-  createReceipt(@Body() dto: CreateReceiptDto, @CurrentUser() user: any) {
-    return this.receivablesService.createReceipt(dto, user.id);
+  findAll(@Query('customer_id') customerId?: string) {
+    return this.receivablesService.findAll(customerId);
   }
 
   @Get('ageing')
@@ -31,8 +37,60 @@ export class ReceivablesController {
     return this.receivablesService.getAgeingReport();
   }
 
+  @Get('outstanding-invoices')
+  getOutstandingInvoices(@Query('customer_id') customerId?: string) {
+    return this.receivablesService.getOutstandingInvoices(customerId);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.receivablesService.findById(id);
+  }
+
+  @Post()
+  createReceipt(
+    @Body() dto: CreateReceiptDto,
+    @CurrentUser() user: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    return this.receivablesService.createReceipt(dto, user.id, idempotencyKey);
+  }
+
+  @Get(':id/pdf')
+  async downloadPdf(
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const pdf = await this.receivablesService.generateReceiptPdf(id);
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${pdf.filename}"`,
+      'Content-Length': pdf.buffer.length,
+    });
+    res.end(pdf.buffer);
+  }
+
+  @Post(':id/allocate')
+  allocateAdvance(
+    @Param('id') id: string,
+    @Body() dto: AllocateAdvanceDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.receivablesService.allocateAdvance(id, dto, user.id);
+  }
+
+  @Get(':id/history')
+  getHistory(@Param('id') id: string) {
+    return this.receivablesService.getReceiptHistory(id);
+  }
+
+  @Post(':id/reverse')
+  @Roles(Role.CEO)
+  reverseReceipt(
+    @Param('id') id: string,
+    @Body() dto: ReverseReceiptDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.receivablesService.reverseReceipt(id, dto, user.id);
   }
 }

@@ -8,6 +8,8 @@ import { ReceivablesService } from './receivables.service';
 import { ReceivablesController } from './receivables.controller';
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
+import { AuditModule } from '../audit/audit.module';
+import { Customer } from '../customers/entities/customer.entity';
 
 @Module({
   imports: [
@@ -16,9 +18,11 @@ import { CompanyModule } from '../company/company.module';
       PaymentAllocation,
       Invoice,
       CashBankAccount,
+      Customer,
     ]),
     AccountingModule,
     CompanyModule,
+    AuditModule,
   ],
   controllers: [ReceivablesController],
   providers: [ReceivablesService],
