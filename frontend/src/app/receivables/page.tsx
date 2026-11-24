@@ -1057,32 +1057,35 @@ export default function ReceivablesPage() {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <div className="flex items-center justify-center gap-1.5">
+                            <div className="flex items-center justify-center gap-1.5 flex-wrap">
                               {/* View Voucher */}
                               <button
                                 onClick={() => openVoucherModal(r)}
                                 title="View & Print Payment Voucher"
-                                className="p-1 rounded-md text-[#758195] hover:text-[#17223a] hover:bg-[#edf6f4]"
+                                className="px-2.5 py-1 rounded-md bg-[#f6f8fb] hover:bg-[#edf6f4] text-[#17223a] border border-[#d5e0dd] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
                               >
-                                <Eye className="h-4 w-4" />
+                                <Eye className="h-3 w-3 text-[#758195]" />
+                                <span>View Voucher</span>
                               </button>
 
                               {/* Requirement 6: View Complete History & Audit */}
                               <button
                                 onClick={() => openReceiptHistoryModal(r)}
                                 title="Complete Receipt History & Audit Timeline"
-                                className="p-1 rounded-md text-[#173e48] hover:bg-[#edf6f4]"
+                                className="px-2.5 py-1 rounded-md bg-[#eef4ff] hover:bg-[#dce9fe] text-[#2769d7] border border-[#bed8fd] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
                               >
-                                <History className="h-4 w-4" />
+                                <History className="h-3 w-3 text-[#2769d7]" />
+                                <span>History</span>
                               </button>
 
                               {r.status === 'POSTED' && Number(r.unallocated_amount) > 0 && (
                                 <button
                                   onClick={() => openAdvanceAllocationModal(r)}
                                   title="Allocate unallocated advance to invoice"
-                                  className="p-1 rounded-md text-[#2769d7] hover:bg-[#e9f1ff]"
+                                  className="px-2.5 py-1 rounded-md bg-[#edf6f4] hover:bg-[#d0ece7] text-[#173e48] border border-[#9dd4c9] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
                                 >
-                                  <ArrowRight className="h-4 w-4" />
+                                  <ArrowRight className="h-3 w-3 text-[#173e48]" />
+                                  <span>Allocate</span>
                                 </button>
                               )}
 
@@ -1090,10 +1093,11 @@ export default function ReceivablesPage() {
                               {r.status === 'POSTED' && (
                                 <button
                                   onClick={() => openReverseModal(r)}
-                                  title="Reverse receipt"
-                                  className="p-1 rounded-md text-[#d75a67] hover:bg-[#feecef]"
+                                  title="Reverse receipt through authorized reversal entry"
+                                  className="px-2.5 py-1 rounded-md bg-[#feecef] hover:bg-[#fbd2d7] text-[#d75a67] border border-[#f5c6cb] text-[11px] font-bold inline-flex items-center gap-1 shadow-2xs transition-colors"
                                 >
-                                  <RotateCcw className="h-4 w-4" />
+                                  <RotateCcw className="h-3 w-3 text-[#d75a67]" />
+                                  <span>Reverse Receipt</span>
                                 </button>
                               )}
                             </div>
