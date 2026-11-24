@@ -1,3 +1,4 @@
+
 import { Entity, Column } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { Role } from '../../../shared/enums/role.enum';
@@ -22,4 +23,16 @@ export class User extends BaseEntity {
 
   @Column({ type: 'timestamp', nullable: true })
   last_login_at: Date | null;
+
+  // Used to invalidate previously issued JWT tokens
+  @Column({ type: 'integer', default: 0 })
+  token_version: number;
+
+  // Number of consecutive failed login attempts
+  // @Column({ type: 'integer', default: 0 })
+  // failed_login_attempts: number;
+
+  // Account login lockout expiration time
+  // @Column({ type: 'timestamp', nullable: true })
+  // lockout_until: Date | null;
 }

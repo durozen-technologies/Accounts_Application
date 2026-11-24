@@ -1,15 +1,30 @@
-import { Controller, Get, Put, Post, Body, UseGuards } from '@nestjs/common';
+
+import {
+  Controller,
+  Get,
+  Put,
+  Post,
+  Body,
+  UseGuards,
+  Req,
+} from '@nestjs/common';
+
 import { CompanyService } from './company.service';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
+
 import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('company')
 export class CompanyController {
-  constructor(private readonly companyService: CompanyService) {}
+  constructor(
+    private readonly companyService: CompanyService,
+  ) {}
 
+  // Company Settings
   @Get('settings')
   getSettings() {
     return this.companyService.getSettings();
@@ -17,10 +32,18 @@ export class CompanyController {
 
   @Put('settings')
   @Roles(Role.CEO)
-  updateSettings(@Body() data: any) {
-    return this.companyService.updateSettings(data);
+  updateSettings(
+    @Body() data: any,
+    @Req() req: any,
+  ) {
+    return this.companyService.updateSettings(
+      data,
+      req.user.id,
+      req.ip,
+    );
   }
 
+  // Financial Years
   @Get('financial-years')
   getFinancialYears() {
     return this.companyService.getFinancialYears();
@@ -33,7 +56,14 @@ export class CompanyController {
 
   @Post('financial-years')
   @Roles(Role.CEO)
-  createFinancialYear(@Body() data: any) {
-    return this.companyService.createFinancialYear(data);
+  createFinancialYear(
+    @Body() data: any,
+    @Req() req: any,
+  ) {
+    return this.companyService.createFinancialYear(
+      data,
+      req.user.id,
+      req.ip,
+    );
   }
 }

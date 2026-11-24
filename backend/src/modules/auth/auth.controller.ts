@@ -1,3 +1,4 @@
+
 import {
   Controller,
   Post,
@@ -9,80 +10,272 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+
 import { Request, Response } from 'express';
+import { randomBytes } from 'crypto';
+import { ConfigService } from '@nestjs/config';
+
 import { AuthService } from './auth.service';
 import { LocalAuthGuard } from './guards/local-auth.guard';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
-import { CurrentUser } from './decorators/current-user.decorator';
+import { CurrentUser } from '../../shared/decorators/current-user.decorator';
+//import { CurrentUser } from '../../shared/decorators/current-user.decorator';
+
 import { LoginDto } from './dto/login.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
+
+import { AuditService } from '../audit/audit.service';
+
+import {
+  Throttle,
+} from '@nestjs/throttler';
+
+import { CustomThrottlerGuard } from '../../shared/guards/custom-throttler.guard';
+
+type AuthenticatedSessionUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  sid: string;
+};
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly configService: ConfigService,
+    private readonly auditService: AuditService,
+  ) {}
 
-  @UseGuards(LocalAuthGuard)
+  // Maximum session lifetime in seconds
+  private getSessionExpirySeconds(): number {
+    const configuredExpiry = Number(
+      this.configService.get<string>(
+        'SESSION_MAX_AGE_SECONDS',
+      ) ?? 28800,
+    );
+
+    if (
+      !Number.isSafeInteger(configuredExpiry) ||
+      configuredExpiry <= 0
+    ) {
+      return 28800;
+    }
+
+    return configuredExpiry;
+  }
+
+  // Access token cookie options
+  private getCookieOptions() {
+    return {
+      httpOnly: true,
+      secure: this.configService.get<string>('NODE_ENV') === 'production',
+      sameSite: 'lax' as const,
+      maxAge: this.getSessionExpirySeconds() * 1000,
+      path: '/',
+    };
+  }
+
+  // CSRF cookie options
+  private getCsrfCookieOptions() {
+    return {
+      httpOnly: false,
+      secure: this.configService.get<string>('NODE_ENV') === 'production',
+      sameSite: 'lax' as const,
+      maxAge: this.getSessionExpirySeconds() * 1000,
+      path: '/',
+    };
+  }
+
+  // Get client IP address
+  private getIpAddress(req: Request): string | undefined {
+    return req.ip;
+  }
+
+  // Generate CSRF token
+  @Get('csrf')
+  getCsrfToken(@Res({ passthrough: true }) res: Response) {
+    const csrfToken = randomBytes(32).toString('hex');
+
+    res.cookie(
+      'csrf_token',
+      csrfToken,
+      this.getCsrfCookieOptions(),
+    );
+
+    return {
+      success: true,
+      csrfToken,
+    };
+  }
+
+  // Login
   @Post('login')
+  @UseGuards(CustomThrottlerGuard, LocalAuthGuard)
+  @Throttle({
+    default: {
+      limit: 5,
+      ttl: 60000,
+    },
+  })
   @HttpCode(HttpStatus.OK)
   async login(
     @Body() loginDto: LoginDto,
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const result = await this.authService.login(req.user as any);
+    const result = await this.authService.login(
+      req.user as any,
+      this.getIpAddress(req),
+    );
 
-    // Set HTTP-only cookie
-    res.cookie('access_token', result.access_token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 24 * 60 * 60 * 1000, // 24 hours
-      path: '/',
-    });
+    res.cookie(
+      'access_token',
+      result.access_token,
+      this.getCookieOptions(),
+    );
 
     return {
-      message: 'Login successful',
-      access_token: result.access_token,
+      success: true,
       user: result.user,
     };
   }
 
+  // Logout and revoke current database session
   @Post('logout')
-  @HttpCode(HttpStatus.OK)
-  async logout(@Res({ passthrough: true }) res: Response) {
-    res.clearCookie('access_token', {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-    });
-    return { message: 'Logged out successfully' };
-  }
-
   @UseGuards(JwtAuthGuard)
-  @Get('me')
-  async getProfile(@CurrentUser() user: any) {
-    return user;
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  async refresh(
-    @CurrentUser() user: any,
+  async logout(
+    @CurrentUser() user: AuthenticatedSessionUser,
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const result = await this.authService.refresh(user);
-    res.cookie('access_token', result.access_token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 24 * 60 * 60 * 1000,
-      path: '/',
+    await this.authService.revokeSession(
+      user.id,
+      user.sid,
+    );
+
+    await this.auditService.log({
+      user_id: user.id,
+      action: 'LOGOUT',
+      entity_type: 'AUTH',
+      entity_id: user.id,
+      ip_address: this.getIpAddress(req),
+      new_values: {
+        message: 'User logged out successfully',
+      },
     });
+
+    const cookieOptions = this.getCookieOptions();
+    const csrfCookieOptions = this.getCsrfCookieOptions();
+
+    res.clearCookie('access_token', {
+      httpOnly: cookieOptions.httpOnly,
+      secure: cookieOptions.secure,
+      sameSite: cookieOptions.sameSite,
+      path: cookieOptions.path,
+    });
+
+    res.clearCookie('csrf_token', {
+      httpOnly: csrfCookieOptions.httpOnly,
+      secure: csrfCookieOptions.secure,
+      sameSite: csrfCookieOptions.sameSite,
+      path: csrfCookieOptions.path,
+    });
+
     return {
-      message: 'Token refreshed successfully',
-      access_token: result.access_token,
+      success: true,
+      message: 'Logged out successfully',
+    };
+  }
+
+  // Get current authenticated user
+  @Get('me')
+  @UseGuards(JwtAuthGuard)
+  async getCurrentUser(
+    @CurrentUser() user: AuthenticatedSessionUser,
+  ) {
+    return {
+      success: true,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+      },
+    };
+  }
+
+  // Refresh current session token
+  @Post('refresh')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async refresh(
+    @CurrentUser() user: AuthenticatedSessionUser,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.authService.refresh(
+      {
+        id: user.id,
+        sid: user.sid,
+      },
+      this.getIpAddress(req),
+    );
+
+    res.cookie(
+      'access_token',
+      result.access_token,
+      this.getCookieOptions(),
+    );
+
+    return {
+      success: true,
       user: result.user,
+    };
+  }
+
+  // Record authenticated user activity
+  @Post('activity')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  recordActivity() {
+    return {
+      success: true,
+      message: 'Session activity recorded',
+    };
+  }
+
+  // Change password and invalidate previous sessions
+  @Post('change-password')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async changePassword(
+    @CurrentUser() user: AuthenticatedSessionUser,
+    @Body() changePasswordDto: ChangePasswordDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await this.authService.changePassword(
+      user.id,
+      changePasswordDto.currentPassword,
+      changePasswordDto.newPassword,
+      this.getIpAddress(req),
+    );
+
+    const cookieOptions = this.getCookieOptions();
+
+    res.clearCookie('access_token', {
+      httpOnly: cookieOptions.httpOnly,
+      secure: cookieOptions.secure,
+      sameSite: cookieOptions.sameSite,
+      path: cookieOptions.path,
+    });
+
+    return {
+      success: true,
+      message: 'Password changed successfully. Please log in again.',
     };
   }
 }

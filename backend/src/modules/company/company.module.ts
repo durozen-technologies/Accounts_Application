@@ -1,12 +1,23 @@
+
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+
 import { CompanySettings } from './entities/company-settings.entity';
 import { FinancialYear } from './entities/financial-year.entity';
+
 import { CompanyService } from './company.service';
 import { CompanyController } from './company.controller';
 
+import { AuditModule } from '../audit/audit.module';
+
 @Module({
-  imports: [TypeOrmModule.forFeature([CompanySettings, FinancialYear])],
+  imports: [
+    TypeOrmModule.forFeature([
+      CompanySettings,
+      FinancialYear,
+    ]),
+    AuditModule,
+  ],
   controllers: [CompanyController],
   providers: [CompanyService],
   exports: [CompanyService],

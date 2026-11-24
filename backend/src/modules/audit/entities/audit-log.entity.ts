@@ -1,4 +1,14 @@
-import { Entity, Column, PrimaryColumn, CreateDateColumn, BeforeInsert, ManyToOne, JoinColumn } from 'typeorm';
+
+import {
+  Entity,
+  Column,
+  PrimaryColumn,
+  CreateDateColumn,
+  BeforeInsert,
+  ManyToOne,
+  JoinColumn,
+} from 'typeorm';
+
 import { generateUUID7 } from '../../../shared/utils/uuid.util';
 import { User } from '../../users/entities/user.entity';
 
@@ -7,8 +17,10 @@ export class AuditLog {
   @PrimaryColumn('uuid')
   id: string;
 
-  @Column({ type: 'uuid' })
-  user_id: string;
+  // Nullable because failed login attempts
+  // may not belong to an existing user.
+  @Column({ type: 'uuid', nullable: true })
+  user_id: string | null;
 
   @Column()
   action: string;
@@ -25,15 +37,15 @@ export class AuditLog {
   @Column({ type: 'jsonb', nullable: true })
   new_values: any;
 
-  @Column({ nullable: true })
-  ip_address: string;
+  @Column({ type: 'varchar', nullable: true })
+  ip_address: string | null;
 
   @CreateDateColumn({ name: 'created_at' })
   created_at: Date;
 
-  @ManyToOne(() => User)
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
   @JoinColumn({ name: 'user_id' })
-  user: User;
+  user: User | null;
 
   @BeforeInsert()
   generateId() {

@@ -1,5 +1,9 @@
+
 import type { Metadata } from 'next';
 import { Montserrat } from 'next/font/google';
+
+import SessionActivityMonitor from '../components/SessionActivityMonitor';
+
 import './globals.css';
 
 const montserrat = Montserrat({
@@ -11,7 +15,8 @@ const montserrat = Montserrat({
 
 export const metadata: Metadata = {
   title: 'DUROZEN ACCOUNTS — Financial & Accounting Management',
-  description: 'Enterprise Double-Entry Bookkeeping & Indian GST Financial Control System for Durozen Technologies Pvt. Ltd.',
+  description:
+    'Enterprise Double-Entry Bookkeeping & Indian GST Financial Control System for Durozen Technologies Pvt. Ltd.',
 };
 
 export default function RootLayout({
@@ -22,6 +27,8 @@ export default function RootLayout({
   return (
     <html lang="en" className={`${montserrat.variable} h-full`}>
       <body className="min-h-full font-sans antialiased bg-[#f6f8fb] text-[#17223a] selection:bg-[#2769d7] selection:text-white">
+        <SessionActivityMonitor />
+
         {children}
       </body>
     </html>

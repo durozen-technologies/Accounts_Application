@@ -1,0 +1,145 @@
+
+'use client';
+
+import { useEffect, useRef } from 'react';
+
+import api from '../lib/api';
+import { useAuthStore } from '../store/auth.store';
+
+const IDLE_TIMEOUT_SECONDS = Number(
+  process.env.NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS ?? 60,
+);
+
+const IDLE_TIMEOUT_MS =
+  (Number.isFinite(IDLE_TIMEOUT_SECONDS) &&
+  IDLE_TIMEOUT_SECONDS > 0
+    ? IDLE_TIMEOUT_SECONDS
+    : 60) * 1000;
+
+const HEARTBEAT_INTERVAL_MS = 15000;
+const CHECK_INTERVAL_MS = 5000;
+
+export default function SessionActivityMonitor() {
+  const user = useAuthStore((state) => state.user);
+
+  // Do not call Date.now() during rendering.
+  const lastActivityRef = useRef(0);
+  const lastHeartbeatRef = useRef(0);
+  const loggingOutRef = useRef(false);
+
+  useEffect(() => {
+    // Initialize timestamps after the component mounts.
+    const now = Date.now();
+
+    lastActivityRef.current = now;
+    lastHeartbeatRef.current = now;
+
+    // Restore authentication state after a browser refresh.
+    void useAuthStore.getState().checkAuth();
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      return;
+    }
+
+    // Reset timestamps when an authenticated user becomes available.
+    const now = Date.now();
+
+    lastActivityRef.current = now;
+    lastHeartbeatRef.current = now;
+    loggingOutRef.current = false;
+
+    const recordActivity = () => {
+      lastActivityRef.current = Date.now();
+    };
+
+    const logoutForInactivity = async () => {
+      if (loggingOutRef.current) {
+        return;
+      }
+
+      loggingOutRef.current = true;
+
+      try {
+        await api.post('/auth/logout');
+      } catch {
+        // The server may already have expired the session.
+      } finally {
+        useAuthStore.getState().setUser(null);
+
+        window.location.replace('/login?session=expired');
+      }
+    };
+
+    const heartbeat = async () => {
+      try {
+        await api.post('/auth/activity');
+        lastHeartbeatRef.current = Date.now();
+      } catch (error: any) {
+        if (error?.response?.status === 401) {
+          useAuthStore.getState().setUser(null);
+
+          window.location.replace('/login?session=expired');
+        }
+      }
+    };
+
+    const checkActivity = () => {
+      const currentTime = Date.now();
+
+      const inactiveDuration =
+        currentTime - lastActivityRef.current;
+
+      // End the session after the configured idle period.
+      if (inactiveDuration >= IDLE_TIMEOUT_MS) {
+        void logoutForInactivity();
+        return;
+      }
+
+      // Send heartbeat only when the user has been active.
+      const activitySinceHeartbeat =
+        lastActivityRef.current >
+        lastHeartbeatRef.current;
+
+      if (
+        activitySinceHeartbeat &&
+        currentTime - lastHeartbeatRef.current >=
+          HEARTBEAT_INTERVAL_MS
+      ) {
+        void heartbeat();
+      }
+    };
+
+    const activityEvents = [
+      'mousemove',
+      'mousedown',
+      'click',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'pointerdown',
+    ] as const;
+
+    activityEvents.forEach((eventName) => {
+      window.addEventListener(eventName, recordActivity, {
+        passive: true,
+      });
+    });
+
+    const intervalId = window.setInterval(
+      checkActivity,
+      CHECK_INTERVAL_MS,
+    );
+
+    return () => {
+      activityEvents.forEach((eventName) => {
+        window.removeEventListener(eventName, recordActivity);
+      });
+
+      window.clearInterval(intervalId);
+    };
+  }, [user]);
+
+  return null;
+}

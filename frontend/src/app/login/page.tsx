@@ -1,42 +1,172 @@
+
 'use client';
 
-import React, { useState } from 'react';
-import { useRouter } from 'next/navigation';
+import React, { useEffect, useRef, useState, Suspense } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '../../store/auth.store';
-import { ShieldCheck, Lock, Mail, ArrowRight } from 'lucide-react';
 
-export default function LoginPage() {
+import {
+  Lock,
+  Mail,
+  ArrowRight,
+  ShieldCheck,
+} from 'lucide-react';
+
+function LoginForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { login } = useAuthStore();
-  const [email, setEmail] = useState('admin@durozen.com');
-  const [password, setPassword] = useState('Admin@123');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError('');
-    const res = await login(email, password);
-    setLoading(false);
-    if (res.success) {
-      router.push('/');
-    } else {
-      setError(res.error || 'Invalid credentials');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const [error, setError] = useState('');
+  const [throttleError, setThrottleError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
+
+  const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Display session expiration message
+  useEffect(() => {
+    if (searchParams.get('session') === 'expired') {
+      setError('Your session has expired. Please log in again.');
     }
+  }, [searchParams]);
+
+  useEffect(() => {
+    return () => {
+      if (errorTimer.current) clearTimeout(errorTimer.current);
+      if (successTimer.current) clearTimeout(successTimer.current);
+    };
+  }, []);
+
+  const showThrottleError = (message: string) => {
+    setThrottleError(message);
+
+    if (errorTimer.current) {
+      clearTimeout(errorTimer.current);
+    }
+
+    errorTimer.current = setTimeout(() => {
+      setThrottleError('');
+    }, 3000);
   };
 
-  const quickLogin = async (eUser: string, ePass: string) => {
-    setEmail(eUser);
-    setPassword(ePass);
-    setLoading(true);
+  const showSuccess = () => {
+    setSuccessMessage('Login successful.');
+
+    if (successTimer.current) {
+      clearTimeout(successTimer.current);
+    }
+
+    successTimer.current = setTimeout(() => {
+      router.replace('/');
+    }, 1000);
+  };
+
+  // Handle login errors
+  const handleLoginError = (message: string) => {
+    const normalizedMessage = message.toLowerCase();
+
+    // Login throttling
+    if (
+      normalizedMessage.includes('429') ||
+      normalizedMessage.includes('throttlerexception') ||
+      normalizedMessage.includes('too many requests') ||
+      normalizedMessage.includes('too many login attempts')
+    ) {
+      showThrottleError(
+        'Too many login attempts. Please wait 60 seconds before trying again.',
+      );
+      return;
+    }
+
+    // Deactivated accountant account
+    if (
+      normalizedMessage.includes('deactivated') ||
+      normalizedMessage.includes('account is inactive')
+    ) {
+      setError(
+        'Your account is deactivated. Please contact the administrator.',
+      );
+      return;
+    }
+
+    // Other authentication errors
+    setError('Invalid email address or password.');
+  };
+
+  const handleSubmit = async (
+    e: React.FormEvent<HTMLFormElement>,
+  ) => {
+    e.preventDefault();
+
     setError('');
-    const res = await login(eUser, ePass);
-    setLoading(false);
-    if (res.success) {
-      router.push('/');
-    } else {
-      setError(res.error || 'Login failed');
+    setThrottleError('');
+    setSuccessMessage('');
+
+    if (errorTimer.current) clearTimeout(errorTimer.current);
+    if (successTimer.current) clearTimeout(successTimer.current);
+
+    const trimmedEmail = email.trim();
+
+    // Email validation
+    if (
+      !trimmedEmail ||
+      !password ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)
+    ) {
+      setError('Invalid email address or password.');
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const result = await login(trimmedEmail, password);
+
+      if (result.success) {
+        showSuccess();
+      } else {
+        handleLoginError(result.error || 'Invalid credentials');
+      }
+    } catch (err: unknown) {
+      const error = err as {
+        response?: {
+          status?: number;
+          data?: {
+            message?: string | string[];
+            error?: {
+              message?: string | string[];
+            };
+          };
+        };
+        message?: string;
+      };
+
+      const status = error?.response?.status;
+
+      const backendMessage =
+        error?.response?.data?.error?.message ||
+        error?.response?.data?.message ||
+        error?.message ||
+        'Login failed';
+
+      const message = Array.isArray(backendMessage)
+        ? backendMessage.join(' ')
+        : backendMessage;
+
+      if (status === 429) {
+        showThrottleError(
+          'Too many login attempts. Please wait 60 seconds before trying again.',
+        );
+      } else {
+        handleLoginError(message);
+      }
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -45,108 +175,159 @@ export default function LoginPage() {
       className="min-h-screen flex items-center justify-center p-4 relative"
       style={{
         backgroundColor: '#174955',
-        backgroundImage: 'repeating-linear-gradient(135deg, rgba(255,255,255,0.04) 0, rgba(255,255,255,0.04) 1px, transparent 1px, transparent 16px)',
+        backgroundImage:
+          'repeating-linear-gradient(135deg, rgba(255,255,255,0.04) 0, rgba(255,255,255,0.04) 1px, transparent 1px, transparent 16px)',
       }}
     >
-      <div className="max-w-md w-full bg-white rounded-2xl border border-[#d5e0dd] p-8 shadow-2xl relative z-10 text-[#203a3f]">
+      <div className="max-w-sm w-full bg-white rounded-2xl border border-[#d5e0dd] p-5 sm:p-7 shadow-2xl relative z-10 text-[#203a3f]">
+
         {/* Brand Header */}
-        <div className="text-center space-y-1.5 mb-6">
-          <div className="h-12 w-12 rounded-xl bg-[#d5ad78] text-[#3d3022] mx-auto flex items-center justify-center font-black text-xl shadow-md">
+        <div className="text-center space-y-1.5 mb-3">
+          <div className="h-10 w-10 rounded-xl bg-[#d5ad78] text-[#3d3022] mx-auto flex items-center justify-center font-black text-lg shadow-md">
             D
           </div>
-          <div className="text-lg font-extrabold tracking-tight text-[#174955] flex items-center justify-center gap-1.5 pt-2">
+
+          <div className="text-sm font-extrabold tracking-tight text-[#174955] flex items-center justify-center gap-1.5 pt-1">
             DUROZEN
+
             <span className="text-xs text-[#648084] font-bold border-l border-[#bdcbca] pl-2">
               ACCOUNTS
             </span>
           </div>
-          <p className="eyebrow text-[10px] text-[#8993a5] tracking-widest uppercase">
+
+          <p className="text-[10px] text-[#8993a5] tracking-widest uppercase">
             FINANCIAL OPERATIONS & LEDGER
           </p>
+
           <p className="text-xs text-[#768689]">
             Sign in to your financial control workspace.
           </p>
         </div>
 
-        {error && (
-          <div className="p-3 mb-4 rounded-lg bg-[#feecef] border border-[#d75a67]/30 text-[#d75a67] text-xs text-center font-medium">
-            {error}
-          </div>
-        )}
+        {/* Reserved Message Space */}
+        <div
+          className="h-8 flex items-center justify-center mb-2"
+          aria-live="polite"
+        >
+          {successMessage ? (
+            <p className="text-xs text-[#16845b] font-semibold text-center">
+              {successMessage}
+            </p>
+          ) : error ? (
+            <p
+              role="alert"
+              className="text-xs text-[#d75a67] font-semibold text-center"
+            >
+              {error}
+            </p>
+          ) : null}
+        </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        {/* Login Form */}
+        <form
+          onSubmit={handleSubmit}
+          noValidate
+          className="space-y-3"
+        >
+          {/* Email */}
           <div>
-            <label className="block text-xs font-bold text-[#52676b] mb-1.5">
+            <label
+              htmlFor="email"
+              className="block text-xs font-bold text-[#52676b] mb-1"
+            >
               Email address
             </label>
+
             <div className="relative">
-              <Mail className="absolute left-3.5 top-3 h-4 w-4 text-[#8993a5]" />
+              <Mail className="absolute left-3 top-2.5 h-3.5 w-3.5 text-[#8993a5]" />
+
               <input
+                id="email"
                 type="email"
                 required
+                autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
+                placeholder="Enter your email"
+                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
               />
             </div>
           </div>
 
+          {/* Password */}
           <div>
-            <label className="block text-xs font-bold text-[#52676b] mb-1.5">
+            <label
+              htmlFor="password"
+              className="block text-xs font-bold text-[#52676b] mb-1"
+            >
               Password
             </label>
+
             <div className="relative">
-              <Lock className="absolute left-3.5 top-3 h-4 w-4 text-[#8993a5]" />
+              <Lock className="absolute left-3 top-2.5 h-3.5 w-3.5 text-[#8993a5]" />
+
               <input
+                id="password"
                 type="password"
                 required
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
+                placeholder="Enter your password"
+                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
               />
             </div>
           </div>
 
+          {/* Submit */}
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2.5 px-4 bg-[#287c78] hover:bg-[#206562] text-white rounded-lg text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 mt-2"
+            className="w-full h-8 px-4 bg-[#287c78] hover:bg-[#206562] disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 mt-2"
           >
             {loading ? 'Authenticating...' : 'Sign In to Accounts'}
-            <ArrowRight className="h-4 w-4" />
+
+            {!loading && (
+              <ArrowRight className="h-3.5 w-3.5" />
+            )}
           </button>
+
+          {/* Reserved Throttle Message Space */}
+          <div
+            className="h-8 flex items-center justify-center"
+            aria-live="polite"
+          >
+            {throttleError && (
+              <p
+                role="alert"
+                className="text-xs text-[#d75a67] font-semibold text-center"
+              >
+                {throttleError}
+              </p>
+            )}
+          </div>
         </form>
 
-        {/* Quick Login Presets */}
-        <div className="mt-6 pt-5 border-t border-[#e8edf3]">
-          <div className="text-[10px] font-bold text-[#8993a5] uppercase tracking-wider text-center mb-3">
-            Quick One-Click Test Logins
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => quickLogin('admin@durozen.com', 'Admin@123')}
-              className="p-2.5 rounded-lg bg-[#f7faf9] border border-[#d9e5e2] hover:border-[#287c78] text-left transition-colors"
-            >
-              <div className="text-xs font-bold text-[#287c78] flex items-center gap-1">
-                <ShieldCheck className="h-3 w-3" /> CEO Role
-              </div>
-              <div className="text-[10px] text-[#768689] truncate">admin@durozen.com</div>
-            </button>
+        {/* Security Note */}
+        <div className="mt-3 pt-3 border-t border-[#e8edf3]">
+          <div className="flex items-center justify-center gap-2 text-[#768689]">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#287c78]" />
 
-            <button
-              type="button"
-              onClick={() => quickLogin('accountant@durozen.com', 'Accountant@123')}
-              className="p-2.5 rounded-lg bg-[#f7faf9] border border-[#d9e5e2] hover:border-[#1b9e76] text-left transition-colors"
-            >
-              <div className="text-xs font-bold text-[#1b9e76] flex items-center gap-1">
-                <ShieldCheck className="h-3 w-3" /> Accountant
-              </div>
-              <div className="text-[10px] text-[#768689] truncate">accountant@durozen.com</div>
-            </button>
+            <span className="text-[10px]">
+              Secure access to your accounting workspace
+            </span>
           </div>
         </div>
+
       </div>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-[#174955]" />}>
+      <LoginForm />
+    </Suspense>
   );
 }

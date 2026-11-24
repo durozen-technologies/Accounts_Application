@@ -1,8 +1,11 @@
+
 'use client';
+
 import type { LucideIcon } from 'lucide-react';
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+
 import {
   LayoutDashboard,
   FileText,
@@ -21,7 +24,10 @@ import {
   LogOut,
   ShieldCheck,
   ChevronRight,
+  Menu,
+  X,
 } from 'lucide-react';
+
 import { useAuthStore } from '../store/auth.store';
 
 interface NavItem {
@@ -49,91 +55,201 @@ const navItems: NavItem[] = [
 
 export default function Sidebar() {
   const pathname = usePathname();
-  const { user, logout } = useAuthStore();
+
+  const { user, logout, isLoading } = useAuthStore();
+
+  const [isMobileOpen, setIsMobileOpen] = useState(false);
+
+  useEffect(() => {
+    setIsMobileOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!isMobileOpen) return;
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsMobileOpen(false);
+      }
+    };
+
+    document.addEventListener('keydown', handleEscape);
+    document.body.style.overflow = 'hidden';
+
+    return () => {
+      document.removeEventListener('keydown', handleEscape);
+      document.body.style.overflow = '';
+    };
+  }, [isMobileOpen]);
+
+  const handleLogout = async () => {
+    await logout();
+    window.location.href = '/login';
+  };
+
+  // Display role using readable labels.
+  const getRoleLabel = () => {
+    if (user?.role === 'CEO') {
+      return 'CEO Administrator';
+    }
+
+    if (user?.role === 'ACCOUNTANT') {
+      return 'Accountant';
+    }
+
+    return 'Loading...';
+  };
 
   return (
-    <aside className="w-64 bg-[#173e48] text-[#c8d8d8] flex flex-col shrink-0 h-screen sticky top-0 border-r border-[#42636b]/40 z-30 select-none">
-      {/* Brand Header */}
-      <div className="p-4 border-b border-[#42636b]/50 flex items-center gap-3">
-        <div className="h-9 w-9 rounded-lg bg-[#d5ad78] text-[#3d3022] font-black text-lg flex items-center justify-center shrink-0 shadow-sm">
-          D
-        </div>
-        <div className="leading-tight">
-          <div className="font-extrabold text-white tracking-wider text-sm flex items-center gap-1.5">
-            DUROZEN
-            <span className="text-[10px] text-[#c7d7d9] font-bold border-l border-[#668087] pl-1.5">
-              ACCOUNTS
-            </span>
-          </div>
-          <div className="text-[11px] text-[#a9bec0] truncate max-w-[140px] font-medium mt-0.5">
-            Durozen Technologies
-          </div>
-        </div>
-      </div>
+    <>
+      {/* Mobile Menu Button */}
+      <button
+        type="button"
+        onClick={() => setIsMobileOpen(true)}
+        aria-label="Open navigation menu"
+        aria-expanded={isMobileOpen}
+        className="fixed left-3 top-3 z-40 flex h-9 w-9 items-center justify-center rounded-md border border-gray-200 bg-white text-[#173e48] shadow-sm transition-colors hover:bg-gray-100 md:hidden"
+      >
+        <Menu className="h-5 w-5" />
+      </button>
 
-      {/* Main Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        <div className="px-3 pb-2 text-[10px] font-bold text-[#8faab0] uppercase tracking-wider">
-          Financial Management
-        </div>
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const isActive =
-            item.href === '/'
-              ? pathname === '/'
-              : pathname.startsWith(item.href);
+      {/* Mobile Overlay */}
+      {isMobileOpen && (
+        <button
+          type="button"
+          aria-label="Close navigation menu"
+          onClick={() => setIsMobileOpen(false)}
+          className="fixed inset-0 z-40 bg-black/40 md:hidden"
+        />
+      )}
 
-          return (
-            <Link
-              key={item.name}
-              href={item.href}
-              className={`flex items-center gap-3 px-3 py-2 rounded-md text-xs font-medium transition-colors group ${
-                isActive
-                  ? 'bg-[#2a606b] text-white font-semibold shadow-xs'
-                  : 'text-[#c8d8d8] hover:text-white hover:bg-[#28606a]'
-              }`}
-            >
-              <Icon
-                className={`h-4 w-4 shrink-0 transition-colors ${
-                  isActive ? 'text-white' : 'text-[#a9bec0] group-hover:text-white'
-                }`}
-              />
-              <span className="flex-1 truncate">{item.name}</span>
-              {isActive && (
-                <ChevronRight className="h-3.5 w-3.5 text-[#d5ad78]" />
-              )}
-            </Link>
-          );
-        })}
-      </nav>
-
-      {/* User Card in Sidebar */}
-      <div className="p-3 border-t border-[#42636b]/50 bg-[#173e48]">
-        <div className="flex items-center justify-between p-2.5 rounded-lg bg-[#214e58] border border-[#52747a]">
-          <div className="flex items-center gap-2.5 truncate">
-            <div className="h-8 w-8 rounded-lg bg-[#d5ad78] text-[#3d3022] font-black text-xs flex items-center justify-center shrink-0">
-              {user?.name ? user.name.slice(0, 2).toUpperCase() : 'AU'}
+      {/* Sidebar */}
+      <aside
+        className={`
+          fixed left-0 top-0 z-50 flex h-screen w-[min(280px,85vw)] shrink-0
+          flex-col border-r border-[#42636b]/40 bg-[#173e48]
+          text-[#c8d8d8] shadow-xl transition-transform duration-300
+          md:sticky md:z-30 md:h-screen md:w-64 md:translate-x-0
+          md:shadow-none
+          ${isMobileOpen ? 'translate-x-0' : '-translate-x-full'}
+        `}
+      >
+        {/* Brand Header */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#42636b]/50 p-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#d5ad78] text-lg font-black text-[#3d3022] shadow-sm">
+              D
             </div>
-            <div className="truncate">
-              <div className="text-xs font-semibold text-white truncate">
-                {user?.name || 'Authorized User'}
+
+            <div className="min-w-0 leading-tight">
+              <div className="flex items-center gap-1.5 text-sm font-extrabold tracking-wider text-white">
+                DUROZEN
+                <span className="border-l border-[#668087] pl-1.5 text-[10px] font-bold text-[#c7d7d9]">
+                  ACCOUNTS
+                </span>
               </div>
-              <div className="text-[10px] text-[#b8ced0] flex items-center gap-1 font-medium">
-                <ShieldCheck className="h-3 w-3 text-[#d5ad78]" />
-                {user?.role || 'CEO'}
+
+              <div className="mt-0.5 max-w-[140px] truncate text-[11px] font-medium text-[#a9bec0]">
+                Durozen Technologies
               </div>
             </div>
           </div>
+
+          {/* Mobile Close Button */}
           <button
-            onClick={() => logout()}
-            title="Sign out"
-            aria-label="Sign out"
-            className="p-1.5 text-[#c8d8d8] hover:text-white hover:bg-[#28606a] rounded-md transition-colors"
+            type="button"
+            onClick={() => setIsMobileOpen(false)}
+            aria-label="Close navigation menu"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#c8d8d8] transition-colors hover:bg-[#28606a] hover:text-white md:hidden"
           >
-            <LogOut className="h-4 w-4" />
+            <X className="h-5 w-5" />
           </button>
         </div>
-      </div>
-    </aside>
+
+        {/* Main Navigation */}
+        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-4">
+          <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-[#8faab0]">
+            Financial Management
+          </div>
+
+          {navItems.map((item) => {
+            const Icon = item.icon;
+
+            const isActive =
+              item.href === '/'
+                ? pathname === '/'
+                : pathname.startsWith(item.href);
+
+            return (
+              <Link
+                key={item.name}
+                href={item.href}
+                onClick={() => setIsMobileOpen(false)}
+                className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
+                  isActive
+                    ? 'bg-[#2a606b] font-semibold text-white shadow-sm'
+                    : 'text-[#c8d8d8] hover:bg-[#28606a] hover:text-white'
+                }`}
+              >
+                <Icon
+                  className={`h-4 w-4 shrink-0 transition-colors ${
+                    isActive
+                      ? 'text-white'
+                      : 'text-[#a9bec0] group-hover:text-white'
+                  }`}
+                />
+
+                <span className="min-w-0 flex-1 truncate">
+                  {item.name}
+                </span>
+
+                {isActive && (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#d5ad78]" />
+                )}
+              </Link>
+            );
+          })}
+        </nav>
+
+        {/* User Card */}
+        <div className="shrink-0 border-t border-[#42636b]/50 bg-[#173e48] p-3">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[#52747a] bg-[#214e58] p-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#d5ad78] text-xs font-black text-[#3d3022]">
+                {user?.name
+                  ? user.name.slice(0, 2).toUpperCase()
+                  : isLoading
+                    ? '...'
+                    : '--'}
+              </div>
+
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-white">
+                  {user?.name || (isLoading ? 'Loading...' : 'User unavailable')}
+                </div>
+
+                <div className="flex items-center gap-1 text-[10px] font-medium text-[#b8ced0]">
+                  <ShieldCheck className="h-3 w-3 shrink-0 text-[#d5ad78]" />
+
+                  <span className="truncate">
+                    {getRoleLabel()}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Sign out"
+              aria-label="Sign out"
+              className="shrink-0 rounded-md p-1.5 text-[#c8d8d8] transition-colors hover:bg-[#28606a] hover:text-white"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+    </>
   );
 }
