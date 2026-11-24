@@ -7,7 +7,9 @@ import {
   Param,
   Body,
   UseGuards,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { InvoicesService } from './invoices.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -31,6 +33,17 @@ export class InvoicesController {
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.invoicesService.findById(id);
+  }
+
+  @Get(':id/pdf')
+  async downloadPdf(@Param('id') id: string, @Res() res: Response) {
+    const pdf = await this.invoicesService.generateTaxInvoicePdf(id);
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${pdf.filename}"`,
+      'Content-Length': pdf.buffer.length,
+    });
+    res.end(pdf.buffer);
   }
 
   @Put(':id')
@@ -59,6 +72,11 @@ export class InvoicesController {
     @CurrentUser() user: any,
   ) {
     return this.invoicesService.cancelInvoice(id, reason || 'Cancelled by user', user.id);
+  }
+
+  @Get(':id/payments')
+  getPayments(@Param('id') id: string) {
+    return this.invoicesService.getInvoicePayments(id);
   }
 
   @Post(':id/payments')
