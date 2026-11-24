@@ -1,157 +1,503 @@
+
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
+
 import { GstService } from '../gst/gst.service';
-import { ReceivablesService } from '../receivables/receivables.service';
-import { PayablesService } from '../payables/payables.service';
+
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
+
+interface AgeingDocument {
+  due_date: Date | string;
+  balance_due: number;
+}
 
 @Injectable()
 export class DashboardService {
   constructor(
     @InjectRepository(Invoice)
     private readonly invoiceRepository: Repository<Invoice>,
+
     @InjectRepository(VendorBill)
     private readonly billRepository: Repository<VendorBill>,
+
     @InjectRepository(CashBankAccount)
     private readonly bankAccountRepository: Repository<CashBankAccount>,
+
     @InjectRepository(JournalEntry)
     private readonly journalRepository: Repository<JournalEntry>,
+
     @InjectRepository(JournalEntryLine)
     private readonly lineRepository: Repository<JournalEntryLine>,
+
     @InjectRepository(ChartOfAccounts)
     private readonly coaRepository: Repository<ChartOfAccounts>,
+
     private readonly gstService: GstService,
-    private readonly receivablesService: ReceivablesService,
-    private readonly payablesService: PayablesService,
   ) {}
 
-  async getSummary(startDate?: string, endDate?: string) {
-    // 1. Receivables Total
-    const recAgeing = await this.receivablesService.getAgeingReport();
-    const receivables = recAgeing.total_outstanding;
+  // ==========================================
+  // DASHBOARD SUMMARY
+  // ==========================================
 
-    // 2. Payables Total
-    const payAgeing = await this.payablesService.getAgeingReport();
-    const payables = payAgeing.total_payable;
+  async getSummary(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    // 1. Receivables Ageing
+
+    const receivablesReport =
+      await this.getReceivablesAgeing(financialYearId);
+
+    const receivables = receivablesReport.total;
+
+    // 2. Payables Ageing
+
+    const payablesReport =
+      await this.getPayablesAgeing(financialYearId);
+
+    const payables = payablesReport.total;
 
     // 3. Cash and Bank Balances
-    const bankAccounts = await this.bankAccountRepository.find();
+    // These represent current overall balances.
+
+    const bankAccounts =
+      await this.bankAccountRepository.find();
+
     let cashBalance = 0;
     let bankBalance = 0;
 
-    for (const b of bankAccounts) {
-      const bal = Number(b.current_balance) || 0;
-      if (b.account_type === CashBankAccountType.CASH || b.account_type === CashBankAccountType.PETTY_CASH) {
-        cashBalance += bal;
+    for (const account of bankAccounts) {
+      const balance =
+        Number(account.current_balance) || 0;
+
+      if (
+        account.account_type === CashBankAccountType.CASH ||
+        account.account_type === CashBankAccountType.PETTY_CASH
+      ) {
+        cashBalance += balance;
       } else {
-        bankBalance += bal;
+        bankBalance += balance;
       }
     }
-    const availableFunds = cashBalance + bankBalance;
 
-    // 4. Recognized Revenue & Expenses from General Ledger
-    const incomeAccounts = await this.coaRepository.find({ where: { account_type: 'INCOME' as any } });
-    const expenseAccounts = await this.coaRepository.find({ where: { account_type: 'EXPENSE' as any } });
+    const availableFunds =
+      cashBalance + bankBalance;
 
-    const incomeIds = incomeAccounts.map((a) => a.id);
-    const expenseIds = expenseAccounts.map((a) => a.id);
+    // 4. Revenue and Expense Accounts
+
+    const incomeAccounts =
+      await this.coaRepository.find({
+        where: {
+          account_type: 'INCOME' as any,
+        },
+      });
+
+    const expenseAccounts =
+      await this.coaRepository.find({
+        where: {
+          account_type: 'EXPENSE' as any,
+        },
+      });
+
+    const incomeIds =
+      incomeAccounts.map((account) => account.id);
+
+    const expenseIds =
+      expenseAccounts.map((account) => account.id);
 
     let totalRevenue = 0;
     let totalExpenses = 0;
 
+    // Revenue
+
     if (incomeIds.length > 0) {
-      const q = this.lineRepository
+      const query = this.lineRepository
         .createQueryBuilder('line')
-        .leftJoin('line.journal_entry', 'entry')
-        .where('line.account_id IN (:...incomeIds)', { incomeIds })
-        .andWhere('entry.status = :status', { status: JournalStatus.POSTED });
+        .innerJoin('line.journal_entry', 'entry')
+        .where('line.account_id IN (:...incomeIds)', {
+          incomeIds,
+        })
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
+        });
 
-      if (startDate) q.andWhere('entry.posting_date >= :startDate', { startDate });
-      if (endDate) q.andWhere('entry.posting_date <= :endDate', { endDate });
+      this.applyJournalFilters(
+        query,
+        startDate,
+        endDate,
+        financialYearId,
+      );
 
-      const res = await q.select('SUM(line.credit - line.debit)', 'net_income').getRawOne();
-      totalRevenue = Number(res.net_income) || 0;
+      const result = await query
+        .select(
+          'SUM(line.credit - line.debit)',
+          'net_income',
+        )
+        .getRawOne();
+
+      totalRevenue =
+        Number(result?.net_income) || 0;
     }
+
+    // Expenses
 
     if (expenseIds.length > 0) {
-      const q = this.lineRepository
+      const query = this.lineRepository
         .createQueryBuilder('line')
-        .leftJoin('line.journal_entry', 'entry')
-        .where('line.account_id IN (:...expenseIds)', { expenseIds })
-        .andWhere('entry.status = :status', { status: JournalStatus.POSTED });
+        .innerJoin('line.journal_entry', 'entry')
+        .where('line.account_id IN (:...expenseIds)', {
+          expenseIds,
+        })
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
+        });
 
-      if (startDate) q.andWhere('entry.posting_date >= :startDate', { startDate });
-      if (endDate) q.andWhere('entry.posting_date <= :endDate', { endDate });
+      this.applyJournalFilters(
+        query,
+        startDate,
+        endDate,
+        financialYearId,
+      );
 
-      const res = await q.select('SUM(line.debit - line.credit)', 'net_expense').getRawOne();
-      totalExpenses = Number(res.net_expense) || 0;
-    }
-
-    const netProfit = totalRevenue - totalExpenses;
-
-    // 5. Net GST Position
-    const gstReport = await this.gstService.getGstr3bReport(startDate, endDate);
-
-    // 6. Salary Payable Account 2200
-    const salaryAcc = await this.coaRepository.findOne({ where: { code: '2200' } });
-    let salaryPayable = 0;
-    if (salaryAcc) {
-      const res = await this.lineRepository
-        .createQueryBuilder('line')
-        .leftJoin('line.journal_entry', 'entry')
-        .where('line.account_id = :accId', { accId: salaryAcc.id })
-        .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
-        .select('SUM(line.credit - line.debit)', 'net')
+      const result = await query
+        .select(
+          'SUM(line.debit - line.credit)',
+          'net_expense',
+        )
         .getRawOne();
-      salaryPayable = Number(res.net) || 0;
+
+      totalExpenses =
+        Number(result?.net_expense) || 0;
     }
+
+    const netProfit =
+      totalRevenue - totalExpenses;
+
+    // 5. GST Position
+
+    const gstReport =
+      await this.gstService.getGstr3bReport(
+        startDate,
+        endDate,
+      );
+
+    const netGstPayable =
+      Number(
+        gstReport?.net_tax_position?.total_net_payable,
+      ) || 0;
+
+    // 6. Salary Payable Account (2200)
+
+    const salaryAccount =
+      await this.coaRepository.findOne({
+        where: {
+          code: '2200',
+        },
+      });
+
+    let salaryPayable = 0;
+
+    if (salaryAccount) {
+      const query = this.lineRepository
+        .createQueryBuilder('line')
+        .innerJoin('line.journal_entry', 'entry')
+        .where('line.account_id = :accountId', {
+          accountId: salaryAccount.id,
+        })
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
+        });
+
+      if (financialYearId) {
+        query.andWhere(
+          'entry.financial_year_id = :financialYearId',
+          { financialYearId },
+        );
+      }
+
+      // Salary payable is a balance, so the selected
+      // period's start date is not used here.
+      if (endDate) {
+        query.andWhere(
+          'entry.posting_date <= :endDate',
+          { endDate },
+        );
+      }
+
+      const result = await query
+        .select(
+          'SUM(line.credit - line.debit)',
+          'net',
+        )
+        .getRawOne();
+
+      salaryPayable =
+        Number(result?.net) || 0;
+    }
+
+    // 7. Return Dashboard Summary
 
     return {
       total_revenue: Number(totalRevenue.toFixed(2)),
       total_expenses: Number(totalExpenses.toFixed(2)),
       net_profit: Number(netProfit.toFixed(2)),
+
       receivables: Number(receivables.toFixed(2)),
       payables: Number(payables.toFixed(2)),
+
+      receivables_ageing: receivablesReport,
+      payables_ageing: payablesReport,
+
       cash_balance: Number(cashBalance.toFixed(2)),
       bank_balance: Number(bankBalance.toFixed(2)),
       available_funds: Number(availableFunds.toFixed(2)),
+
       salary_payable: Number(salaryPayable.toFixed(2)),
-      net_gst_payable: gstReport.net_tax_position.total_net_payable,
+
+      net_gst_payable: netGstPayable,
+
       currency: 'INR',
     };
   }
 
-  // Monthly income vs expense chart
+  // ==========================================
+  // APPLY JOURNAL FILTERS
+  // ==========================================
+
+  private applyJournalFilters(
+    query: any,
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    if (financialYearId) {
+      query.andWhere(
+        'entry.financial_year_id = :financialYearId',
+        { financialYearId },
+      );
+    }
+
+    if (startDate) {
+      query.andWhere(
+        'entry.posting_date >= :startDate',
+        { startDate },
+      );
+    }
+
+    if (endDate) {
+      query.andWhere(
+        'entry.posting_date <= :endDate',
+        { endDate },
+      );
+    }
+  }
+
+  // ==========================================
+  // RECEIVABLES AGEING
+  // ==========================================
+
+  async getReceivablesAgeing(
+    financialYearId?: string,
+  ) {
+    const query = this.invoiceRepository
+      .createQueryBuilder('invoice')
+      .where('invoice.status IN (:...statuses)', {
+        statuses: [
+          InvoiceStatus.POSTED,
+          InvoiceStatus.PARTIALLY_PAID,
+        ],
+      });
+
+    if (financialYearId) {
+      query.andWhere(
+        'invoice.financial_year_id = :financialYearId',
+        { financialYearId },
+      );
+    }
+
+    const invoices = await query.getMany();
+
+    return this.calculateAgeing(invoices);
+  }
+
+  // ==========================================
+  // PAYABLES AGEING
+  // ==========================================
+
+  async getPayablesAgeing(
+    financialYearId?: string,
+  ) {
+    const query = this.billRepository
+      .createQueryBuilder('bill')
+      .where('bill.status IN (:...statuses)', {
+        statuses: [
+          BillStatus.POSTED,
+          BillStatus.PARTIALLY_PAID,
+        ],
+      });
+
+    if (financialYearId) {
+      query.andWhere(
+        'bill.financial_year_id = :financialYearId',
+        { financialYearId },
+      );
+    }
+
+    const bills = await query.getMany();
+
+    return this.calculateAgeing(bills);
+  }
+
+  // ==========================================
+  // COMMON AGEING CALCULATION
+  // ==========================================
+
+  private calculateAgeing(
+    documents: AgeingDocument[],
+  ) {
+    const today = new Date();
+
+    const todayUtc = Date.UTC(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate(),
+    );
+
+    let current = 0;
+    let days1To30 = 0;
+    let days31To60 = 0;
+    let days61To90 = 0;
+    let above90 = 0;
+
+    for (const document of documents) {
+      const dueDateString =
+        String(document.due_date).slice(0, 10);
+
+      const [year, month, day] =
+        dueDateString.split('-').map(Number);
+
+      const dueUtc = Date.UTC(
+        year,
+        month - 1,
+        day,
+      );
+
+      const daysPastDue = Math.floor(
+        (todayUtc - dueUtc) /
+          (1000 * 60 * 60 * 24),
+      );
+
+      const balance =
+        Number(document.balance_due) || 0;
+
+      if (daysPastDue <= 0) {
+        current += balance;
+      } else if (daysPastDue <= 30) {
+        days1To30 += balance;
+      } else if (daysPastDue <= 60) {
+        days31To60 += balance;
+      } else if (daysPastDue <= 90) {
+        days61To90 += balance;
+      } else {
+        above90 += balance;
+      }
+    }
+
+    const total =
+      current +
+      days1To30 +
+      days31To60 +
+      days61To90 +
+      above90;
+
+    return {
+      current: Number(current.toFixed(2)),
+      days_1_30: Number(days1To30.toFixed(2)),
+      days_31_60: Number(days31To60.toFixed(2)),
+      days_61_90: Number(days61To90.toFixed(2)),
+      above_90: Number(above90.toFixed(2)),
+      total: Number(total.toFixed(2)),
+    };
+  }
+
+  // ==========================================
+  // MONTHLY INCOME VS EXPENSE CHART
+  // ==========================================
+
   async getIncomeExpensesTrend() {
     const months = [
-      'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep',
-      'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+      'Jan',
+      'Feb',
+      'Mar',
     ];
-    // Return sample distributed structure for standard fiscal year visualization
-    return months.map((m, idx) => ({
-      month: m,
-      revenue: idx < 8 ? Math.round(45000 + idx * 8500) : 0,
-      expenses: idx < 8 ? Math.round(28000 + idx * 4200) : 0,
-      profit: idx < 8 ? Math.round((45000 + idx * 8500) - (28000 + idx * 4200)) : 0,
+
+    // Existing sample data retained.
+    // This chart is not yet connected to financial-year filtering.
+
+    return months.map((month, index) => ({
+      month,
+      revenue:
+        index < 8
+          ? Math.round(45000 + index * 8500)
+          : 0,
+      expenses:
+        index < 8
+          ? Math.round(28000 + index * 4200)
+          : 0,
+      profit:
+        index < 8
+          ? Math.round(
+              45000 +
+                index * 8500 -
+                (28000 + index * 4200),
+            )
+          : 0,
     }));
   }
 
-  // Recent 10 transactions
-  async getRecentTransactions() {
-    return this.journalRepository.find({
-      relations: ['lines', 'lines.account'],
-      order: { posting_date: 'DESC', created_at: 'DESC' },
-      take: 10,
-    });
+  // ==========================================
+  // RECENT 10 TRANSACTIONS
+  // ==========================================
+
+  async getRecentTransactions(
+    financialYearId?: string,
+  ) {
+    const query = this.journalRepository
+      .createQueryBuilder('entry')
+      .leftJoinAndSelect('entry.lines', 'lines')
+      .leftJoinAndSelect('lines.account', 'account')
+      .orderBy('entry.posting_date', 'DESC')
+      .addOrderBy('entry.created_at', 'DESC')
+      .take(10);
+
+    if (financialYearId) {
+      query.where(
+        'entry.financial_year_id = :financialYearId',
+        { financialYearId },
+      );
+    }
+
+    return query.getMany();
   }
 }

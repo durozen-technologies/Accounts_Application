@@ -5,11 +5,15 @@ import {
   Calendar,
   Clock,
   ClipboardList,
+  ChevronDown,
 } from 'lucide-react';
 
 import Link from 'next/link';
+import { useEffect } from 'react';
 
 import { useAuthStore } from '../store/auth.store';
+import { useFinancialYearStore } from '../store/financial-year.store';
+
 import NotificationBell from './notifications/NotificationBell';
 
 export default function Header({
@@ -22,6 +26,19 @@ export default function Header({
   subtitle?: string;
 }) {
   const { user } = useAuthStore();
+
+  const {
+    financialYears,
+    selectedFinancialYear,
+    isLoading,
+    fetchFinancialYears,
+    selectFinancialYear,
+  } = useFinancialYearStore();
+
+  // Load financial years
+  useEffect(() => {
+    fetchFinancialYears();
+  }, [fetchFinancialYears]);
 
   return (
     <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/90 pl-14 pr-3 py-2 backdrop-blur-md sm:gap-3 sm:pl-14 sm:pr-4 md:px-6">
@@ -48,15 +65,46 @@ export default function Header({
       {/* Header Actions */}
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
 
-        {/* Financial Year Badge */}
-        <div className="hidden items-center gap-1.5 rounded-full border border-[#c8ddfb] bg-[#edf6f4] px-2 py-1 text-[10px] font-semibold text-[#173e48] sm:flex sm:px-3 sm:text-xs">
-          <Calendar className="h-3.5 w-3.5 shrink-0 text-[#173e48]" />
+        {/* Financial Year Selector */}
+        <div className="relative hidden sm:block">
+          <div className="flex items-center gap-1.5 rounded-full border border-[#c8ddfb] bg-[#edf6f4] px-2.5 py-1.5 text-[10px] font-semibold text-[#173e48] sm:px-3 sm:text-xs">
 
-          <span className="whitespace-nowrap">
-            FY 2026-27
-          </span>
+            <Calendar className="h-3.5 w-3.5 shrink-0" />
 
-          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#1b9e76]" />
+            <select
+              value={selectedFinancialYear?.id || ''}
+              onChange={(e) =>
+                selectFinancialYear(e.target.value)
+              }
+              disabled={isLoading || financialYears.length === 0}
+              className="max-w-[105px] cursor-pointer appearance-none bg-transparent pr-4 outline-none disabled:cursor-not-allowed sm:max-w-[125px]"
+              aria-label="Select financial year"
+            >
+              {isLoading && (
+                <option value="">
+                  Loading...
+                </option>
+              )}
+
+              {!isLoading && financialYears.length === 0 && (
+                <option value="">
+                  No financial year
+                </option>
+              )}
+
+              {financialYears.map((year) => (
+                <option
+                  key={year.id}
+                  value={year.id}
+                >
+                  {year.name}
+                  {year.status === 'ACTIVE' ? ' (Active)' : ''}
+                </option>
+              ))}
+            </select>
+
+            <ChevronDown className="pointer-events-none -ml-4 h-3 w-3 shrink-0" />
+          </div>
         </div>
 
         {/* Currency & Timezone */}

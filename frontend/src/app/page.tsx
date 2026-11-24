@@ -22,9 +22,23 @@ import Header from '../components/Header';
 import { formatDate, formatINR } from '../lib/format';
 import api from '../lib/api';
 import { useAuthStore } from '../store/auth.store';
+import { useFinancialYearStore } from '../store/financial-year.store';
 
 type DashboardSummary = Record<string, number | string>;
 type AgeingSummary = Record<string, number | string>;
+
+type DateFilter =
+  | 'Today'
+  | 'This Month'
+  | 'This Financial Year';
+
+interface SelectedFinancialYear {
+  id: string;
+  name: string;
+  start_date: string;
+  end_date: string;
+  status: 'ACTIVE' | 'CLOSED';
+}
 
 const initialSummary: DashboardSummary = {
   total_revenue: 0,
@@ -35,6 +49,8 @@ const initialSummary: DashboardSummary = {
   payables: 0,
   cash_balance: 0,
   bank_balance: 0,
+  salary_payable: 0,
+  net_gst_payable: 0,
 };
 
 const ageingBuckets = [
@@ -44,26 +60,83 @@ const ageingBuckets = [
     color: 'bg-[#edf6f4] text-[#173e48] border border-[#d5e0dd]',
   },
   {
-    key: 'days1_30',
+    key: 'days_1_30',
     label: '1-30 days',
     color: 'bg-[#edf6f4] text-[#1b9e76] border border-[#1b9e76]/20',
   },
   {
-    key: 'days31_60',
+    key: 'days_31_60',
     label: '31-60 days',
     color: 'bg-[#fff4df] text-[#c18a2a] border border-[#d49422]/20',
   },
   {
-    key: 'days61_90',
+    key: 'days_61_90',
     label: '61-90 days',
     color: 'bg-[#fff1d9] text-[#94600f] border border-[#d49422]/30',
   },
   {
-    key: 'above90',
+    key: 'above_90',
     label: 'Over 90 days',
     color: 'bg-[#feecef] text-[#d75a67] border border-[#d75a67]/20',
   },
 ] as const;
+
+// Format a date using the browser's local calendar date.
+function toLocalDateString(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+
+  return `${year}-${month}-${day}`;
+}
+
+// Get the date range for the selected Dashboard filter.
+// The financial year ID is also sent separately to the backend.
+function getDateRange(
+  filter: DateFilter,
+  financialYear: SelectedFinancialYear,
+) {
+  const today = new Date();
+
+  const fyStart = financialYear.start_date.slice(0, 10);
+  const fyEnd = financialYear.end_date.slice(0, 10);
+
+  if (filter === 'Today') {
+    const todayString = toLocalDateString(today);
+
+    return {
+      startDate: todayString,
+      endDate: todayString,
+    };
+  }
+
+  if (filter === 'This Month') {
+    const monthStart = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      1,
+    );
+
+    const monthEnd = new Date(
+      today.getFullYear(),
+      today.getMonth() + 1,
+      0,
+    );
+
+    const monthStartString = toLocalDateString(monthStart);
+    const monthEndString = toLocalDateString(monthEnd);
+
+    return {
+      startDate: monthStartString < fyStart ? fyStart : monthStartString,
+      endDate: monthEndString > fyEnd ? fyEnd : monthEndString,
+    };
+  }
+
+  return {
+    startDate: fyStart,
+    endDate: fyEnd,
+  };
+}
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -71,6 +144,11 @@ export default function DashboardPage() {
   const user = useAuthStore((state) => state.user);
   const isAuthLoading = useAuthStore((state) => state.isLoading);
   const checkAuth = useAuthStore((state) => state.checkAuth);
+
+  // Read the globally selected financial year from Zustand.
+  const selectedFinancialYear = useFinancialYearStore(
+    (state) => state.selectedFinancialYear,
+  );
 
   const [loading, setLoading] = useState(true);
 
@@ -81,52 +159,101 @@ export default function DashboardPage() {
   const [recAgeing, setRecAgeing] = useState<AgeingSummary>({});
   const [payAgeing, setPayAgeing] = useState<AgeingSummary>({});
 
-  const [dateFilter, setDateFilter] = useState('FY 2026-27');
+  const [dateFilter, setDateFilter] =
+    useState<DateFilter>('This Financial Year');
 
-  // Load CEO dashboard data
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  // Load Dashboard data for the selected financial year.
+  const loadData = useCallback(
+    async (
+      financialYear: SelectedFinancialYear,
+      filter: DateFilter,
+    ) => {
+      setLoading(true);
 
-    try {
-      const [sumRes, txRes, recRes, payRes] =
-        await Promise.allSettled([
-          api.get('/dashboard/summary'),
-          api.get('/dashboard/recent-transactions'),
-          api.get('/dashboard/receivables-ageing'),
-          api.get('/dashboard/payables-ageing'),
-        ]);
+      const dateRange = getDateRange(filter, financialYear);
 
-      if (sumRes.status === 'fulfilled') {
-        setSummary({
-          ...initialSummary,
-          ...(sumRes.value.data.data || {}),
-        });
+      const financialYearParams = {
+        financialYearId: financialYear.id,
+      };
+
+      const summaryParams = {
+        ...financialYearParams,
+        ...dateRange,
+      };
+
+      try {
+        const [sumRes, txRes, recRes, payRes] =
+          await Promise.allSettled([
+            api.get('/dashboard/summary', {
+              params: summaryParams,
+            }),
+
+            api.get('/dashboard/recent-transactions', {
+              params: financialYearParams,
+            }),
+
+            api.get('/dashboard/receivables-ageing', {
+              params: financialYearParams,
+            }),
+
+            api.get('/dashboard/payables-ageing', {
+              params: financialYearParams,
+            }),
+          ]);
+
+        if (sumRes.status === 'fulfilled') {
+          setSummary({
+            ...initialSummary,
+            ...(sumRes.value.data.data || {}),
+          });
+        } else {
+          console.error(
+            'Dashboard summary loading failed:',
+            sumRes.reason,
+          );
+        }
+
+        if (txRes.status === 'fulfilled') {
+          setRecentTx(txRes.value.data.data || []);
+        } else {
+          console.error(
+            'Recent transactions loading failed:',
+            txRes.reason,
+          );
+        }
+
+        if (recRes.status === 'fulfilled') {
+          setRecAgeing(recRes.value.data.data || {});
+        } else {
+          console.error(
+            'Receivables ageing loading failed:',
+            recRes.reason,
+          );
+        }
+
+        if (payRes.status === 'fulfilled') {
+          setPayAgeing(payRes.value.data.data || {});
+        } else {
+          console.error(
+            'Payables ageing loading failed:',
+            payRes.reason,
+          );
+        }
+      } catch (error) {
+        console.error('Dashboard loading error:', error);
+      } finally {
+        setLoading(false);
       }
+    },
+    [],
+  );
 
-      if (txRes.status === 'fulfilled') {
-        setRecentTx(txRes.value.data.data || []);
-      }
-
-      if (recRes.status === 'fulfilled') {
-        setRecAgeing(recRes.value.data.data || {});
-      }
-
-      if (payRes.status === 'fulfilled') {
-        setPayAgeing(payRes.value.data.data || {});
-      }
-    } catch (error) {
-      console.error('Dashboard loading error:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  // Check authentication when the page opens or refreshes
+  // Check authentication when the page opens or refreshes.
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
 
-  // Redirect users according to their role
+  // Redirect users according to their role.
   useEffect(() => {
     if (isAuthLoading) return;
 
@@ -140,13 +267,31 @@ export default function DashboardPage() {
       return;
     }
 
-    if (user.role === 'CEO') {
-      void loadData();
+    if (user.role !== 'CEO') {
+      router.replace('/login');
+    }
+  }, [user, isAuthLoading, router]);
+
+  // Reload Dashboard whenever the selected FY or date filter changes.
+  useEffect(() => {
+    if (isAuthLoading || user?.role !== 'CEO') return;
+
+    if (!selectedFinancialYear) {
+      setLoading(true);
       return;
     }
 
-    router.replace('/login');
-  }, [user, isAuthLoading, router, loadData]);
+    void loadData(
+      selectedFinancialYear as SelectedFinancialYear,
+      dateFilter,
+    );
+  }, [
+    user,
+    isAuthLoading,
+    selectedFinancialYear,
+    dateFilter,
+    loadData,
+  ]);
 
   const secondaryMetrics = [
     {
@@ -188,7 +333,7 @@ export default function DashboardPage() {
     },
   ];
 
-  // Do not display CEO dashboard to accountants or logged-out users
+  // Do not display CEO Dashboard to accountants or logged-out users.
   if (
     isAuthLoading ||
     !user ||
@@ -226,14 +371,28 @@ export default function DashboardPage() {
               <div className="text-sm font-bold text-[#17223a]">
                 Durozen Technologies Pvt. Ltd.
               </div>
+
+              <div className="mt-1 text-xs text-[#758195]">
+                Financial Year:{' '}
+                <span className="font-semibold text-[#173e48]">
+                  {selectedFinancialYear?.name || 'Loading...'}
+                </span>
+              </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              {['Today', 'This Month', 'FY 2026-27'].map((period) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  'Today',
+                  'This Month',
+                  'This Financial Year',
+                ] as DateFilter[]
+              ).map((period) => (
                 <button
                   key={period}
                   onClick={() => setDateFilter(period)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  disabled={!selectedFinancialYear}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                     dateFilter === period
                       ? 'bg-[#173e48] text-white shadow-xs'
                       : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
@@ -244,9 +403,17 @@ export default function DashboardPage() {
               ))}
 
               <button
-                onClick={() => void loadData()}
+                onClick={() => {
+                  if (selectedFinancialYear) {
+                    void loadData(
+                      selectedFinancialYear as SelectedFinancialYear,
+                      dateFilter,
+                    );
+                  }
+                }}
+                disabled={loading || !selectedFinancialYear}
                 title="Refresh metrics"
-                className="rounded-lg border border-[#e8edf3] p-1.5 text-[#758195] transition-colors hover:bg-[#f6f8fb] hover:text-[#17223a]"
+                className="rounded-lg border border-[#e8edf3] p-1.5 text-[#758195] transition-colors hover:bg-[#f6f8fb] hover:text-[#17223a] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw
                   className={`h-4 w-4 ${
@@ -272,7 +439,7 @@ export default function DashboardPage() {
               </strong>
 
               <small className="mt-0.5 block text-[11px] text-[#8faab0]">
-                Earned this fiscal
+                Revenue for selected period
               </small>
             </div>
 
@@ -320,7 +487,7 @@ export default function DashboardPage() {
               </strong>
 
               <small className="mt-0.5 block text-[11px] text-[#8faab0]">
-                Cash + Bank liquidity
+                Current Cash + Bank balances
               </small>
             </div>
           </section>
@@ -446,7 +613,7 @@ export default function DashboardPage() {
                 </h2>
 
                 <p className="text-xs text-[#758195]">
-                  Latest posted double-entry records
+                  Latest posted double-entry records for selected FY
                 </p>
               </div>
 
@@ -463,7 +630,7 @@ export default function DashboardPage() {
               <div className="p-8 text-center text-sm text-[#758195]">
                 {loading
                   ? 'Loading transactions...'
-                  : 'No transactions recorded yet.'}
+                  : 'No transactions recorded for this financial year.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -542,7 +709,6 @@ export default function DashboardPage() {
               </div>
             )}
           </section>
-
         </div>
       </main>
     </div>

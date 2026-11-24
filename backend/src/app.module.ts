@@ -13,6 +13,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
 import { UsersModule } from './modules/users/users.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { CompanyModule } from './modules/company/company.module';
+import { FinancialYearsModule } from './modules/financial-years/financial-years.module';
 import { CustomersModule } from './modules/customers/customers.module';
 import { VendorsModule } from './modules/vendors/vendors.module';
 import { AccountingModule } from './modules/accounting/accounting.module';
@@ -95,6 +96,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
     UsersModule,
     AuthModule,
     CompanyModule,
+    FinancialYearsModule,
     CustomersModule,
     VendorsModule,
     AccountingModule,

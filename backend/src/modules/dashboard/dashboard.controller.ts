@@ -1,7 +1,6 @@
+
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { DashboardService } from './dashboard.service';
-import { ReceivablesService } from '../receivables/receivables.service';
-import { PayablesService } from '../payables/payables.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 
@@ -10,13 +9,19 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 export class DashboardController {
   constructor(
     private readonly dashboardService: DashboardService,
-    private readonly receivablesService: ReceivablesService,
-    private readonly payablesService: PayablesService,
   ) {}
 
   @Get('summary')
-  getSummary(@Query('startDate') startDate?: string, @Query('endDate') endDate?: string) {
-    return this.dashboardService.getSummary(startDate, endDate);
+  getSummary(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getSummary(
+      startDate,
+      endDate,
+      financialYearId,
+    );
   }
 
   @Get('income-expenses')
@@ -25,17 +30,23 @@ export class DashboardController {
   }
 
   @Get('receivables-ageing')
-  getReceivablesAgeing() {
-    return this.receivablesService.getAgeingReport();
+  getReceivablesAgeing(
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getReceivablesAgeing(financialYearId);
   }
 
   @Get('payables-ageing')
-  getPayablesAgeing() {
-    return this.payablesService.getAgeingReport();
+  getPayablesAgeing(
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getPayablesAgeing(financialYearId);
   }
 
   @Get('recent-transactions')
-  getRecentTransactions() {
-    return this.dashboardService.getRecentTransactions();
+  getRecentTransactions(
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getRecentTransactions(financialYearId);
   }
 }
