@@ -23,6 +23,9 @@ export class CustomerPayment extends BaseEntity {
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   amount: number;
 
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  unallocated_amount: number;
+
   @Column({ type: 'enum', enum: PaymentMode })
   payment_mode: PaymentMode;
 
@@ -46,6 +49,9 @@ export class CustomerPayment extends BaseEntity {
 
   @Column({ type: 'uuid' })
   created_by_id: string;
+
+  @Column({ type: 'varchar', unique: true, nullable: true })
+  idempotency_key: string | null;
 
   @ManyToOne(() => Customer, (customer) => customer.customer_payments)
   @JoinColumn({ name: 'customer_id' })

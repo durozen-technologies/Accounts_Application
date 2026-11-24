@@ -1,11 +1,13 @@
-import { Entity, Column, OneToMany } from 'typeorm';
+import { Entity, Column, OneToMany, Index } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
 import { Invoice } from '../../invoices/entities/invoice.entity';
 import { CustomerPayment } from '../../receivables/entities/customer-payment.entity';
+import { CreditNote } from '../../invoices/entities/credit-note.entity';
 
 @Entity('customers')
 export class Customer extends BaseEntity {
+  @Index({ unique: true })
   @Column({ unique: true })
   customer_code: string;
 
@@ -18,12 +20,14 @@ export class Customer extends BaseEntity {
   @Column({ nullable: true })
   contact_person: string;
 
+  @Index()
   @Column()
   mobile: string;
 
   @Column({ nullable: true })
   email: string;
 
+  @Index()
   @Column({ nullable: true })
   gstin: string;
 
@@ -53,4 +57,13 @@ export class Customer extends BaseEntity {
 
   @OneToMany(() => CustomerPayment, (payment) => payment.customer)
   customer_payments: CustomerPayment[];
+
+  @OneToMany(() => CreditNote, (creditNote) => creditNote.customer)
+  credit_notes: CreditNote[];
+
+  // Derived / virtual financial calculations populated by CustomersService
+  total_invoiced?: number;
+  total_received?: number;
+  total_credit_notes?: number;
+  outstanding_balance?: number;
 }

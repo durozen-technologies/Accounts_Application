@@ -5,8 +5,14 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
 import { Customer } from './entities/customer.entity';
+import { CreateCustomerDto } from './dto/create-customer.dto';
+import { UpdateCustomerDto } from './dto/update-customer.dto';
+import { CustomerQueryDto } from './dto/customer-query.dto';
+import { validateStateAndCode } from './constants/indian-states.constant';
+import { CustomerStatus } from '../../shared/enums/customer-status.enum';
+import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 
 @Injectable()
 export class CustomersService {
@@ -15,13 +21,99 @@ export class CustomersService {
     private readonly customerRepository: Repository<Customer>,
   ) {}
 
-  async findAll(): Promise<Customer[]> {
-    return this.customerRepository.find({
-      relations: ['invoices', 'customer_payments'],
-      order: { name: 'ASC' },
+  /**
+   * Find all customers with search, status & state filtering, sorting, and pagination.
+   * Calculates actual derived financial values: total_invoiced, total_received,
+   * total_credit_notes, and outstanding_balance from database relationships.
+   */
+  async findAll(query?: CustomerQueryDto): Promise<Customer[]> {
+    const qb: SelectQueryBuilder<Customer> = this.customerRepository
+      .createQueryBuilder('customer')
+      .leftJoinAndSelect('customer.invoices', 'invoices')
+      .leftJoinAndSelect('customer.customer_payments', 'customer_payments')
+      .leftJoinAndSelect('customer.credit_notes', 'credit_notes');
+
+    // Filter by status if provided (otherwise exclude inactive unless explicitly queried)
+    if (query?.status) {
+      qb.andWhere('customer.status = :status', { status: query.status });
+    }
+
+    // Filter by state if provided
+    if (query?.state && query.state.trim() && query.state !== 'ALL') {
+      qb.andWhere('LOWER(customer.state) = LOWER(:state)', {
+        state: query.state.trim(),
+      });
+    }
+
+    // Server-side search across name, code, mobile, email, gstin, city, business_name
+    if (query?.search && query.search.trim()) {
+      const term = `%${query.search.trim().toLowerCase()}%`;
+      qb.andWhere(
+        '(LOWER(customer.name) LIKE :term OR LOWER(customer.customer_code) LIKE :term OR customer.mobile LIKE :term OR LOWER(customer.email) LIKE :term OR LOWER(customer.gstin) LIKE :term OR LOWER(customer.city) LIKE :term OR LOWER(customer.business_name) LIKE :term)',
+        { term },
+      );
+    }
+
+    // Sorting
+    const sortField = query?.sort_by || 'customer.name';
+    const sortOrder = query?.sort_order === 'DESC' ? 'DESC' : 'ASC';
+    if (['customer.name', 'customer.customer_code', 'customer.created_at'].includes(sortField)) {
+      qb.orderBy(sortField, sortOrder);
+    } else {
+      qb.orderBy('customer.name', 'ASC');
+    }
+
+    if (query?.page && query?.limit) {
+      qb.skip((query.page - 1) * query.limit).take(query.limit);
+    } else if (query?.limit) {
+      qb.take(query.limit);
+    }
+
+    const customers = await qb.getMany();
+
+    // Attach derived financial calculations to each customer record
+    return customers.map((c) => {
+      const postedInvoices = (c.invoices || []).filter(
+        (inv) => inv.status !== 'DRAFT' && inv.status !== 'CANCELLED',
+      );
+      const totalInvoiced = postedInvoices.reduce(
+        (sum, inv) => sum + Number(inv.total_amount || 0),
+        0,
+      );
+
+      const postedPayments = (c.customer_payments || []).filter(
+        (p) => p.status === PaymentStatus.POSTED,
+      );
+      const totalReceived = postedPayments.reduce(
+        (sum, p) => sum + Number(p.amount || 0),
+        0,
+      );
+
+      const postedCreditNotes = (c.credit_notes || []).filter(
+        (cn) => cn.status !== 'CANCELLED',
+      );
+      const totalCreditNotes = postedCreditNotes.reduce(
+        (sum, cn) => sum + Number(cn.total_amount || 0),
+        0,
+      );
+
+      const openingBalance = Number(c.opening_balance || 0);
+      const outstandingBalance = Number(
+        (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
+      );
+
+      return Object.assign(c, {
+        total_invoiced: Number(totalInvoiced.toFixed(2)),
+        total_received: Number(totalReceived.toFixed(2)),
+        total_credit_notes: Number(totalCreditNotes.toFixed(2)),
+        outstanding_balance: outstandingBalance,
+      });
     });
   }
 
+  /**
+   * Find single customer by UUID with all relations.
+   */
   async findById(id: string): Promise<Customer> {
     const customer = await this.customerRepository.findOne({
       where: { id },
@@ -29,75 +121,163 @@ export class CustomersService {
         'invoices',
         'customer_payments',
         'customer_payments.receiving_account',
+        'customer_payments.allocations',
+        'credit_notes',
       ],
     });
-    if (!customer) throw new NotFoundException('Customer not found');
-    return customer;
+    if (!customer) {
+      throw new NotFoundException('Customer not found');
+    }
+
+    // Attach derived financial values
+    const postedInvoices = (customer.invoices || []).filter(
+      (inv) => inv.status !== 'DRAFT' && inv.status !== 'CANCELLED',
+    );
+    const totalInvoiced = postedInvoices.reduce(
+      (sum, inv) => sum + Number(inv.total_amount || 0),
+      0,
+    );
+
+    const postedPayments = (customer.customer_payments || []).filter(
+      (p) => p.status === PaymentStatus.POSTED,
+    );
+    const totalReceived = postedPayments.reduce(
+      (sum, p) => sum + Number(p.amount || 0),
+      0,
+    );
+
+    const postedCreditNotes = (customer.credit_notes || []).filter(
+      (cn) => cn.status !== 'CANCELLED',
+    );
+    const totalCreditNotes = postedCreditNotes.reduce(
+      (sum, cn) => sum + Number(cn.total_amount || 0),
+      0,
+    );
+
+    const openingBalance = Number(customer.opening_balance || 0);
+    const outstandingBalance = Number(
+      (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
+    );
+
+    return Object.assign(customer, {
+      total_invoiced: Number(totalInvoiced.toFixed(2)),
+      total_received: Number(totalReceived.toFixed(2)),
+      total_credit_notes: Number(totalCreditNotes.toFixed(2)),
+      outstanding_balance: outstandingBalance,
+    });
   }
 
-  async create(data: Partial<Customer>): Promise<Customer> {
-    // 1. Mandatory Customer Name
-    if (!data.name || !data.name.trim()) {
+  /**
+   * Create a new customer master entity.
+   */
+  async create(dto: CreateCustomerDto): Promise<Customer> {
+    // 1. Mandatory Customer Name validation
+    if (!dto.name || !dto.name.trim()) {
       throw new BadRequestException('Customer Name is mandatory.');
     }
+    const cleanName = dto.name.trim();
 
-    // 2. Mandatory Mobile Number & Format Validation
-    if (!data.mobile || !data.mobile.trim()) {
+    // 2. Mandatory Mobile Number format validation (exactly 10 digits starting with 6-9)
+    if (!dto.mobile || !dto.mobile.trim()) {
       throw new BadRequestException('Mobile Number is mandatory.');
     }
-    const cleanMobile = data.mobile.trim();
-    if (!/^[+0-9() -]{7,20}$/.test(cleanMobile)) {
+    const cleanMobile = dto.mobile.trim().replace(/\D/g, '');
+    if (cleanMobile.length !== 10 || !/^[6-9][0-9]{9}$/.test(cleanMobile)) {
       throw new BadRequestException(
-        'Invalid Mobile Number format. Please enter a valid phone number.',
+        'Mobile Number must be exactly 10 digits starting with 6, 7, 8, or 9 (cannot exceed 10 digits).',
       );
     }
 
-    // 3. Optional Email format validation
-    if (data.email && data.email.trim()) {
-      const cleanEmail = data.email.trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        throw new BadRequestException('Invalid Email address format.');
+    // 3. Optional Email format validation — strict rules:
+    //    • Exactly ONE @ symbol (not @@, not @@ anywhere)
+    //    • At least one character before @ (local part like "sowmi")
+    //    • Domain after @ must exist and contain a dot (like "gmail.com")
+    //    • Must end with a valid extension (.com, .in, .co, etc. min 2 letters)
+    //    Reject: @@, @gmail.com, sowmi@, sowmi@@gmail.com, sowmi@gmail, sowmi@.com
+    let cleanEmail: string | undefined = undefined;
+    if (dto.email && dto.email.trim()) {
+      cleanEmail = dto.email.trim().toLowerCase();
+      const atMatches = cleanEmail.match(/@/g);
+
+      if (!atMatches || atMatches.length === 0) {
+        throw new BadRequestException(
+          'Email must contain exactly one @ symbol (e.g. sowmi@gmail.com).',
+        );
+      } else if (atMatches.length > 1) {
+        throw new BadRequestException(
+          'Email cannot have more than one @ symbol. Remove extra @ (e.g. sowmi@gmail.com).',
+        );
+      } else {
+        const atIndex = cleanEmail.indexOf('@');
+        const localPart = cleanEmail.slice(0, atIndex);
+        const domainPart = cleanEmail.slice(atIndex + 1);
+
+        if (localPart.length === 0) {
+          throw new BadRequestException(
+            'Email must have a name before @ (e.g. sowmi@gmail.com). Format: name@domain.com',
+          );
+        } else if (domainPart.length === 0) {
+          throw new BadRequestException(
+            'Email must have a domain after @ (e.g. sowmi@gmail.com).',
+          );
+        } else if (!domainPart.includes('.')) {
+          throw new BadRequestException(
+            'Email domain must include a dot and extension (e.g. sowmi@gmail.com not sowmi@gmail).',
+          );
+        } else if (domainPart.startsWith('.')) {
+          throw new BadRequestException(
+            'Email domain cannot start with a dot (e.g. sowmi@gmail.com not sowmi@.com).',
+          );
+        } else if (!/^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
+          throw new BadRequestException(
+            'Invalid email format. Use format: sowmi@gmail.com',
+          );
+        }
       }
-      data.email = cleanEmail;
-    } else {
-      data.email = undefined;
     }
 
-    // 4. Optional GSTIN format validation (Indian 15-char format)
-    if (data.gstin && data.gstin.trim()) {
-      const cleanGstin = data.gstin.trim().toUpperCase();
+    // 4. Optional GSTIN format validation (strictly 15 characters)
+    let cleanGstin: string | undefined = undefined;
+    if (dto.gstin && dto.gstin.trim()) {
+      cleanGstin = dto.gstin.trim().toUpperCase();
+      if (cleanGstin.length !== 15) {
+        throw new BadRequestException(
+          `GSTIN must be exactly 15 characters. Currently entered ${cleanGstin.length} characters.`,
+        );
+      }
       if (
         !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
           cleanGstin,
         )
       ) {
         throw new BadRequestException(
-          'Invalid Indian GSTIN format. Expected 15-character alphanumeric format (e.g. 33AABCD1234E1Z5).',
+          'Invalid Indian GSTIN format. Expected 15 characters (e.g., 33AABCD1234E1Z5).',
         );
       }
-      data.gstin = cleanGstin;
-    } else {
-      data.gstin = undefined;
     }
 
-    // 5. Mandatory Billing Address
-    if (!data.billing_address || !data.billing_address.trim()) {
+    // 5. Mandatory Billing Address validation
+    if (!dto.billing_address || !dto.billing_address.trim()) {
       throw new BadRequestException('Billing Address is mandatory.');
     }
 
-    // 6. Mandatory State and State Code for GST treatment
-    if (
-      !data.state ||
-      !data.state.trim() ||
-      !data.state_code ||
-      !data.state_code.trim()
-    ) {
-      throw new BadRequestException(
-        'State and State Code are mandatory for GST treatment.',
-      );
+    // 6. Mandatory State and State Code validation with GST treatment rules
+    const stateValidation = validateStateAndCode(
+      dto.state,
+      dto.state_code,
+      cleanGstin,
+    );
+    if (!stateValidation.valid) {
+      throw new BadRequestException(stateValidation.error);
     }
 
-    // 7. Duplicate Checks (considering Mobile Number & GSTIN)
+    // 7. Opening Balance cannot be negative
+    const openingBalance = Number(dto.opening_balance) || 0;
+    if (openingBalance < 0) {
+      throw new BadRequestException('Opening balance cannot be negative.');
+    }
+
+    // 8. Duplicate Checks (considering Mobile Number & GSTIN)
     const existingMobile = await this.customerRepository.findOne({
       where: { mobile: cleanMobile },
     });
@@ -107,91 +287,255 @@ export class CustomersService {
       );
     }
 
-    if (data.gstin) {
+    if (cleanGstin) {
       const existingGstin = await this.customerRepository.findOne({
-        where: { gstin: data.gstin },
+        where: { gstin: cleanGstin },
       });
       if (existingGstin) {
         throw new ConflictException(
-          `A customer with GSTIN "${data.gstin}" already exists (${existingGstin.name} - ${existingGstin.customer_code}).`,
+          `A customer with GSTIN "${cleanGstin}" already exists (${existingGstin.name} - ${existingGstin.customer_code}).`,
         );
       }
     }
 
-    // 8. Auto-generate unique Customer ID if not supplied
-    if (!data.customer_code) {
+    // 9. Auto-generate unique Customer Code if not supplied
+    let customerCode = dto.customer_code?.trim();
+    if (!customerCode) {
       const count = await this.customerRepository.count();
-      data.customer_code = `CUST-${String(count + 1).padStart(4, '0')}`;
+      customerCode = `CUST-${String(count + 1).padStart(4, '0')}`;
+    } else {
+      const existingCode = await this.customerRepository.findOne({
+        where: { customer_code: customerCode },
+      });
+      if (existingCode) {
+        throw new ConflictException(`Customer code "${customerCode}" already exists.`);
+      }
     }
 
     const customer = this.customerRepository.create({
-      ...data,
-      name: data.name.trim(),
+      customer_code: customerCode,
+      name: cleanName,
+      business_name: dto.business_name?.trim() || null,
+      contact_person: dto.contact_person?.trim() || null,
       mobile: cleanMobile,
-      city: data.city?.trim() || 'Chennai',
-      state: data.state.trim(),
-      state_code: data.state_code.trim(),
-      opening_balance: Number(data.opening_balance) || 0,
+      email: cleanEmail || null,
+      gstin: cleanGstin || null,
+      billing_address: dto.billing_address.trim(),
+      city: dto.city?.trim() || 'Chennai',
+      state: dto.state.trim(),
+      state_code: dto.state_code.trim(),
+      pincode: dto.pincode?.trim() || null,
+      opening_balance: openingBalance,
+      status: dto.status || CustomerStatus.ACTIVE,
     });
 
-    return this.customerRepository.save(customer);
+    try {
+      return await this.customerRepository.save(customer);
+    } catch (error: any) {
+      if (error?.code === '23505') {
+        throw new ConflictException('A customer with this code, mobile, or GSTIN already exists.');
+      }
+      throw error;
+    }
   }
 
-  async update(id: string, data: Partial<Customer>): Promise<Customer> {
+  /**
+   * Update an existing customer record safely.
+   */
+  async update(id: string, dto: UpdateCustomerDto): Promise<Customer> {
     const customer = await this.findById(id);
 
-    // Mobile duplicate check on update
-    if (data.mobile && data.mobile.trim() !== customer.mobile) {
-      const cleanMobile = data.mobile.trim();
-      if (!/^[+0-9() -]{7,20}$/.test(cleanMobile)) {
-        throw new BadRequestException('Invalid Mobile Number format.');
+    // Mobile Number validation and duplicate check
+    let cleanMobile = customer.mobile;
+    if (dto.mobile !== undefined && dto.mobile.trim() !== customer.mobile) {
+      cleanMobile = dto.mobile.trim().replace(/\D/g, '');
+      if (cleanMobile.length !== 10 || !/^[6-9][0-9]{9}$/.test(cleanMobile)) {
+        throw new BadRequestException(
+          'Mobile Number must be exactly 10 digits starting with 6, 7, 8, or 9 (cannot exceed 10 digits).',
+        );
       }
       const existingMobile = await this.customerRepository.findOne({
         where: { mobile: cleanMobile },
       });
       if (existingMobile && existingMobile.id !== id) {
         throw new ConflictException(
-          `A customer with mobile number "${cleanMobile}" already exists.`,
+          `A customer with mobile number "${cleanMobile}" already exists (${existingMobile.name} - ${existingMobile.customer_code}).`,
         );
       }
       customer.mobile = cleanMobile;
     }
 
-    // GSTIN duplicate check on update
-    if (data.gstin && data.gstin.trim() !== customer.gstin) {
-      const cleanGstin = data.gstin.trim().toUpperCase();
-      if (
-        !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
-          cleanGstin,
-        )
-      ) {
-        throw new BadRequestException('Invalid Indian GSTIN format.');
+    // Email validation — same strict rules as create
+    if (dto.email !== undefined) {
+      const trimmedEmail = dto.email?.trim().toLowerCase() || '';
+      if (trimmedEmail) {
+        const atMatches = trimmedEmail.match(/@/g);
+        const atIndex = trimmedEmail.indexOf('@');
+        const localPart = atIndex >= 0 ? trimmedEmail.slice(0, atIndex) : '';
+        const domainPart = atIndex >= 0 ? trimmedEmail.slice(atIndex + 1) : '';
+
+        if (!atMatches || atMatches.length === 0) {
+          throw new BadRequestException(
+            'Email must contain exactly one @ symbol (e.g. sowmi@gmail.com).',
+          );
+        } else if (atMatches.length > 1) {
+          throw new BadRequestException(
+            'Email cannot have more than one @ symbol (e.g. sowmi@@gmail.com is invalid).',
+          );
+        } else if (localPart.length === 0) {
+          throw new BadRequestException(
+            'Email must have a name before @ (e.g. sowmi@gmail.com).',
+          );
+        } else if (domainPart.length === 0) {
+          throw new BadRequestException(
+            'Email must have a domain after @ (e.g. sowmi@gmail.com).',
+          );
+        } else if (!domainPart.includes('.')) {
+          throw new BadRequestException(
+            'Email domain must include a dot and extension (e.g. sowmi@gmail.com not sowmi@gmail).',
+          );
+        } else if (domainPart.startsWith('.')) {
+          throw new BadRequestException(
+            'Email domain cannot start with a dot (e.g. sowmi@gmail.com not sowmi@.com).',
+          );
+        } else if (!/^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/.test(trimmedEmail)) {
+          throw new BadRequestException(
+            'Invalid email format. Use format: sowmi@gmail.com',
+          );
+        }
+        customer.email = trimmedEmail;
+      } else {
+        customer.email = null;
       }
-      const existingGstin = await this.customerRepository.findOne({
-        where: { gstin: cleanGstin },
-      });
-      if (existingGstin && existingGstin.id !== id) {
-        throw new ConflictException(
-          `A customer with GSTIN "${cleanGstin}" already exists.`,
-        );
+    }
+
+    // GSTIN validation and duplicate check (strictly 15 characters)
+    let cleanGstin = customer.gstin;
+    if (dto.gstin !== undefined) {
+      const trimmed = dto.gstin?.trim() || '';
+      if (trimmed) {
+        const uppercaseGstin = trimmed.toUpperCase();
+        if (uppercaseGstin.length !== 15) {
+          throw new BadRequestException(
+            `GSTIN must be exactly 15 characters. Currently entered ${uppercaseGstin.length} characters.`,
+          );
+        }
+        if (
+          !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
+            uppercaseGstin,
+          )
+        ) {
+          throw new BadRequestException(
+            'Invalid Indian GSTIN format. Expected 15 characters (e.g., 33AABCD1234E1Z5).',
+          );
+        }
+        if (uppercaseGstin !== customer.gstin) {
+          const existingGstin = await this.customerRepository.findOne({
+            where: { gstin: uppercaseGstin },
+          });
+          if (existingGstin && existingGstin.id !== id) {
+            throw new ConflictException(
+              `A customer with GSTIN "${uppercaseGstin}" already exists (${existingGstin.name} - ${existingGstin.customer_code}).`,
+            );
+          }
+        }
+        cleanGstin = uppercaseGstin;
+      } else {
+        cleanGstin = null;
       }
       customer.gstin = cleanGstin;
     }
 
-    if (data.name) customer.name = data.name.trim();
-    if (data.business_name !== undefined) customer.business_name = data.business_name;
-    if (data.contact_person !== undefined) customer.contact_person = data.contact_person;
-    if (data.email !== undefined) customer.email = data.email?.trim() || undefined;
-    if (data.billing_address) customer.billing_address = data.billing_address.trim();
-    if (data.city) customer.city = data.city.trim();
-    if (data.state) customer.state = data.state.trim();
-    if (data.state_code) customer.state_code = data.state_code.trim();
-    if (data.status) customer.status = data.status;
+    // State & State Code validation if either is changed
+    const targetState = dto.state !== undefined ? dto.state.trim() : customer.state;
+    const targetStateCode =
+      dto.state_code !== undefined ? dto.state_code.trim() : customer.state_code;
 
-    return this.customerRepository.save(customer);
+    if (
+      dto.state !== undefined ||
+      dto.state_code !== undefined ||
+      dto.gstin !== undefined
+    ) {
+      const stateValidation = validateStateAndCode(
+        targetState,
+        targetStateCode,
+        cleanGstin || undefined,
+      );
+      if (!stateValidation.valid) {
+        throw new BadRequestException(stateValidation.error);
+      }
+      customer.state = targetState;
+      customer.state_code = targetStateCode;
+    }
+
+    // Email validation
+    if (dto.email !== undefined) {
+      const trimmedEmail = dto.email?.trim() || '';
+      if (trimmedEmail) {
+        const lower = trimmedEmail.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lower)) {
+          throw new BadRequestException('Invalid Email address format.');
+        }
+        customer.email = lower;
+      } else {
+        customer.email = null;
+      }
+    }
+
+    // Opening Balance - Protected from arbitrary changes
+    if (dto.opening_balance !== undefined) {
+      const openingBalance = Number(dto.opening_balance);
+      if (openingBalance < 0) {
+        throw new BadRequestException('Opening balance cannot be negative.');
+      }
+      customer.opening_balance = openingBalance;
+    }
+
+    // Customer Name
+    if (dto.name !== undefined) {
+      if (!dto.name.trim()) {
+        throw new BadRequestException('Customer Name cannot be empty.');
+      }
+      customer.name = dto.name.trim();
+    }
+
+    // Optional fields update
+    if (dto.business_name !== undefined) {
+      customer.business_name = dto.business_name?.trim() || null;
+    }
+    if (dto.contact_person !== undefined) {
+      customer.contact_person = dto.contact_person?.trim() || null;
+    }
+    if (dto.billing_address !== undefined) {
+      if (!dto.billing_address.trim()) {
+        throw new BadRequestException('Billing Address cannot be empty.');
+      }
+      customer.billing_address = dto.billing_address.trim();
+    }
+    if (dto.city !== undefined) {
+      customer.city = dto.city?.trim() || customer.city;
+    }
+    if (dto.pincode !== undefined) {
+      customer.pincode = dto.pincode?.trim() || null;
+    }
+    if (dto.status !== undefined) {
+      customer.status = dto.status;
+    }
+
+    try {
+      return await this.customerRepository.save(customer);
+    } catch (error: any) {
+      if (error?.code === '23505') {
+        throw new ConflictException('A customer with this mobile or GSTIN already exists.');
+      }
+      throw error;
+    }
   }
 
-  // Customer Profile, Ledger & Ageing (SRS Section 4.2)
+  /**
+   * Customer Profile, Derived Ledger & Receivables Ageing.
+   * Integrates invoices, credit notes, receipts, and allocations according to SRS Section 4.2.
+   */
   async getLedger(id: string) {
     const customer = await this.customerRepository.findOne({
       where: { id },
@@ -199,9 +543,14 @@ export class CustomersService {
         'invoices',
         'customer_payments',
         'customer_payments.receiving_account',
+        'customer_payments.allocations',
+        'credit_notes',
+        'credit_notes.invoice',
       ],
     });
-    if (!customer) throw new NotFoundException('Customer not found');
+    if (!customer) {
+      throw new NotFoundException('Customer not found');
+    }
 
     const invoices = (customer.invoices || []).sort(
       (a, b) =>
@@ -213,6 +562,11 @@ export class CustomersService {
         new Date(b.payment_date).getTime() - new Date(a.payment_date).getTime(),
     );
 
+    const creditNotes = (customer.credit_notes || []).sort(
+      (a, b) =>
+        new Date(b.credit_note_date).getTime() - new Date(a.credit_note_date).getTime(),
+    );
+
     // Filter posted invoices for accounting ledger calculations
     const postedInvoices = invoices.filter(
       (inv) => inv.status !== 'DRAFT' && inv.status !== 'CANCELLED',
@@ -221,14 +575,86 @@ export class CustomersService {
       (sum, inv) => sum + Number(inv.total_amount || 0),
       0,
     );
-    const totalPaid = payments.reduce(
+
+    // Filter active credit notes
+    const postedCreditNotes = creditNotes.filter((cn) => cn.status !== 'CANCELLED');
+    const totalCreditNotes = postedCreditNotes.reduce(
+      (sum, cn) => sum + Number(cn.total_amount || 0),
+      0,
+    );
+
+    // Total receipts received from customer (POSTED status)
+    const postedPayments = payments.filter((p) => p.status === PaymentStatus.POSTED);
+    const totalPaid = postedPayments.reduce(
       (sum, p) => sum + Number(p.amount || 0),
       0,
     );
-    const openingBalance = Number(customer.opening_balance || 0);
-    const outstandingBalance = Number(
-      (openingBalance + totalInvoiced - totalPaid).toFixed(2),
+
+    // Calculate payment allocations and unallocated advances
+    let totalAllocatedPayments = 0;
+    const formattedPayments = postedPayments.map((p) => {
+      const allocated = (p.allocations || []).reduce(
+        (acc, a) => acc + Number(a.allocated_amount || 0),
+        0,
+      );
+      totalAllocatedPayments += allocated;
+      const unallocated = Math.max(0, Number(p.amount || 0) - allocated);
+
+      return {
+        ...p,
+        allocated_amount: Number(allocated.toFixed(2)),
+        unallocated_amount: Number(unallocated.toFixed(2)),
+        receiving_account_name: p.receiving_account?.account_name || 'Bank Account',
+      };
+    });
+
+    const unallocatedAdvances = Math.max(
+      0,
+      Number((totalPaid - totalAllocatedPayments).toFixed(2)),
     );
+
+    const openingBalance = Number(customer.opening_balance || 0);
+
+    // Derived net outstanding balance
+    const outstandingBalance = Number(
+      (openingBalance + totalInvoiced - totalCreditNotes - totalPaid).toFixed(2),
+    );
+
+    // Format invoices with calculated GST amount and payment info
+    const formattedInvoices = invoices.map((inv) => {
+      const gstAmount = Number(
+        (
+          Number(inv.cgst_amount || 0) +
+          Number(inv.sgst_amount || 0) +
+          Number(inv.igst_amount || 0) +
+          Number(inv.cess_amount || 0)
+        ).toFixed(2),
+      );
+      return {
+        ...inv,
+        gst_amount: gstAmount,
+        amount_received: Number(inv.amount_paid || 0),
+        remaining_amount: Number(inv.balance_due || 0),
+      };
+    });
+
+    // Format credit notes with invoice reference
+    const formattedCreditNotes = creditNotes.map((cn) => {
+      const gstAmount = Number(
+        (
+          Number(cn.cgst_amount || 0) +
+          Number(cn.sgst_amount || 0) +
+          Number(cn.igst_amount || 0) +
+          Number(cn.cess_amount || 0)
+        ).toFixed(2),
+      );
+      return {
+        ...cn,
+        original_invoice_number: cn.invoice?.invoice_number || cn.invoice_id || '-',
+        gst_amount: gstAmount,
+        total_credit_amount: Number(cn.total_amount || 0),
+      };
+    });
 
     // Customer Ageing breakdown based on overdue posted invoices
     const now = new Date().getTime();
@@ -238,22 +664,57 @@ export class CustomersService {
     let days61_90 = 0;
     let above90 = 0;
 
+    const invoiceAgeingList: any[] = [];
+
     for (const inv of postedInvoices) {
       const bal = Number(inv.balance_due) || 0;
       if (bal <= 0) continue;
       const due = new Date(inv.due_date).getTime();
+      let bucket = 'CURRENT';
+
       if (due >= now) {
         current += bal;
+        bucket = 'CURRENT';
       } else {
         const daysPast = Math.floor((now - due) / (1000 * 60 * 60 * 24));
-        if (daysPast <= 30) days1_30 += bal;
-        else if (daysPast <= 60) days31_60 += bal;
-        else if (daysPast <= 90) days61_90 += bal;
-        else above90 += bal;
+        if (daysPast <= 30) {
+          days1_30 += bal;
+          bucket = '1_30_DAYS';
+        } else if (daysPast <= 60) {
+          days31_60 += bal;
+          bucket = '31_60_DAYS';
+        } else if (daysPast <= 90) {
+          days61_90 += bal;
+          bucket = '61_90_DAYS';
+        } else {
+          above90 += bal;
+          bucket = 'ABOVE_90_DAYS';
+        }
       }
+
+      invoiceAgeingList.push({
+        id: inv.id,
+        invoice_number: inv.invoice_number,
+        invoice_date: inv.invoice_date,
+        due_date: inv.due_date,
+        total_amount: Number(inv.total_amount),
+        balance_due: bal,
+        bucket,
+        days_overdue: due < now ? Math.floor((now - due) / (1000 * 60 * 60 * 24)) : 0,
+      });
     }
 
-    // Chronological statement ledger
+    // Determine last transaction date
+    const allDates: number[] = [
+      ...postedInvoices.map((inv) => new Date(inv.invoice_date).getTime()),
+      ...postedPayments.map((p) => new Date(p.payment_date).getTime()),
+      ...postedCreditNotes.map((cn) => new Date(cn.credit_note_date).getTime()),
+    ].filter((d) => !isNaN(d));
+
+    const lastTransactionDate =
+      allDates.length > 0 ? new Date(Math.max(...allDates)) : null;
+
+    // Chronological statement ledger with credit-note effects
     const statementEntries = [
       ...postedInvoices.map((inv) => ({
         date: inv.invoice_date,
@@ -264,7 +725,16 @@ export class CustomersService {
         credit: 0,
         status: inv.status,
       })),
-      ...payments.map((p) => ({
+      ...postedCreditNotes.map((cn) => ({
+        date: cn.credit_note_date,
+        type: 'CREDIT_NOTE',
+        ref_number: cn.credit_note_number,
+        description: `Credit Note #${cn.credit_note_number}: ${cn.reason}`,
+        debit: 0,
+        credit: Number(cn.total_amount),
+        status: cn.status,
+      })),
+      ...postedPayments.map((p) => ({
         date: p.payment_date,
         type: 'RECEIPT',
         ref_number: p.receipt_number,
@@ -287,12 +757,21 @@ export class CustomersService {
     });
 
     return {
-      customer,
+      customer: Object.assign(customer, {
+        total_invoiced: Number(totalInvoiced.toFixed(2)),
+        total_received: Number(totalPaid.toFixed(2)),
+        total_credit_notes: Number(totalCreditNotes.toFixed(2)),
+        outstanding_balance: outstandingBalance,
+      }),
       summary: {
         opening_balance: openingBalance,
         total_invoiced: Number(totalInvoiced.toFixed(2)),
+        total_credit_notes: Number(totalCreditNotes.toFixed(2)),
         total_paid: Number(totalPaid.toFixed(2)),
+        total_allocated_payments: Number(totalAllocatedPayments.toFixed(2)),
+        unallocated_advances: unallocatedAdvances,
         outstanding_balance: outstandingBalance,
+        last_transaction_date: lastTransactionDate,
       },
       ageing: {
         current: Number(current.toFixed(2)),
@@ -301,9 +780,11 @@ export class CustomersService {
         days61_90: Number(days61_90.toFixed(2)),
         above90: Number(above90.toFixed(2)),
         total_outstanding: outstandingBalance,
+        invoices: invoiceAgeingList,
       },
-      invoices,
-      payments,
+      invoices: formattedInvoices,
+      payments: formattedPayments,
+      credit_notes: formattedCreditNotes,
       ledger,
     };
   }

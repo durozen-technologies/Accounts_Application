@@ -17,6 +17,7 @@ import { AuditService } from '../audit/audit.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import PDFDocument = require('pdfkit');
 
 @Injectable()
 export class InvoicesService {
@@ -92,6 +93,471 @@ export class InvoicesService {
     return this.computeEffectiveStatus(invoice);
   }
 
+  async generateTaxInvoicePdf(invoiceId: string): Promise<{ filename: string; buffer: Buffer }> {
+    const invoice = await this.findById(invoiceId);
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 34 });
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const colors = {
+        teal: '#173e48',
+        ink: '#17223a',
+        muted: '#758195',
+        light: '#f6f8fb',
+        panel: '#fbfcfd',
+        border: '#e8edf3',
+        green: '#1b9e76',
+        red: '#d75a67',
+        amber: '#c18a2a',
+      };
+      const left = 34;
+      const right = doc.page.width - 34;
+      const width = right - left;
+      const bottom = doc.page.height - 30;
+      const formatINR = (value: number | string | null | undefined) =>
+        `INR ${new Intl.NumberFormat('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(Number(value) || 0)}`;
+      const formatDate = (value: Date | string | null | undefined) => {
+        if (!value) return '-';
+        const dateValue = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+        const date = new Date(`${dateValue}T12:00:00`);
+        return Number.isNaN(date.getTime())
+          ? '-'
+          : new Intl.DateTimeFormat('en-IN', {
+              day: '2-digit',
+              month: 'short',
+              year: 'numeric',
+            }).format(date);
+      };
+      const amountInWords = (value: number | string) => {
+        const number = Math.round(Math.abs(Number(value) || 0) * 100) / 100;
+        if (number === 0) return 'INR Zero Rupees Only';
+        const units = [
+          '',
+          'One',
+          'Two',
+          'Three',
+          'Four',
+          'Five',
+          'Six',
+          'Seven',
+          'Eight',
+          'Nine',
+          'Ten',
+          'Eleven',
+          'Twelve',
+          'Thirteen',
+          'Fourteen',
+          'Fifteen',
+          'Sixteen',
+          'Seventeen',
+          'Eighteen',
+          'Nineteen',
+        ];
+        const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+        const inWords = (n: number): string => {
+          if (n < 20) return units[n];
+          if (n < 100) return `${tens[Math.floor(n / 10)]}${n % 10 ? ` ${units[n % 10]}` : ''}`;
+          if (n < 1000) return `${units[Math.floor(n / 100)]} Hundred${n % 100 ? ` and ${inWords(n % 100)}` : ''}`;
+          if (n < 100000) return `${inWords(Math.floor(n / 1000))} Thousand${n % 1000 ? ` ${inWords(n % 1000)}` : ''}`;
+          if (n < 10000000) return `${inWords(Math.floor(n / 100000))} Lakh${n % 100000 ? ` ${inWords(n % 100000)}` : ''}`;
+          return `${inWords(Math.floor(n / 10000000))} Crore${n % 10000000 ? ` ${inWords(n % 10000000)}` : ''}`;
+        };
+        const whole = Math.floor(number);
+        const paise = Math.round((number - whole) * 100);
+        return `INR ${inWords(whole)} Rupees${paise ? ` and ${inWords(paise)} Paise` : ''} Only`;
+      };
+      const drawPanel = (x: number, y: number, w: number, h: number, fill = colors.panel) =>
+        doc.roundedRect(x, y, w, h, 6).fillAndStroke(fill, colors.border);
+      const items = [...(invoice.items || [])].sort((a, b) => a.sort_order - b.sort_order);
+      const isInterState = Boolean(invoice.place_of_supply && invoice.place_of_supply !== 'Tamil Nadu');
+
+      doc.font('Helvetica-Bold').fontSize(15).fillColor(colors.teal)
+        .text('DUROZEN TECHNOLOGIES PRIVATE LIMITED', left, 34, { width: 470 });
+      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+        .text('123 Tech Park, Anna Salai, Chennai, Tamil Nadu - 600002', left, 54);
+      doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.ink)
+        .text('GSTIN: 33AABCD1234E1Z5  |  State Code: 33 (Tamil Nadu)', left, 67);
+      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
+        .text('CIN: U72200TN2026PTC123456  |  Email: billing@durozen.com', left, 80);
+
+      const badgeWidth = 128;
+      doc.roundedRect(right - badgeWidth, 34, badgeWidth, 22, 4).fill(colors.teal);
+      doc.font('Helvetica-Bold').fontSize(9).fillColor('#ffffff')
+        .text('TAX INVOICE', right - badgeWidth, 41, { width: badgeWidth, align: 'center' });
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
+        .text(invoice.invoice_number, right - 210, 65, { width: 210, align: 'right' });
+      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+        .text('Status:', right - 108, 82, { width: 50, align: 'right' });
+      doc.font('Helvetica-Bold').fontSize(8).fillColor(
+        invoice.status === InvoiceStatus.CANCELLED ? colors.red : colors.green,
+      ).text(invoice.status, right - 52, 82, { width: 52, align: 'right' });
+      doc.moveTo(left, 101).lineTo(right, 101).strokeColor(colors.border).lineWidth(1).stroke();
+
+      const metaY = 112;
+      const metaHeight = 82;
+      const gap = 14;
+      const billWidth = Math.round((width - gap) / 2);
+      const detailsX = left + billWidth + gap;
+      const detailsWidth = width - billWidth - gap;
+      drawPanel(left, metaY, billWidth, metaHeight);
+      drawPanel(detailsX, metaY, detailsWidth, metaHeight);
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('BILLED TO (CUSTOMER):', left + 11, metaY + 10);
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
+        .text(invoice.customer?.name || '-', left + 11, metaY + 25, { width: billWidth - 22 });
+      doc.font('Helvetica').fontSize(7.8).fillColor(colors.muted)
+        .text(invoice.customer?.billing_address || 'Address on file', left + 11, metaY + 39, {
+          width: billWidth - 22,
+          height: 12,
+          ellipsis: true,
+        });
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.ink)
+        .text(`GSTIN: ${invoice.customer?.gstin || 'Unregistered / B2C'}`, left + 11, metaY + 55, {
+          width: billWidth - 22,
+          ellipsis: true,
+        });
+      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
+        .text(`State: ${invoice.customer?.state || 'Tamil Nadu'} (Code: ${invoice.customer?.state_code || '33'})`,
+          left + 11, metaY + 68, { width: billWidth - 22, ellipsis: true });
+
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('INVOICE DETAILS:', detailsX + 11, metaY + 10);
+      const invoiceDetails = [
+        ['Invoice Date:', formatDate(invoice.invoice_date)],
+        ['Due Date:', formatDate(invoice.due_date)],
+        ['Supply Date:', formatDate(invoice.supply_date || invoice.invoice_date)],
+        ['Place of Supply:', invoice.place_of_supply || 'Tamil Nadu'],
+        ['Reverse Charge (RCM):', invoice.is_reverse_charge ? 'YES' : 'NO'],
+      ];
+      invoiceDetails.forEach(([label, value], index) => {
+        const rowY = metaY + 24 + index * 11;
+        doc.font('Helvetica').fontSize(7.2).fillColor(colors.muted)
+          .text(label, detailsX + 11, rowY, { width: 102 });
+        doc.font('Helvetica-Bold').fontSize(7.2).fillColor(colors.ink)
+          .text(value, detailsX + 116, rowY, {
+            width: detailsWidth - 127,
+            align: 'right',
+            ellipsis: true,
+          });
+      });
+
+      let y = metaY + metaHeight + 14;
+      if (invoice.is_reverse_charge) {
+        const rcmTax =
+          Number(invoice.cgst_amount || 0) +
+          Number(invoice.sgst_amount || 0) +
+          Number(invoice.igst_amount || 0) +
+          Number(invoice.cess_amount || 0);
+        doc.roundedRect(left, y, width, 34, 5).fillAndStroke('#fff9ed', '#f3e5c9');
+        doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#694b14')
+          .text('REVERSE CHARGE DECLARATION', left + 10, y + 7);
+        doc.font('Helvetica').fontSize(7).fillColor('#694b14')
+          .text(`Tax is payable by the recipient under reverse charge. Tax amount: ${formatINR(rcmTax)}.`,
+            left + 10, y + 19, { width: width - 20 });
+        y += 42;
+      }
+
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('INVOICE ITEMS', left, y);
+      y += 12;
+      const itemHeaders = ['#', 'ITEM DESCRIPTION', 'HSN/SAC', 'QTY', 'UNIT', 'RATE', 'DISC', 'TAXABLE', 'TAX RATE', 'TOTAL'];
+      const itemWidths = [24, 180, 60, 50, 48, 78, 58, 95, 60, width - 653];
+      const drawItemHeader = (headerY: number) => {
+        doc.roundedRect(left, headerY, width, 23, 3).fill(colors.light);
+        let x = left;
+        itemHeaders.forEach((header, index) => {
+          doc.font('Helvetica-Bold').fontSize(6.7).fillColor(colors.muted)
+            .text(header, x + 5, headerY + 7, {
+              width: itemWidths[index] - 10,
+              align: index >= 5 ? 'right' : index === 3 ? 'center' : 'left',
+              lineBreak: false,
+            });
+          x += itemWidths[index];
+        });
+        return headerY + 23;
+      };
+      y = drawItemHeader(y);
+      if (items.length === 0) {
+        doc.rect(left, y, width, 27).fillAndStroke('#ffffff', colors.border);
+        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+          .text('No invoice line items.', left + 8, y + 9);
+        y += 27;
+      }
+      for (const [index, item] of items.entries()) {
+        const descriptionHeight = doc.font('Helvetica').fontSize(7.2).heightOfString(item.description || '-', {
+          width: itemWidths[1] - 12,
+        });
+        const rowHeight = Math.max(24, descriptionHeight + 10);
+        if (y + rowHeight > bottom - 18) {
+          doc.addPage();
+          y = 35;
+          doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+            .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+          y += 18;
+          y = drawItemHeader(y);
+        }
+        doc.rect(left, y, width, rowHeight)
+          .fillAndStroke(index % 2 === 0 ? '#ffffff' : colors.panel, colors.border);
+        const row = [
+          String(index + 1),
+          item.description || '-',
+          item.hsn_sac || '-',
+          Number(item.quantity || 0).toFixed(3),
+          item.unit || 'NOS',
+          formatINR(item.unit_price),
+          Number(item.discount_amount) > 0 ? formatINR(item.discount_amount) : '-',
+          formatINR(item.taxable_value),
+          `${Number(item.tax_rate || 0).toFixed(2)}%`,
+          formatINR(item.total_amount),
+        ];
+        let x = left;
+        row.forEach((value, column) => {
+          doc.font(column === 9 ? 'Helvetica-Bold' : 'Helvetica')
+            .fontSize(7.2)
+            .fillColor(column === 9 ? colors.ink : colors.muted)
+            .text(value, x + 5, y + 7, {
+              width: itemWidths[column] - 10,
+              align: column >= 5 ? 'right' : column === 3 ? 'center' : 'left',
+              ellipsis: column !== 1,
+            });
+          x += itemWidths[column];
+        });
+        y += rowHeight;
+      }
+
+      const taxMap = new Map<string, {
+        hsn: string;
+        rate: number;
+        taxable: number;
+        cgst: number;
+        sgst: number;
+        igst: number;
+        cess: number;
+        totalTax: number;
+      }>();
+      for (const item of items) {
+        const hsn = item.hsn_sac || 'N/A';
+        const rate = Number(item.tax_rate) || 0;
+        const key = `${hsn}_${rate}`;
+        const row = taxMap.get(key) || {
+          hsn,
+          rate,
+          taxable: 0,
+          cgst: 0,
+          sgst: 0,
+          igst: 0,
+          cess: 0,
+          totalTax: 0,
+        };
+        const taxable = Number(item.taxable_value) || 0;
+        const tax = (taxable * rate) / 100;
+        const cess = (taxable * (Number(item.cess_rate) || 0)) / 100;
+        row.taxable += taxable;
+        if (isInterState) {
+          row.igst += tax;
+        } else {
+          row.cgst += tax / 2;
+          row.sgst += tax / 2;
+        }
+        row.cess += cess;
+        row.totalTax += tax + cess;
+        taxMap.set(key, row);
+      }
+
+      const taxRows = Array.from(taxMap.values());
+      const taxHeaderY = y + 12;
+      const taxColumnLabels = isInterState
+        ? ['HSN/SAC', 'TAXABLE VALUE', 'IGST AMOUNT', 'CESS', 'TOTAL TAX']
+        : ['HSN/SAC', 'TAXABLE VALUE', 'CGST AMOUNT', 'SGST AMOUNT', 'CESS', 'TOTAL TAX'];
+      const taxWidths = isInterState
+        ? [180, 150, 150, 120, width - 600]
+        : [180, 120, 120, 120, 100, width - 640];
+      const taxTableHeight = 22 + Math.max(1, taxRows.length) * 22;
+      if (taxHeaderY + 12 + taxTableHeight > bottom - 20) {
+        doc.addPage();
+        y = 35;
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+        y += 18;
+      }
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('TAX COMPONENT & HSN/SAC SUMMARY', left, y + 10);
+      const taxY = y + 22;
+      doc.roundedRect(left, taxY, width, 22, 3).fill(colors.light);
+      let taxX = left;
+      taxColumnLabels.forEach((label, index) => {
+        doc.font('Helvetica-Bold').fontSize(6.8).fillColor(colors.muted)
+          .text(label, taxX + 6, taxY + 7, {
+            width: taxWidths[index] - 12,
+            align: index > 0 ? 'right' : 'left',
+            lineBreak: false,
+          });
+        taxX += taxWidths[index];
+      });
+      let taxRowY = taxY + 22;
+      for (const [index, row] of taxRows.entries()) {
+        doc.rect(left, taxRowY, width, 22)
+          .fillAndStroke(index % 2 === 0 ? '#ffffff' : colors.panel, colors.border);
+        const values = isInterState
+          ? [`${row.hsn} (${row.rate}%)`, formatINR(row.taxable), formatINR(row.igst), formatINR(row.cess), formatINR(row.totalTax)]
+          : [`${row.hsn} (${row.rate}%)`, formatINR(row.taxable), formatINR(row.cgst), formatINR(row.sgst), formatINR(row.cess), formatINR(row.totalTax)];
+        let x = left;
+        values.forEach((value, column) => {
+          doc.font(column === values.length - 1 ? 'Helvetica-Bold' : 'Helvetica')
+            .fontSize(7.2)
+            .fillColor(column === values.length - 1 ? colors.ink : colors.muted)
+            .text(value, x + 6, taxRowY + 7, {
+              width: taxWidths[column] - 12,
+              align: column > 0 ? 'right' : 'left',
+              ellipsis: true,
+            });
+          x += taxWidths[column];
+        });
+        taxRowY += 22;
+      }
+      if (taxRows.length === 0) taxRowY += 22;
+      y = taxRowY + 12;
+
+      const wordsText = amountInWords(invoice.total_amount);
+      const wordsHeight = doc.font('Helvetica-Bold').fontSize(8.5).heightOfString(wordsText, {
+        width: width - 20,
+      });
+      const wordsBoxHeight = Math.max(36, wordsHeight + 20);
+      if (y + wordsBoxHeight + 12 > bottom - 90) {
+        doc.addPage();
+        y = 35;
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+        y += 18;
+      }
+      drawPanel(left, y, width, wordsBoxHeight);
+      doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.muted)
+        .text('AMOUNT CHARGEABLE (IN WORDS):', left + 10, y + 8);
+      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(colors.teal)
+        .text(wordsText, left + 10, y + 19, { width: width - 20 });
+      y += wordsBoxHeight + 12;
+
+      const discounts = Number(invoice.discount_amount) || 0;
+      const totals: [string, string, string?][] = [
+        ['Gross Subtotal:', formatINR(invoice.subtotal)],
+        ...(discounts > 0 ? [['Total Discounts:', `- ${formatINR(discounts)}`, colors.red] as [string, string, string]] : []),
+        ['Taxable Amount:', formatINR(invoice.taxable_amount)],
+        ...(Number(invoice.cgst_amount) > 0
+          ? [[invoice.is_reverse_charge ? 'CGST (recipient payable under RCM):' : 'Central GST (CGST):', formatINR(invoice.cgst_amount)] as [string, string]]
+          : []),
+        ...(Number(invoice.sgst_amount) > 0
+          ? [[invoice.is_reverse_charge ? 'SGST (recipient payable under RCM):' : 'State GST (SGST):', formatINR(invoice.sgst_amount)] as [string, string]]
+          : []),
+        ...(Number(invoice.igst_amount) > 0
+          ? [[invoice.is_reverse_charge ? 'IGST (recipient payable under RCM):' : 'Integrated GST (IGST):', formatINR(invoice.igst_amount)] as [string, string]]
+          : []),
+        ...(Number(invoice.cess_amount) > 0
+          ? [[invoice.is_reverse_charge ? 'Cess (recipient payable under RCM):' : 'GST Cess:', formatINR(invoice.cess_amount)] as [string, string]]
+          : []),
+        ...(Number(invoice.rounding_adjustment) !== 0
+          ? [['Rounding Adjustment:', Number(invoice.rounding_adjustment).toFixed(2)] as [string, string]]
+          : []),
+        ['Invoice Total:', formatINR(invoice.total_amount), colors.teal],
+        ['Amount Paid / Allocated:', formatINR(invoice.amount_paid || 0), colors.green],
+        ['Balance Due:', formatINR(invoice.balance_due), colors.amber],
+      ];
+      const bankLines = [
+        ['Bank Name:', 'HDFC Bank Ltd.'],
+        ['Account Name:', 'Durozen Technologies Pvt. Ltd.'],
+        ['Account Number:', '50200012345678'],
+        ['IFSC Code:', 'HDFC0001234'],
+        ['Branch:', 'Anna Salai, Chennai'],
+      ];
+      const totalsHeight = 28 + totals.length * 12;
+      const sectionHeight = Math.max(94, totalsHeight);
+      if (y + sectionHeight > bottom - 62) {
+        doc.addPage();
+        y = 35;
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+        y += 18;
+      }
+      const columnGap = 14;
+      const halfWidth = (width - columnGap) / 2;
+      const totalsX = left + halfWidth + columnGap;
+      drawPanel(left, y, halfWidth, sectionHeight);
+      drawPanel(totalsX, y, halfWidth, sectionHeight, colors.light);
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.teal)
+        .text('BANK DETAILS FOR PAYMENT', left + 10, y + 10);
+      bankLines.forEach(([label, value], index) => {
+        const lineY = y + 26 + index * 12;
+        doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted).text(label, left + 10, lineY);
+        doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.ink)
+          .text(value, left + 100, lineY, { width: halfWidth - 110, align: 'right', ellipsis: true });
+      });
+      totals.forEach(([label, value, color], index) => {
+        const lineY = y + 10 + index * 12;
+        doc.font(label === 'Invoice Total:' || label === 'Balance Due:' ? 'Helvetica-Bold' : 'Helvetica')
+          .fontSize(7.3)
+          .fillColor(colors.muted)
+          .text(label, totalsX + 10, lineY, { width: halfWidth - 120, ellipsis: true });
+        doc.font('Helvetica-Bold').fontSize(7.3).fillColor(color || colors.ink)
+          .text(value, totalsX + halfWidth - 110, lineY, { width: 100, align: 'right' });
+      });
+      y += sectionHeight + 10;
+
+      for (const [label, value] of [
+        ['Customer Notes:', invoice.notes],
+        ['Terms & Conditions:', invoice.terms],
+      ] as const) {
+        if (!value) continue;
+        const textHeight = doc.font('Helvetica').fontSize(7.5).heightOfString(value, { width: width - 110 });
+        const blockHeight = Math.max(20, textHeight + 9);
+        if (y + blockHeight > bottom - 58) {
+          doc.addPage();
+          y = 35;
+          doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+            .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+          y += 18;
+        }
+        doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+          .text(label, left, y, { width: 105 });
+        doc.font('Helvetica').fontSize(7.5).fillColor(colors.ink)
+          .text(value, left + 110, y, { width: width - 110 });
+        y += blockHeight + 4;
+      }
+
+      if (y + 52 > bottom) {
+        doc.addPage();
+        y = 35;
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
+          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+        y += 18;
+      }
+      doc.moveTo(left, y).lineTo(right, y).strokeColor(colors.border).lineWidth(1).stroke();
+      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
+        .text('This is a computer-generated tax invoice.', left, y + 10);
+      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+        .text('Subject to Chennai jurisdiction.', left, y + 22);
+      doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.teal)
+        .text('For DUROZEN TECHNOLOGIES PVT. LTD.', right - 230, y + 10, {
+          width: 230,
+          align: 'center',
+        });
+      doc.moveTo(right - 150, y + 39).lineTo(right - 55, y + 39)
+        .strokeColor(colors.muted).lineWidth(0.6).stroke();
+      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+        .text('Authorized Signatory', right - 150, y + 42, { width: 95, align: 'center' });
+      doc.end();
+    });
+
+    return {
+      filename: `Invoice-${invoice.invoice_number.replace(/[^a-zA-Z0-9-]/g, '-')}.pdf`,
+      buffer,
+    };
+  }
+
   /**
    * Calculate invoice totals with defined calculation order:
    * 1. Line subtotal = quantity * unit_price
@@ -115,14 +581,34 @@ export class InvoicesService {
     const itemsToSave: Partial<InvoiceItem>[] = [];
 
     const rawItems = dto.items || [];
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw new BadRequestException('Invoice must contain at least one line item.');
+    }
+
     for (let i = 0; i < rawItems.length; i++) {
       const item = rawItems[i];
-      const qty = Number(item.quantity) || 1;
-      const rate = Number(item.unit_price) || 0;
+      if (!item.description || !String(item.description).trim()) {
+        throw new BadRequestException(`Line item #${i + 1} must have a description.`);
+      }
+
+      const qty = Number(item.quantity);
+      if (isNaN(qty) || qty <= 0) {
+        throw new BadRequestException(`Line item #${i + 1} quantity must be greater than zero.`);
+      }
+
+      const rate = Number(item.unit_price);
+      if (isNaN(rate) || rate < 0) {
+        throw new BadRequestException(`Line item #${i + 1} unit price cannot be negative.`);
+      }
+
       const lineSubtotal = Number((qty * rate).toFixed(2));
 
       // Defined calculation order for discounts
       const discountPct = Number(item.discount_percent) || 0;
+      if (discountPct < 0 || discountPct > 100) {
+        throw new BadRequestException(`Line item #${i + 1} discount percentage must be between 0 and 100.`);
+      }
+
       let lineDiscount = 0;
       if (discountPct > 0) {
         lineDiscount = Number(((lineSubtotal * discountPct) / 100).toFixed(2));
@@ -130,9 +616,20 @@ export class InvoicesService {
         lineDiscount = Number(Number(item.discount_amount).toFixed(2));
       }
 
+      if (lineDiscount > lineSubtotal) {
+        throw new BadRequestException(`Line item #${i + 1} discount (₹${lineDiscount}) cannot exceed line subtotal (₹${lineSubtotal}).`);
+      }
+
       const taxableVal = Math.max(0, Number((lineSubtotal - lineDiscount).toFixed(2)));
-      const taxRate = Number(item.tax_rate) !== undefined ? Number(item.tax_rate) : 18;
+      const taxRate = Number(item.tax_rate) !== undefined && !isNaN(Number(item.tax_rate)) ? Number(item.tax_rate) : 18;
+      if (taxRate < 0) {
+        throw new BadRequestException(`Line item #${i + 1} tax rate cannot be negative.`);
+      }
+
       const cessRate = Number(item.cess_rate) || 0;
+      if (cessRate < 0) {
+        throw new BadRequestException(`Line item #${i + 1} cess rate cannot be negative.`);
+      }
 
       let cgst = 0;
       let sgst = 0;
@@ -208,6 +705,19 @@ export class InvoicesService {
   }
 
   async createDraft(dto: any, userId: string): Promise<Invoice> {
+    if (!dto.customer_id) {
+      throw new BadRequestException('Customer is mandatory.');
+    }
+    if (!dto.invoice_date) {
+      throw new BadRequestException('Invoice Date is mandatory.');
+    }
+    if (!dto.due_date) {
+      throw new BadRequestException('Due Date is mandatory.');
+    }
+    if (new Date(dto.due_date) < new Date(dto.invoice_date)) {
+      throw new BadRequestException('Due Date cannot be earlier than Invoice Date.');
+    }
+
     const activeFy = await this.companyService.getActiveFinancialYear();
     if (!activeFy) throw new BadRequestException('No active financial year found');
 
@@ -541,6 +1051,11 @@ export class InvoicesService {
     if (totalAmount <= 0) {
       throw new BadRequestException('Credit note total must be greater than zero');
     }
+    if (totalAmount > Number(invoice.balance_due)) {
+      throw new BadRequestException(
+        `Credit note total (₹${totalAmount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
+      );
+    }
 
     console.log('[DEBUG createCreditNote] invoiceId:', invoiceId, 'invoice.id:', invoice?.id);
     return this.dataSource.transaction(async (manager) => {
@@ -680,6 +1195,11 @@ export class InvoicesService {
     if (amount <= 0) {
       throw new BadRequestException('Payment amount must be greater than zero');
     }
+    if (amount > Number(invoice.balance_due)) {
+      throw new BadRequestException(
+        `Payment amount (₹${amount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
+      );
+    }
 
     const receipt = await this.receivablesService.createReceipt(
       {
@@ -712,7 +1232,8 @@ export class InvoicesService {
       },
     });
 
-    return this.findById(invoice.id);
+    const updated = await this.findById(invoice.id);
+    return Object.assign(updated, { latest_receipt: receipt });
   }
 
   /**
@@ -720,5 +1241,12 @@ export class InvoicesService {
    */
   async getInvoiceHistory(id: string) {
     return this.auditService.findByEntity('INVOICE', id);
+  }
+
+  /**
+   * Get all payments recorded against this invoice
+   */
+  async getInvoicePayments(id: string) {
+    return this.receivablesService.getPaymentsForInvoice(id);
   }
 }

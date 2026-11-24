@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
-import { formatINR, formatDate } from '../../lib/format';
+import { formatINR, formatDate, numberToIndianWords } from '../../lib/format';
 import api from '../../lib/api';
 import {
   PlusCircle,
@@ -16,11 +16,13 @@ import {
   Search,
   CreditCard,
   RotateCcw,
+  Download,
   History,
   FileText,
   AlertTriangle,
   Building,
   Check,
+  Receipt,
 } from 'lucide-react';
 
 export default function InvoicesPage() {
@@ -29,7 +31,11 @@ export default function InvoicesPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [selectedInvoice, setSelectedInvoice] = useState<any | null>(null);
-  const [activeModalTab, setActiveModalTab] = useState<'INVOICE' | 'HISTORY' | 'CREDIT_NOTES'>('INVOICE');
+  const [activeModalTab, setActiveModalTab] = useState<'INVOICE' | 'HISTORY' | 'CREDIT_NOTES' | 'PAYMENTS'>('INVOICE');
+
+  // Payments state
+  const [invoicePayments, setInvoicePayments] = useState<any[]>([]);
+  const [loadingPayments, setLoadingPayments] = useState(false);
 
   // Audit history state
   const [historyLogs, setHistoryLogs] = useState<any[]>([]);
@@ -50,6 +56,7 @@ export default function InvoicesPage() {
   const [referenceNumber, setReferenceNumber] = useState('');
   const [paymentRemarks, setPaymentRemarks] = useState('');
   const [submittingPayment, setSubmittingPayment] = useState(false);
+  const [paymentErrors, setPaymentErrors] = useState<Record<string, string>>({});
 
   // Credit Note Modal State
   const [creditNoteModalOpen, setCreditNoteModalOpen] = useState(false);
@@ -60,6 +67,7 @@ export default function InvoicesPage() {
   const [creditTax, setCreditTax] = useState('');
   const [creditTotal, setCreditTotal] = useState('');
   const [submittingCreditNote, setSubmittingCreditNote] = useState(false);
+  const [creditNoteErrors, setCreditNoteErrors] = useState<Record<string, string>>({});
 
   const loadInvoices = async () => {
     setLoading(true);
@@ -84,6 +92,52 @@ export default function InvoicesPage() {
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const downloadInvoicePdf = async (invoiceId: string, invoiceNumber: string) => {
+    try {
+      const response = await api.get(`/invoices/${invoiceId}/pdf`, { responseType: 'blob' });
+      const blob = response.data instanceof Blob
+        ? response.data
+        : new Blob([response.data], { type: 'application/pdf' });
+      if (blob.type && !blob.type.includes('pdf')) {
+        const errorText = await blob.text();
+        throw new Error(errorText || 'Server returned an invalid invoice document');
+      }
+
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Invoice-${invoiceNumber.replace(/[^a-zA-Z0-9-]/g, '-')}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      let message = error instanceof Error ? error.message : 'Failed to download tax invoice PDF';
+      const responseData =
+        typeof error === 'object' && error !== null && 'response' in error
+          ? (error as { response?: { data?: unknown } }).response?.data
+          : undefined;
+      if (responseData instanceof Blob) {
+        const errorBody = await responseData.text();
+        try {
+          const parsed = JSON.parse(errorBody);
+          message = parsed.message || parsed.error?.message || message;
+        } catch {
+          if (errorBody) message = errorBody;
+        }
+      }
+      alert(message);
+    }
+  };
+
+  const printInvoice = () => {
+    if (activeModalTab !== 'INVOICE') {
+      alert('Open the Tax Invoice tab before printing');
+      return;
+    }
+    window.print();
   };
 
   useEffect(() => {
@@ -127,6 +181,19 @@ export default function InvoicesPage() {
     }
   };
 
+  const handleFetchPayments = async (invId: string) => {
+    setLoadingPayments(true);
+    try {
+      const res = await api.get(`/invoices/${invId}/payments`);
+      setInvoicePayments(res.data.data || []);
+    } catch (err) {
+      console.error('Failed to load invoice payments', err);
+      setInvoicePayments([]);
+    } finally {
+      setLoadingPayments(false);
+    }
+  };
+
   const handlePost = async (id: string) => {
     if (!confirm('Post this invoice? This assigns a unique statutory financial-year invoice number (DZT/INV/2026-27/XXXX) and posts double-entry journal transactions into the ledger.')) {
       return;
@@ -161,19 +228,46 @@ export default function InvoicesPage() {
     setPaymentInvoice(inv);
     setPaymentAmount(String(inv.balance_due || inv.total_amount));
     setPaymentRemarks(`Payment for Invoice ${inv.invoice_number}`);
+    setPaymentErrors({});
     setPaymentModalOpen(true);
+  };
+
+  const clearPaymentError = (field: string) => {
+    setPaymentErrors((previous) => {
+      const next = { ...previous };
+      delete next[field];
+      return next;
+    });
+  };
+
+  const clearCreditNoteError = (field: string) => {
+    setCreditNoteErrors((previous) => {
+      const next = { ...previous };
+      delete next[field];
+      return next;
+    });
   };
 
   const handleRecordPaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentInvoice) return;
-    if (!paymentAmount || Number(paymentAmount) <= 0) {
-      alert('Please enter a valid payment amount');
+    const errors: Record<string, string> = {};
+    const amount = Number(paymentAmount);
+    if (!paymentDate) errors.date = 'Please enter the payment date.';
+    if (!paymentAmount || !Number.isFinite(amount) || amount <= 0) {
+      errors.amount = 'Please enter an amount greater than zero.';
+    } else if (amount > Number(paymentInvoice.balance_due)) {
+      errors.amount = `Payment amount cannot exceed the balance due of ${formatINR(paymentInvoice.balance_due)}.`;
+    }
+    if (!paymentMode) errors.mode = 'Please select a payment mode.';
+    if (!receivingAccountId) errors.account = 'Please select a receiving account.';
+    setPaymentErrors(errors);
+    if (Object.keys(errors).length > 0) {
       return;
     }
     setSubmittingPayment(true);
     try {
-      await api.post(`/invoices/${paymentInvoice.id}/payments`, {
+      const res = await api.post(`/invoices/${paymentInvoice.id}/payments`, {
         amount: Number(paymentAmount),
         payment_date: paymentDate,
         payment_mode: paymentMode,
@@ -181,11 +275,32 @@ export default function InvoicesPage() {
         reference_number: referenceNumber,
         remarks: paymentRemarks,
       });
-      alert('Payment recorded successfully! Receivables and invoice balance updated.');
+
+      // Auto download receipt PDF upon payment success (SRS 4.4 / User request)
+      const latestReceipt = res.data?.data?.latest_receipt;
+      if (latestReceipt?.id) {
+        try {
+          const pdfRes = await api.get(`/receipts/${latestReceipt.id}/pdf`, { responseType: 'blob' });
+          const blob = new Blob([pdfRes.data], { type: 'application/pdf' });
+          const url = window.URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `Receipt-${latestReceipt.receipt_number || 'receipt'}.pdf`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.URL.revokeObjectURL(url);
+        } catch (pdfErr) {
+          console.error('Receipt PDF auto-download error:', pdfErr);
+        }
+      }
+
+      alert('Payment recorded successfully! Receivables and invoice balance updated. Official receipt PDF downloaded.');
       setPaymentModalOpen(false);
       loadInvoices();
       if (selectedInvoice && selectedInvoice.id === paymentInvoice.id) {
         handleOpenView(paymentInvoice);
+        handleFetchPayments(paymentInvoice.id);
       }
     } catch (err: any) {
       alert(err.response?.data?.error?.message || 'Failed to record payment');
@@ -201,6 +316,7 @@ export default function InvoicesPage() {
     const taxAmt = Number(inv.cgst_amount || 0) + Number(inv.sgst_amount || 0) + Number(inv.igst_amount || 0);
     setCreditTax(String(taxAmt));
     setCreditTotal(String(inv.total_amount || 0));
+    setCreditNoteErrors({});
     setCreditNoteModalOpen(true);
   };
 
@@ -208,8 +324,16 @@ export default function InvoicesPage() {
     e.preventDefault();
     if (!creditNoteInvoice) return;
     const total = Number(creditTotal);
-    if (!total || total <= 0) {
-      alert('Please enter a valid credit note amount');
+    const errors: Record<string, string> = {};
+    if (!creditNoteDate) errors.date = 'Please enter the credit note date.';
+    if (!creditNoteReason) errors.reason = 'Please select a credit note reason.';
+    if (!creditTotal || !Number.isFinite(total) || total <= 0) {
+      errors.total = 'Please enter a credit note total greater than zero.';
+    } else if (total > Number(creditNoteInvoice.balance_due)) {
+      errors.total = `Credit note total cannot exceed the remaining balance of ${formatINR(creditNoteInvoice.balance_due)}.`;
+    }
+    setCreditNoteErrors(errors);
+    if (Object.keys(errors).length > 0) {
       return;
     }
     setSubmittingCreditNote(true);
@@ -252,7 +376,7 @@ export default function InvoicesPage() {
   const totalOverdue = invoices.filter((i) => i.status === 'OVERDUE').reduce((acc, i) => acc + Number(i.balance_due || 0), 0);
 
   return (
-    <div className="flex min-h-screen bg-[#f6f8fb]">
+    <div className="invoices-page flex min-h-screen bg-[#f6f8fb]">
       <Sidebar />
 
       <main className="flex-1 flex flex-col min-w-0">
@@ -450,6 +574,20 @@ export default function InvoicesPage() {
                               </button>
                             )}
 
+                            {inv.status !== 'DRAFT' && (
+                              <button
+                                onClick={() => {
+                                  handleOpenView(inv);
+                                  setActiveModalTab('PAYMENTS');
+                                  handleFetchPayments(inv.id);
+                                }}
+                                title="Payment History & Receipts"
+                                className="p-1.5 rounded-md hover:bg-[#edf6f4] text-[#173e48] transition-colors"
+                              >
+                                <Receipt className="h-4 w-4" />
+                              </button>
+                            )}
+
                             {inv.status !== 'CANCELLED' && inv.status !== 'PAID' && (
                               <button
                                 onClick={() => handleCancel(inv.id)}
@@ -472,10 +610,10 @@ export default function InvoicesPage() {
 
         {/* Invoice Detail / Printable Tax Invoice Modal */}
         {selectedInvoice && (
-          <div className="fixed inset-0 z-50 bg-[#0a2025]/60 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl max-w-4xl w-full p-6 space-y-6 max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e8edf3]">
+          <div className="invoice-modal-overlay fixed inset-0 z-50 bg-[#0a2025]/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="invoice-modal-container bg-white rounded-xl max-w-4xl w-full p-6 space-y-6 max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e8edf3]">
               {/* Top Modal Controls */}
-              <div className="flex items-center justify-between pb-3 border-b border-[#e8edf3]">
+              <div className="no-print flex items-center justify-between pb-3 border-b border-[#e8edf3]">
                 <div className="flex items-center gap-3">
                   <button
                     onClick={() => setActiveModalTab('INVOICE')}
@@ -514,14 +652,37 @@ export default function InvoicesPage() {
                     <RotateCcw className="h-3.5 w-3.5" /> Credit Notes (
                     {selectedInvoice.credit_notes?.length || 0})
                   </button>
+                  <button
+                    onClick={() => {
+                      setActiveModalTab('PAYMENTS');
+                      handleFetchPayments(selectedInvoice.id);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                      activeModalTab === 'PAYMENTS'
+                        ? 'bg-[#173e48] text-white'
+                        : 'bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
+                    }`}
+                  >
+                    <Receipt className="h-3.5 w-3.5" /> Payments (
+                    {selectedInvoice.payment_allocations?.length || invoicePayments.length || 0})
+                  </button>
                 </div>
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => window.print()}
-                    className="px-3 py-1.5 rounded-lg bg-[#f6f8fb] hover:bg-[#edf6f4] text-[#17223a] text-xs font-semibold flex items-center gap-1.5 border border-[#e8edf3]"
+                    onClick={() =>
+                      downloadInvoicePdf(selectedInvoice.id, selectedInvoice.invoice_number)
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#2059bd] text-white text-xs font-semibold flex items-center gap-1.5"
                   >
-                    <Printer className="h-3.5 w-3.5 text-[#758195]" /> Print / Download PDF
+                    <Download className="h-3.5 w-3.5" /> Download PDF
+                  </button>
+                  <button
+                    onClick={printInvoice}
+                    disabled={activeModalTab !== 'INVOICE'}
+                    className="px-3 py-1.5 rounded-lg bg-[#f6f8fb] hover:bg-[#edf6f4] disabled:opacity-50 text-[#17223a] text-xs font-semibold flex items-center gap-1.5 border border-[#e8edf3]"
+                  >
+                    <Printer className="h-3.5 w-3.5 text-[#758195]" /> Print
                   </button>
                   <button
                     onClick={() => setSelectedInvoice(null)}
@@ -667,9 +828,102 @@ export default function InvoicesPage() {
                     </table>
                   </div>
 
+                  {/* GST Tax Component Summary Table */}
+                  {selectedInvoice.items && selectedInvoice.items.length > 0 && (
+                    <div className="avoid-break space-y-1.5 pt-1">
+                      <div className="text-[10px] font-bold text-[#8993a5] uppercase tracking-wider">
+                        Tax Component & HSN/SAC Summary
+                      </div>
+                      <div className="border border-[#e8edf3] rounded-lg overflow-hidden">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead className="bg-[#f6f8fb] text-[#8993a5] font-bold border-b border-[#e8edf3] text-[10px] uppercase">
+                            <tr>
+                              <th className="p-2">HSN/SAC</th>
+                              <th className="p-2 text-right">Taxable Value</th>
+                              {selectedInvoice.place_of_supply && selectedInvoice.place_of_supply !== 'Tamil Nadu' ? (
+                                <th className="p-2 text-right">IGST Amount</th>
+                              ) : (
+                                <>
+                                  <th className="p-2 text-right">CGST Amount</th>
+                                  <th className="p-2 text-right">SGST Amount</th>
+                                </>
+                              )}
+                              <th className="p-2 text-right">Cess</th>
+                              <th className="p-2 text-right">Total Tax</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#e8edf3]">
+                            {Object.values(
+                              (selectedInvoice.items || []).reduce((acc: any, itm: any) => {
+                                const hsn = itm.hsn_sac || 'N/A';
+                                const rate = Number(itm.tax_rate) || 0;
+                                const key = `${hsn}_${rate}`;
+                                if (!acc[key]) {
+                                  acc[key] = {
+                                    hsn,
+                                    rate,
+                                    taxable: 0,
+                                    cgst: 0,
+                                    sgst: 0,
+                                    igst: 0,
+                                    cess: 0,
+                                    totalTax: 0,
+                                  };
+                                }
+                                const tx = Number(itm.taxable_value) || 0;
+                                const isInter =
+                                  selectedInvoice.place_of_supply &&
+                                  selectedInvoice.place_of_supply !== 'Tamil Nadu';
+                                const tax = (tx * rate) / 100;
+                                const cess = (tx * (Number(itm.cess_rate) || 0)) / 100;
+                                acc[key].taxable += tx;
+                                if (isInter) {
+                                  acc[key].igst += tax;
+                                } else {
+                                  acc[key].cgst += tax / 2;
+                                  acc[key].sgst += tax / 2;
+                                }
+                                acc[key].cess += cess;
+                                acc[key].totalTax += tax + cess;
+                                return acc;
+                              }, {}),
+                            ).map((row: any, i: number) => (
+                              <tr key={i} className="hover:bg-[#fbfcfd]">
+                                <td className="p-2 font-mono font-medium">
+                                  {row.hsn} ({row.rate}%)
+                                </td>
+                                <td className="p-2 text-right font-medium">{formatINR(row.taxable)}</td>
+                                {selectedInvoice.place_of_supply && selectedInvoice.place_of_supply !== 'Tamil Nadu' ? (
+                                  <td className="p-2 text-right">{formatINR(row.igst)}</td>
+                                ) : (
+                                  <>
+                                    <td className="p-2 text-right">{formatINR(row.cgst)}</td>
+                                    <td className="p-2 text-right">{formatINR(row.sgst)}</td>
+                                  </>
+                                )}
+                                <td className="p-2 text-right">{formatINR(row.cess)}</td>
+                                <td className="p-2 text-right font-bold text-[#17223a]">{formatINR(row.totalTax)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Amount Chargeable in Words */}
+                  <div className="avoid-break bg-[#fbfcfd] p-3 rounded-lg border border-[#e8edf3]">
+                    <span className="text-[10px] font-bold text-[#8993a5] uppercase">
+                      Amount Chargeable (in words):
+                    </span>
+                    <div className="font-bold text-xs text-[#173e48] mt-0.5">
+                      {numberToIndianWords(selectedInvoice.total_amount)}
+                    </div>
+                  </div>
+
                   {/* Summary & Bank Info */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
-                    <div className="space-y-3">
+                    <div className="space-y-3 avoid-break">
                       <div className="bg-[#fbfcfd] p-3 rounded-lg border border-[#e8edf3] space-y-1">
                         <div className="font-bold text-[#173e48] text-[11px] uppercase">
                           Bank Details for Payment
@@ -709,7 +963,7 @@ export default function InvoicesPage() {
                     </div>
 
                     {/* Totals Breakdown */}
-                    <div className="space-y-2 bg-[#f6f8fb] p-4 rounded-xl border border-[#e8edf3]">
+                    <div className="space-y-2 bg-[#f6f8fb] p-4 rounded-xl border border-[#e8edf3] avoid-break">
                       <div className="flex justify-between text-[#758195]">
                         <span>Gross Subtotal:</span>
                         <span className="font-semibold text-[#17223a]">
@@ -810,7 +1064,7 @@ export default function InvoicesPage() {
                   </div>
 
                   {/* Signatory Footer */}
-                  <div className="pt-8 flex justify-between items-end border-t border-[#e8edf3] text-[11px] text-[#758195]">
+                  <div className="pt-8 flex justify-between items-end border-t border-[#e8edf3] text-[11px] text-[#758195] avoid-break">
                     <div>
                       <div>This is a computer-generated tax invoice.</div>
                       <div className="text-[10px] mt-0.5">Subject to Chennai jurisdiction.</div>
@@ -822,7 +1076,7 @@ export default function InvoicesPage() {
                   </div>
 
                   {/* Modal Action Bar inside Invoice */}
-                  <div className="pt-4 flex items-center justify-end gap-3 border-t border-[#e8edf3]">
+                  <div className="no-print pt-4 flex items-center justify-end gap-3 border-t border-[#e8edf3]">
                     {selectedInvoice.status === 'DRAFT' && (
                       <button
                         onClick={() => handlePost(selectedInvoice.id)}
@@ -960,6 +1214,119 @@ export default function InvoicesPage() {
                   )}
                 </div>
               )}
+
+              {/* Tab 4: Payments History */}
+              {activeModalTab === 'PAYMENTS' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-xs font-bold text-[#17223a] uppercase tracking-wider">
+                        Payment Installments Allocated to this Invoice
+                      </span>
+                      <div className="text-[11px] text-[#758195] mt-0.5">
+                        Multiple payments permitted per invoice. Balance due:{' '}
+                        <span className="font-bold text-[#2769d7]">
+                          {formatINR(selectedInvoice.balance_due)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {Number(selectedInvoice.balance_due || 0) > 0 &&
+                      selectedInvoice.status !== 'CANCELLED' &&
+                      selectedInvoice.status !== 'DRAFT' && (
+                        <button
+                          onClick={() => openPaymentModal(selectedInvoice)}
+                          className="px-3 py-1.5 bg-[#2769d7] text-white rounded-lg text-xs font-bold hover:bg-[#2059bd] flex items-center gap-1.5 shadow-xs"
+                        >
+                          <CreditCard className="h-3.5 w-3.5" />
+                          <span>Record Payment</span>
+                        </button>
+                      )}
+                  </div>
+
+                  {loadingPayments ? (
+                    <div className="text-center py-8 text-xs text-[#758195]">Loading payments...</div>
+                  ) : invoicePayments.length === 0 ? (
+                    <div className="text-center py-8 text-xs text-[#758195] border border-[#e8edf3] rounded-lg bg-[#f6f8fb]">
+                      No payments recorded against this invoice yet.
+                    </div>
+                  ) : (
+                    <div className="border border-[#e8edf3] rounded-lg overflow-hidden">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase text-[10px] font-bold border-b border-[#e8edf3]">
+                          <tr>
+                            <th className="p-3">Receipt #</th>
+                            <th className="p-3">Date</th>
+                            <th className="p-3">Mode</th>
+                            <th className="p-3">Reference / UTR</th>
+                            <th className="p-3">Receiving Account</th>
+                            <th className="p-3 text-right">Amount Paid</th>
+                            <th className="p-3 text-center">Receipt PDF</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#e8edf3]">
+                          {invoicePayments.map((p, pIdx) => {
+                            const cp = p.customer_payment || {};
+                            return (
+                              <tr key={p.id || pIdx} className="hover:bg-[#edf6f4]/40">
+                                <td className="p-3 font-mono font-bold text-[#173e48]">
+                                  {cp.receipt_number || p.receipt_number || 'N/A'}
+                                </td>
+                                <td className="p-3 text-[#758195]">
+                                  {formatDate(cp.payment_date || p.payment_date)}
+                                </td>
+                                <td className="p-3 font-medium text-[#17223a]">
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#f6f8fb] border border-[#e8edf3]">
+                                    {cp.payment_mode || p.payment_mode || 'BANK'}
+                                  </span>
+                                </td>
+                                <td className="p-3 font-mono text-[#758195]">
+                                  {cp.reference_number || p.reference_number || '-'}
+                                </td>
+                                <td className="p-3 text-[#17223a]">
+                                  {cp.receiving_account?.name || '-'}
+                                </td>
+                                <td className="p-3 text-right font-bold font-mono text-[#1b9e76]">
+                                  {formatINR(p.allocated_amount || p.amount)}
+                                </td>
+                                <td className="p-3 text-center">
+                                  {cp.id && (
+                                    <button
+                                      onClick={async () => {
+                                        try {
+                                          const res = await api.get(`/receipts/${cp.id}/pdf`, {
+                                            responseType: 'blob',
+                                          });
+                                          const blob = new Blob([res.data], {
+                                            type: 'application/pdf',
+                                          });
+                                          const u = window.URL.createObjectURL(blob);
+                                          const l = document.createElement('a');
+                                          l.href = u;
+                                          l.download = `Receipt-${cp.receipt_number || 'receipt'}.pdf`;
+                                          document.body.appendChild(l);
+                                          l.click();
+                                          l.remove();
+                                          window.URL.revokeObjectURL(u);
+                                        } catch {
+                                          alert('Receipt PDF not available for this record');
+                                        }
+                                      }}
+                                      className="px-2 py-1 rounded bg-[#edf6f4] hover:bg-[#d0ece7] text-[#173e48] text-[10px] font-bold inline-flex items-center gap-1"
+                                    >
+                                      <Download className="h-3 w-3" /> PDF
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -985,7 +1352,7 @@ export default function InvoicesPage() {
                 </button>
               </div>
 
-              <form onSubmit={handleRecordPaymentSubmit} className="space-y-4 text-xs">
+              <form noValidate onSubmit={handleRecordPaymentSubmit} className="space-y-4 text-xs">
                 <div className="bg-[#f6f8fb] p-3 rounded-lg border border-[#e8edf3] flex justify-between items-center">
                   <div>
                     <span className="text-[#758195]">Customer:</span>{' '}
@@ -1002,40 +1369,66 @@ export default function InvoicesPage() {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-bold text-[#17223a] mb-1">
-                      Payment Date *
+                      Payment Date <span className="text-[#d75a67]">*</span>
                     </label>
                     <input
                       type="date"
+                      required
                       value={paymentDate}
-                      onChange={(e) => setPaymentDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium focus:ring-1 focus:ring-[#367b80]"
+                      onChange={(e) => {
+                        setPaymentDate(e.target.value);
+                        clearPaymentError('date');
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-medium focus:ring-1 ${
+                        paymentErrors.date
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-[#367b80]'
+                      }`}
                     />
+                    {paymentErrors.date && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{paymentErrors.date}</p>}
                   </div>
 
                   <div>
                     <label className="block text-xs font-bold text-[#17223a] mb-1">
-                      Amount to Pay (₹) *
+                      Amount to Pay (₹) <span className="text-[#d75a67]">*</span>
                     </label>
                     <input
                       type="number"
+                      required
                       step="any"
                       min="1"
                       value={paymentAmount}
-                      onChange={(e) => setPaymentAmount(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-bold text-[#17223a] focus:ring-1 focus:ring-[#367b80]"
+                      onChange={(e) => {
+                        setPaymentAmount(e.target.value);
+                        clearPaymentError('amount');
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-bold text-[#17223a] focus:ring-1 ${
+                        paymentErrors.amount
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-[#367b80]'
+                      }`}
                     />
+                    {paymentErrors.amount && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{paymentErrors.amount}</p>}
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-bold text-[#17223a] mb-1">
-                      Payment Mode *
+                      Payment Mode <span className="text-[#d75a67]">*</span>
                     </label>
                     <select
                       value={paymentMode}
-                      onChange={(e) => setPaymentMode(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-semibold focus:ring-1 focus:ring-[#367b80]"
+                      required
+                      onChange={(e) => {
+                        setPaymentMode(e.target.value);
+                        clearPaymentError('mode');
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-semibold focus:ring-1 ${
+                        paymentErrors.mode
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-[#367b80]'
+                      }`}
                     >
                       <option value="BANK_TRANSFER">Bank Transfer (NEFT/RTGS/IMPS)</option>
                       <option value="UPI">UPI</option>
@@ -1047,19 +1440,29 @@ export default function InvoicesPage() {
 
                   <div>
                     <label className="block text-xs font-bold text-[#17223a] mb-1">
-                      Receiving Account *
+                      Receiving Account <span className="text-[#d75a67]">*</span>
                     </label>
                     <select
                       value={receivingAccountId}
-                      onChange={(e) => setReceivingAccountId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium focus:ring-1 focus:ring-[#367b80]"
+                      required
+                      onChange={(e) => {
+                        setReceivingAccountId(e.target.value);
+                        clearPaymentError('account');
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-medium focus:ring-1 ${
+                        paymentErrors.account
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-[#367b80]'
+                      }`}
                     >
+                      <option value="">-- Select Receiving Account --</option>
                       {bankAccounts.map((acc) => (
                         <option key={acc.id} value={acc.id}>
                           {acc.account_name} ({acc.bank_name || 'Cash'})
                         </option>
                       ))}
                     </select>
+                    {paymentErrors.account && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{paymentErrors.account}</p>}
                   </div>
                 </div>
 
@@ -1131,37 +1534,56 @@ export default function InvoicesPage() {
                 </button>
               </div>
 
-              <form onSubmit={handleCreditNoteSubmit} className="space-y-4 text-xs">
+              <form noValidate onSubmit={handleCreditNoteSubmit} className="space-y-4 text-xs">
                 <div className="bg-[#fff4df] p-3 rounded-lg border border-[#f3e5c9] text-[#c18a2a]">
                   Controlled accounting entry: Automatically debits Service Revenue / Returns & Output GST, and credits Accounts Receivable.
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-[#17223a] mb-1">
-                    Credit Note Date *
+                    Credit Note Date <span className="text-[#d75a67]">*</span>
                   </label>
                   <input
                     type="date"
+                  required
                     value={creditNoteDate}
-                    onChange={(e) => setCreditNoteDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium focus:ring-1 focus:ring-[#367b80]"
+                  onChange={(e) => {
+                    setCreditNoteDate(e.target.value);
+                    clearCreditNoteError('date');
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium focus:ring-1 ${
+                    creditNoteErrors.date
+                      ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                      : 'border-[#e8edf3] focus:ring-[#367b80]'
+                  }`}
                   />
+                  {creditNoteErrors.date && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{creditNoteErrors.date}</p>}
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-[#17223a] mb-1">
-                    Reason for Credit Note *
+                    Reason for Credit Note <span className="text-[#d75a67]">*</span>
                   </label>
                   <select
                     value={creditNoteReason}
-                    onChange={(e) => setCreditNoteReason(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-semibold focus:ring-1 focus:ring-[#367b80]"
+                    required
+                    onChange={(e) => {
+                      setCreditNoteReason(e.target.value);
+                      clearCreditNoteError('reason');
+                    }}
+                    className={`w-full px-3 py-2 rounded-lg border text-xs font-semibold focus:ring-1 ${
+                      creditNoteErrors.reason
+                        ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                        : 'border-[#e8edf3] focus:ring-[#367b80]'
+                    }`}
                   >
+                    <option value="">-- Select Reason --</option>
                     <option value="Sales Return / Deficiency in Service">Sales Return / Deficiency in Service</option>
                     <option value="Correction in Invoice / Rate Difference">Correction in Invoice / Rate Difference</option>
                     <option value="Post-Sale Discount">Post-Sale Discount</option>
                     <option value="Cancellation / Order Short-Close">Cancellation / Order Short-Close</option>
                   </select>
+                  {creditNoteErrors.reason && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{creditNoteErrors.reason}</p>}
                 </div>
 
                 <div className="grid grid-cols-3 gap-3">
@@ -1202,15 +1624,25 @@ export default function InvoicesPage() {
 
                   <div>
                     <label className="block text-xs font-bold text-[#17223a] mb-1">
-                      Total Credit (₹) *
+                      Total Credit (₹) <span className="text-[#d75a67]">*</span>
                     </label>
                     <input
                       type="number"
+                      required
+                      min="0.01"
                       step="any"
                       value={creditTotal}
-                      onChange={(e) => setCreditTotal(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-bold text-[#173e48] focus:ring-1 focus:ring-[#367b80]"
+                      onChange={(e) => {
+                        setCreditTotal(e.target.value);
+                        clearCreditNoteError('total');
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-bold text-[#173e48] focus:ring-1 ${
+                        creditNoteErrors.total
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-[#367b80]'
+                      }`}
                     />
+                    {creditNoteErrors.total && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{creditNoteErrors.total}</p>}
                   </div>
                 </div>
 
@@ -1235,6 +1667,176 @@ export default function InvoicesPage() {
             </div>
           </div>
         )}
+
+        <style
+          dangerouslySetInnerHTML={{
+            __html: `
+              @media print {
+                @page {
+                  size: A4 portrait;
+                  margin: 6mm 8mm;
+                }
+
+                body {
+                  background: #ffffff !important;
+                  color: #17223a !important;
+                  font-size: 8pt !important;
+                  margin: 0 !important;
+                  padding: 0 !important;
+                  -webkit-print-color-adjust: exact !important;
+                  print-color-adjust: exact !important;
+                }
+
+                body * {
+                  visibility: hidden !important;
+                }
+
+                .invoice-modal-overlay,
+                .invoice-modal-overlay * {
+                  visibility: visible !important;
+                }
+
+                aside,
+                header,
+                nav,
+                .no-print,
+                button,
+                input,
+                select {
+                  display: none !important;
+                }
+
+                .invoices-page > aside,
+                .invoices-page > main > :not(.invoice-modal-overlay):not(style) {
+                  display: none !important;
+                }
+
+                .invoices-page {
+                  display: block !important;
+                  min-height: 0 !important;
+                  background: #ffffff !important;
+                }
+
+                .invoices-page > main {
+                  display: block !important;
+                  width: 100% !important;
+                  min-height: 0 !important;
+                }
+
+                .invoice-modal-overlay {
+                  position: static !important;
+                  left: 0 !important;
+                  top: 0 !important;
+                  z-index: 999999 !important;
+                  background: none !important;
+                  backdrop-filter: none !important;
+                  padding: 0 !important;
+                  margin: 0 auto !important;
+                  width: 100% !important;
+                  height: auto !important;
+                  overflow: visible !important;
+                  display: block !important;
+                  border: none !important;
+                  box-shadow: none !important;
+                }
+
+                .invoice-modal-container {
+                  max-width: 100% !important;
+                  max-height: none !important;
+                  overflow: visible !important;
+                  box-shadow: none !important;
+                  border: none !important;
+                  padding: 0 !important;
+                  margin: 0 !important;
+                  width: 100% !important;
+                  height: auto !important;
+                }
+
+                #printable-tax-invoice {
+                  display: block !important;
+                  width: 100% !important;
+                  max-width: 194mm !important;
+                  margin: 0 auto !important;
+                  box-sizing: border-box !important;
+                  border: 1px solid #d1d5db !important;
+                  border-radius: 4px !important;
+                  box-shadow: none !important;
+                  padding: 4mm 6mm !important;
+                  height: auto !important;
+                  overflow: visible !important;
+                  background: #ffffff !important;
+                  color: #17223a !important;
+                  font-size: 8pt !important;
+                  line-height: 1.15 !important;
+                  break-inside: avoid !important;
+                  page-break-inside: avoid !important;
+                }
+
+                #printable-tax-invoice,
+                #printable-tax-invoice * {
+                  visibility: visible !important;
+                }
+
+                #printable-tax-invoice > * {
+                  margin-top: 1.5mm !important;
+                  margin-bottom: 0 !important;
+                }
+
+                #printable-tax-invoice > *:first-child {
+                  margin-top: 0 !important;
+                }
+
+                #printable-tax-invoice div,
+                #printable-tax-invoice span,
+                #printable-tax-invoice p,
+                #printable-tax-invoice th,
+                #printable-tax-invoice td {
+                  font-size: 8pt !important;
+                }
+
+                #printable-tax-invoice .text-lg {
+                  font-size: 13pt !important;
+                }
+
+                #printable-tax-invoice .text-base {
+                  font-size: 10.5pt !important;
+                }
+
+                #printable-tax-invoice table th,
+                #printable-tax-invoice table td {
+                  font-size: 7.5pt !important;
+                  padding: 2.5px 3.5px !important;
+                }
+
+                table {
+                  width: 100% !important;
+                  border-collapse: collapse !important;
+                  table-layout: fixed !important;
+                }
+
+                th,
+                td {
+                  vertical-align: middle !important;
+                  word-break: break-word !important;
+                }
+
+                thead {
+                  display: table-header-group !important;
+                }
+
+                tr {
+                  page-break-inside: avoid !important;
+                  break-inside: avoid !important;
+                }
+
+                .avoid-break {
+                  page-break-inside: avoid !important;
+                  break-inside: avoid !important;
+                }
+              }
+            `,
+          }}
+        />
       </main>
     </div>
   );

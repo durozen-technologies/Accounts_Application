@@ -13,6 +13,7 @@ import {
   Save,
   Send,
   AlertCircle,
+  AlertTriangle,
   Percent,
 } from "lucide-react";
 
@@ -30,20 +31,41 @@ interface LineItem {
 
 const INDIAN_STATES = [
   { code: "33", name: "Tamil Nadu" },
-  { code: "29", name: "Karnataka" },
-  { code: "27", name: "Maharashtra" },
-  { code: "07", name: "Delhi" },
-  { code: "36", name: "Telangana" },
-  { code: "32", name: "Kerala" },
-  { code: "24", name: "Gujarat" },
-  { code: "09", name: "Uttar Pradesh" },
-  { code: "19", name: "West Bengal" },
-  { code: "08", name: "Rajasthan" },
-  { code: "23", name: "Madhya Pradesh" },
-  { code: "06", name: "Haryana" },
-  { code: "03", name: "Punjab" },
-  { code: "21", name: "Odisha" },
   { code: "37", name: "Andhra Pradesh" },
+  { code: "12", name: "Arunachal Pradesh" },
+  { code: "18", name: "Assam" },
+  { code: "10", name: "Bihar" },
+  { code: "22", name: "Chhattisgarh" },
+  { code: "30", name: "Goa" },
+  { code: "24", name: "Gujarat" },
+  { code: "06", name: "Haryana" },
+  { code: "02", name: "Himachal Pradesh" },
+  { code: "20", name: "Jharkhand" },
+  { code: "29", name: "Karnataka" },
+  { code: "32", name: "Kerala" },
+  { code: "23", name: "Madhya Pradesh" },
+  { code: "27", name: "Maharashtra" },
+  { code: "14", name: "Manipur" },
+  { code: "17", name: "Meghalaya" },
+  { code: "15", name: "Mizoram" },
+  { code: "13", name: "Nagaland" },
+  { code: "21", name: "Odisha" },
+  { code: "03", name: "Punjab" },
+  { code: "08", name: "Rajasthan" },
+  { code: "11", name: "Sikkim" },
+  { code: "36", name: "Telangana" },
+  { code: "16", name: "Tripura" },
+  { code: "09", name: "Uttar Pradesh" },
+  { code: "05", name: "Uttarakhand" },
+  { code: "19", name: "West Bengal" },
+  { code: "07", name: "Delhi" },
+  { code: "01", name: "Jammu and Kashmir" },
+  { code: "38", name: "Ladakh" },
+  { code: "34", name: "Puducherry" },
+  { code: "04", name: "Chandigarh" },
+  { code: "35", name: "Andaman and Nicobar Islands" },
+  { code: "26", name: "Dadra and Nagar Haveli and Daman and Diu" },
+  { code: "31", name: "Lakshadweep" },
 ];
 
 const GST_UNITS = [
@@ -72,6 +94,11 @@ export default function NewInvoicePage() {
   const [terms, setTerms] = useState(
     "Payment via NEFT/RTGS/IMPS to Company account. Interest @ 18% p.a. applicable on overdue balance.",
   );
+
+  const [invoiceDiscount, setInvoiceDiscount] = useState<number>(0);
+  const [errors, setErrors] = useState<{ [key: string]: string }>({});
+  const [formError, setFormError] = useState("");
+  const [customerSearch, setCustomerSearch] = useState("");
 
   const [items, setItems] = useState<LineItem[]>([
     {
@@ -108,6 +135,11 @@ export default function NewInvoicePage() {
     if (cust && cust.state) {
       setPlaceOfSupply(cust.state);
     }
+    setErrors((prev) => {
+      const copy = { ...prev };
+      delete copy.customer_id;
+      return copy;
+    });
   };
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
@@ -140,14 +172,23 @@ export default function NewInvoicePage() {
     const updated = [...items];
     (updated[idx] as any)[field] = val;
     setItems(updated);
+    setErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[`item_${idx}_description`];
+      delete copy[`item_${idx}_quantity`];
+      delete copy[`item_${idx}_unit_price`];
+      delete copy[`item_${idx}_discount_percent`];
+      return copy;
+    });
   };
 
-  // Defined Calculation Order:
+  // Defined Calculation Order (SRS Section 4.3):
   // 1. Line subtotal = Qty * Unit Price
   // 2. Line discount = percent or amount
   // 3. Line Taxable Value = Line subtotal - Line discount
   // 4. GST & Cess calculated on Line Taxable Value
-  // 5. Rounding adjustment to nearest integer
+  // 5. Invoice-level discount (if any) deducted from taxable amount
+  // 6. Rounding adjustment to nearest integer
   let grossSubtotal = 0;
   let totalLineDiscounts = 0;
   let lineTaxableSum = 0;
@@ -185,7 +226,8 @@ export default function NewInvoicePage() {
     }
   });
 
-  const finalTaxableSubtotal = lineTaxableSum;
+  const invoiceDisc = Math.max(0, Number(invoiceDiscount) || 0);
+  const finalTaxableSubtotal = Math.max(0, lineTaxableSum - invoiceDisc);
   const recipientReverseChargeLiability =
     totalCgst + totalSgst + totalIgst + totalCess;
   const rawTotal =
@@ -194,21 +236,60 @@ export default function NewInvoicePage() {
   const roundedTotal = Math.round(rawTotal);
   const roundingAdjustment = Number((roundedTotal - rawTotal).toFixed(2));
 
-  const handleSubmit = async (postImmediately: boolean) => {
+  const validateForm = () => {
+    const errs: { [key: string]: string } = {};
     if (!selectedCustomerId) {
-      alert("Please select a customer");
-      return;
+      errs.customer_id = "Please select a customer.";
     }
-    if (!invoiceDate || !dueDate) {
-      alert("Invoice Date and Due Date are mandatory");
-      return;
+    if (!invoiceDate) {
+      errs.invoice_date = "Please enter the invoice date.";
     }
-    if (items.some((i) => !i.description.trim())) {
-      alert("All line items must have a description");
+    if (!dueDate) {
+      errs.due_date = "Please enter the due date.";
+    } else if (invoiceDate && new Date(dueDate) < new Date(invoiceDate)) {
+      errs.due_date = "Due date cannot be earlier than invoice date.";
+    }
+    if (!placeOfSupply) {
+      errs.place_of_supply = "Please select the place of supply.";
+    }
+
+    if (!items || items.length === 0) {
+      errs.items = "Invoice must contain at least one line item.";
+    } else {
+      items.forEach((itm, idx) => {
+        if (!itm.description || !itm.description.trim()) {
+          errs[`item_${idx}_description`] = `Please enter a description for line item #${idx + 1}.`;
+        }
+        if (Number(itm.quantity) <= 0) {
+          errs[`item_${idx}_quantity`] = `Please enter a quantity greater than zero for line item #${idx + 1}.`;
+        }
+        if (Number(itm.unit_price) <= 0) {
+          errs[`item_${idx}_unit_price`] = `Please enter a rate greater than zero for line item #${idx + 1}.`;
+        }
+        if (Number(itm.discount_percent) < 0 || Number(itm.discount_percent) > 100) {
+          errs[`item_${idx}_discount_percent`] = `Line item #${idx + 1}: Discount % must be between 0 and 100.`;
+        }
+      });
+    }
+
+    if (invoiceDisc > lineTaxableSum) {
+      errs.invoiceDiscount = "Invoice-level discount cannot exceed total taxable amount.";
+    }
+
+    return errs;
+  };
+
+  const handleSubmit = async (postImmediately: boolean) => {
+    const validationErrors = validateForm();
+    if (Object.keys(validationErrors).length > 0) {
+      setErrors(validationErrors);
+      setFormError(Object.values(validationErrors)[0]);
+      window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
 
     setSubmitting(true);
+    setFormError("");
     try {
       // 1. Create draft invoice
       const res = await api.post("/invoices", {
@@ -218,6 +299,7 @@ export default function NewInvoicePage() {
         supply_date: supplyDate,
         place_of_supply: placeOfSupply,
         is_reverse_charge: isReverseCharge,
+        discount_amount: invoiceDisc,
         notes,
         terms,
         items,
@@ -239,7 +321,9 @@ export default function NewInvoicePage() {
 
       router.push("/invoices");
     } catch (err: any) {
-      alert(err.response?.data?.error?.message || "Failed to save invoice");
+      const msg = err.response?.data?.error?.message || "Failed to save invoice";
+      setFormError(msg);
+      alert(msg);
     } finally {
       setSubmitting(false);
     }
@@ -257,6 +341,13 @@ export default function NewInvoicePage() {
         />
 
         <div className="p-6 space-y-6 max-w-6xl mx-auto w-full">
+          {formError && (
+            <div className="p-4 bg-[#feecef] border border-[#f5c6cb] rounded-lg text-[#d75a67] text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
+
           {/* Top Actions Bar */}
           <div className="flex items-center justify-between">
             <button
@@ -290,13 +381,28 @@ export default function NewInvoicePage() {
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div className="md:col-span-2">
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
-                  Customer Record *
+                  Customer Record <span className="text-[#d75a67]">*</span>
                 </label>
                 <select
+                  required
                   value={selectedCustomerId}
-                  onChange={(e) => handleCustomerChange(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  onChange={(e) => {
+                    handleCustomerChange(e.target.value);
+                    if (errors.customer_id) {
+                      setErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy.customer_id;
+                        return copy;
+                      });
+                    }
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.customer_id
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 >
+                  <option value="">-- Select Customer --</option>
                   {customers.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name} —{" "}
@@ -305,6 +411,11 @@ export default function NewInvoicePage() {
                     </option>
                   ))}
                 </select>
+                {errors.customer_id && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.customer_id}
+                  </span>
+                )}
                 {selectedCustomer && (
                   <div className="text-[11px] text-[#758195] mt-1.5 bg-[#f6f8fb] p-2 rounded border border-[#e8edf3]">
                     <div className="font-semibold text-[#17223a]">
@@ -324,29 +435,65 @@ export default function NewInvoicePage() {
 
               <div>
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
-                  Invoice Date *
+                  Invoice Date <span className="text-[#d75a67]">*</span>
                 </label>
                 <input
                   type="date"
+                  required
                   value={invoiceDate}
                   onChange={(e) => {
                     setInvoiceDate(e.target.value);
                     if (!supplyDate) setSupplyDate(e.target.value);
+                    if (errors.invoice_date) {
+                      setErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy.invoice_date;
+                        return copy;
+                      });
+                    }
                   }}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.invoice_date
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 />
+                {errors.invoice_date && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.invoice_date}
+                  </span>
+                )}
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
-                  Due Date *
+                  Due Date <span className="text-[#d75a67]">*</span>
                 </label>
                 <input
                   type="date"
+                  required
                   value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  onChange={(e) => {
+                    setDueDate(e.target.value);
+                    if (errors.due_date) {
+                      setErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy.due_date;
+                        return copy;
+                      });
+                    }
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.due_date
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 />
+                {errors.due_date && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.due_date}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -369,12 +516,24 @@ export default function NewInvoicePage() {
 
               <div>
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
-                  Place of Supply (GST) *
+                  Place of Supply (GST) <span className="text-[#d75a67]">*</span>
                 </label>
                 <select
                   value={placeOfSupply}
-                  onChange={(e) => setPlaceOfSupply(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  required
+                  onChange={(e) => {
+                    setPlaceOfSupply(e.target.value);
+                    setErrors((previous) => {
+                      const next = { ...previous };
+                      delete next.place_of_supply;
+                      return next;
+                    });
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.place_of_supply
+                      ? "border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 >
                   {INDIAN_STATES.map((st) => (
                     <option key={st.code} value={st.name}>
@@ -385,6 +544,11 @@ export default function NewInvoicePage() {
                 <span className="text-[10px] text-[#8993a5]">
                   Determines CGST+SGST vs IGST applicability
                 </span>
+                {errors.place_of_supply && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.place_of_supply}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-col justify-center">
@@ -450,6 +614,12 @@ export default function NewInvoicePage() {
                 </button>
               </div>
 
+              {errors.items && (
+                <div className="p-3 bg-[#feecef] border border-[#f5c6cb] rounded-lg text-[#d75a67] text-xs font-medium">
+                  {errors.items}
+                </div>
+              )}
+
               <div className="space-y-3">
                 {items.map((itm, idx) => {
                   const qty = Number(itm.quantity) || 0;
@@ -469,13 +639,27 @@ export default function NewInvoicePage() {
                   const inputClass =
                     "h-8 min-w-0 w-full rounded-lg border border-[#dfe5e4] bg-white px-1.5 text-[11px] text-[#17223a] outline-none transition focus:border-[#367b80] focus:ring-2 focus:ring-[#367b80]/15";
 
+                  const itemErrors = [
+                    errors[`item_${idx}_description`],
+                    errors[`item_${idx}_quantity`],
+                    errors[`item_${idx}_unit_price`],
+                    errors[`item_${idx}_discount_percent`],
+                  ].filter(Boolean);
+
                   return (
                     <section
                       key={idx}
                       className="space-y-3 rounded-xl border border-[#e8edf3] bg-white p-3 shadow-xs sm:p-4"
                     >
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                        Line item {idx + 1}
+                      <div className="flex items-center justify-between">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                          Line item {idx + 1}
+                        </div>
+                        {itemErrors.length > 0 && (
+                          <div className="text-[11px] text-[#d75a67] font-medium">
+                            {itemErrors.join(" • ")}
+                          </div>
+                        )}
                       </div>
 
                       <div className="overflow-x-auto pb-1">
@@ -485,17 +669,22 @@ export default function NewInvoicePage() {
                               htmlFor={`invoice-item-${idx}-description`}
                               className={labelClass}
                             >
-                              Description
+                              Description <span className="text-[#d75a67]">*</span>
                             </label>
                             <input
                               id={`invoice-item-${idx}-description`}
                               type="text"
+                              required
                               value={itm.description}
                               placeholder="Service or product..."
                               onChange={(e) =>
                                 updateItem(idx, "description", e.target.value)
                               }
-                              className={`${inputClass} px-2 font-medium`}
+                              className={`${inputClass} px-2 font-medium ${
+                                errors[`item_${idx}_description`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
                           </div>
                           <div className="min-w-0">
@@ -521,11 +710,12 @@ export default function NewInvoicePage() {
                               htmlFor={`invoice-item-${idx}-quantity`}
                               className={labelClass}
                             >
-                              Qty
+                              Qty <span className="text-[#d75a67]">*</span>
                             </label>
                             <input
                               id={`invoice-item-${idx}-quantity`}
                               type="number"
+                              required
                               min="1"
                               step="any"
                               value={itm.quantity}
@@ -536,7 +726,11 @@ export default function NewInvoicePage() {
                                   Number(e.target.value),
                                 )
                               }
-                              className={inputClass}
+                              className={`${inputClass} ${
+                                errors[`item_${idx}_quantity`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
                           </div>
                           <div className="min-w-0">
@@ -566,12 +760,13 @@ export default function NewInvoicePage() {
                               htmlFor={`invoice-item-${idx}-unit-price`}
                               className={labelClass}
                             >
-                              Rate (₹)
+                              Rate (₹) <span className="text-[#d75a67]">*</span>
                             </label>
                             <input
                               id={`invoice-item-${idx}-unit-price`}
                               type="number"
-                              min="0"
+                              required
+                              min="0.01"
                               step="any"
                               value={itm.unit_price}
                               onChange={(e) =>
@@ -581,7 +776,11 @@ export default function NewInvoicePage() {
                                   Number(e.target.value),
                                 )
                               }
-                              className={`${inputClass} text-right font-medium`}
+                              className={`${inputClass} text-right font-medium ${
+                                errors[`item_${idx}_unit_price`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
                           </div>
                           <div className="min-w-0">
@@ -604,7 +803,11 @@ export default function NewInvoicePage() {
                                   Number(e.target.value),
                                 )
                               }
-                              className={inputClass}
+                              className={`${inputClass} ${
+                                errors[`item_${idx}_discount_percent`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
                           </div>
                           <div className="min-w-0">
@@ -719,6 +922,33 @@ export default function NewInvoicePage() {
                     className="w-full p-2.5 rounded-lg border border-[#e8edf3] text-xs focus:ring-1 focus:ring-[#367b80]"
                   />
                 </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-[#17223a] mb-1">
+                    Invoice-Level Additional Discount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={invoiceDiscount || ""}
+                    onChange={(e) => setInvoiceDiscount(Number(e.target.value) || 0)}
+                    placeholder="0.00"
+                    className={`w-full p-2.5 rounded-lg border text-xs font-semibold text-[#17223a] focus:ring-1 ${
+                      errors.invoiceDiscount
+                        ? "border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]"
+                        : "border-[#e8edf3] focus:ring-[#367b80]"
+                    }`}
+                  />
+                  {errors.invoiceDiscount && (
+                    <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                      {errors.invoiceDiscount}
+                    </span>
+                  )}
+                  <span className="text-[10px] text-[#8993a5] mt-0.5 block">
+                    Overall commercial discount applied across the invoice before statutory tax calculation.
+                  </span>
+                </div>
               </div>
 
               {/* Order of Calculation Breakdown Card */}
@@ -736,9 +966,18 @@ export default function NewInvoicePage() {
 
                 {totalLineDiscounts > 0 && (
                   <div className="flex justify-between text-[#c8d8d8]">
-                    <span>Discounts:</span>
+                    <span>Line Item Discounts:</span>
                     <span className="font-semibold text-[#f5c6cb]">
                       - {formatINR(totalLineDiscounts)}
+                    </span>
+                  </div>
+                )}
+
+                {invoiceDisc > 0 && (
+                  <div className="flex justify-between text-[#c8d8d8]">
+                    <span>Invoice-Level Discount:</span>
+                    <span className="font-semibold text-[#f5c6cb]">
+                      - {formatINR(invoiceDisc)}
                     </span>
                   </div>
                 )}
