@@ -51,6 +51,50 @@ export class VendorBillsService {
     return Math.round((value + Number.EPSILON) * 100) / 100;
   }
 
+  /**
+   * Creates a safe snapshot for audit history.
+   * Only business-related bill and item fields are included.
+   * Passwords, tokens, credentials, and payment secrets are not included.
+   */
+  private createAuditSnapshot(bill: VendorBill) {
+    return {
+      id: bill.id,
+      bill_number: bill.bill_number,
+      vendor_id: bill.vendor_id,
+      vendor_bill_number: bill.vendor_bill_number,
+      bill_date: bill.bill_date,
+      due_date: bill.due_date,
+      subtotal: bill.subtotal,
+      taxable_amount: bill.taxable_amount,
+      cgst_amount: bill.cgst_amount,
+      sgst_amount: bill.sgst_amount,
+      igst_amount: bill.igst_amount,
+      total_amount: bill.total_amount,
+      amount_paid: bill.amount_paid,
+      balance_due: bill.balance_due,
+      status: bill.status,
+      financial_year_id: bill.financial_year_id,
+      created_by_id: bill.created_by_id,
+      journal_entry_id: bill.journal_entry_id,
+      notes: bill.notes,
+      items: (bill.items || []).map((item) => ({
+        id: item.id,
+        account_id: item.account_id,
+        description: item.description,
+        hsn_sac: item.hsn_sac,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        taxable_value: item.taxable_value,
+        tax_rate: item.tax_rate,
+        cgst_amount: item.cgst_amount,
+        sgst_amount: item.sgst_amount,
+        igst_amount: item.igst_amount,
+        total_amount: item.total_amount,
+        eligible_itc: item.eligible_itc,
+      })),
+    };
+  }
+
   private async activeFinancialYear() {
     const fy = await this.companyService.getActiveFinancialYear();
 
@@ -232,6 +276,17 @@ export class VendorBillsService {
 
     const saved = await this.billRepository.save(bill);
 
+    // Audit successful bill creation.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: saved.id,
+      old_values: null,
+      new_values: this.createAuditSnapshot(saved),
+    });
+
+    // Keep the existing duplicate override audit record.
     if (existing && dto.override_duplicate) {
       await this.auditService.log({
         user_id: userId,
@@ -249,6 +304,7 @@ export class VendorBillsService {
       });
     }
 
+    // Creation is logged separately from the posting operation.
     if (dto.status === 'POSTED') {
       return this.postBill(saved.id, userId);
     }
@@ -321,8 +377,9 @@ export class VendorBillsService {
   async updateDraft(
     id: string,
     dto: Partial<CreateVendorBillDto>,
+    userId: string,
   ) {
-    return this.dataSource.transaction(async (manager) => {
+    const outcome = await this.dataSource.transaction(async (manager) => {
       const bill = await manager.findOne(VendorBill, {
         where: { id },
         relations: ['items'],
@@ -366,6 +423,9 @@ export class VendorBillsService {
           'Use the post endpoint to post a vendor bill',
         );
       }
+
+      // Capture the original values before modifying the bill.
+      const oldValues = this.createAuditSnapshot(bill);
 
       const vendorId = dto.vendor_id ?? bill.vendor_id;
 
@@ -527,18 +587,45 @@ export class VendorBillsService {
       await manager.save(VendorBill, bill);
       await manager.save(VendorBillItem, items);
 
-      return manager.findOne(VendorBill, {
+      const updatedBill = await manager.findOne(VendorBill, {
         where: { id: bill.id },
         relations: ['vendor', 'items'],
       });
+
+      if (!updatedBill) {
+        throw new NotFoundException(
+          `Updated vendor bill with ID ${id} could not be retrieved`,
+        );
+      }
+
+      return {
+        updatedBill,
+        oldValues,
+      };
     });
+
+    // Log only after the update transaction succeeds.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'UPDATE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: this.createAuditSnapshot(outcome.updatedBill),
+    });
+
+    return outcome.updatedBill;
   }
 
   // DELETE DRAFT BILL
-  async deleteDraft(id: string) {
-    return this.dataSource.transaction(async (manager) => {
+  async deleteDraft(
+    id: string,
+    userId: string,
+  ) {
+    const oldValues = await this.dataSource.transaction(async (manager) => {
       const bill = await manager.findOne(VendorBill, {
         where: { id },
+        relations: ['items'],
         lock: { mode: 'pessimistic_write' },
       });
 
@@ -574,22 +661,37 @@ export class VendorBillsService {
         );
       }
 
+      // Save the bill details before deleting the database record.
+      const snapshot = this.createAuditSnapshot(bill);
+
       await manager.delete(VendorBillItem, {
         bill_id: id,
       });
 
       await manager.delete(VendorBill, { id });
 
-      return {
-        success: true,
-        message: 'Draft vendor bill deleted successfully',
-      };
+      return snapshot;
     });
+
+    // Log deletion after the delete transaction succeeds.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'DELETE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: oldValues,
+      new_values: null,
+    });
+
+    return {
+      success: true,
+      message: 'Draft vendor bill deleted successfully',
+    };
   }
 
   // POST BILL TO ACCOUNTING
   async postBill(id: string, userId: string) {
-    return this.dataSource.transaction(async (manager) => {
+    const outcome = await this.dataSource.transaction(async (manager) => {
       const bill = await manager.findOne(VendorBill, {
         where: { id },
         relations: ['vendor', 'items'],
@@ -625,6 +727,9 @@ export class VendorBillsService {
           'Accounting service is unavailable',
         );
       }
+
+      // Capture the bill before changing its posting status.
+      const oldValues = this.createAuditSnapshot(bill);
 
       const total = this.round(Number(bill.total_amount));
 
@@ -714,11 +819,34 @@ export class VendorBillsService {
 
       await manager.save(VendorBill, bill);
 
-      return manager.findOne(VendorBill, {
+      const postedBill = await manager.findOne(VendorBill, {
         where: { id: bill.id },
         relations: ['vendor', 'items'],
       });
+
+      if (!postedBill) {
+        throw new NotFoundException(
+          `Posted vendor bill with ID ${id} could not be retrieved`,
+        );
+      }
+
+      return {
+        postedBill,
+        oldValues,
+      };
     });
+
+    // Log only after the posting transaction succeeds.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'POST_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: this.createAuditSnapshot(outcome.postedBill),
+    });
+
+    return outcome.postedBill;
   }
 
   // CANCEL BILL AND REVERSE JOURNAL
@@ -739,9 +867,10 @@ export class VendorBillsService {
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const outcome = await this.dataSource.transaction(async (manager) => {
       const bill = await manager.findOne(VendorBill, {
         where: { id },
+        relations: ['items'],
         lock: { mode: 'pessimistic_write' },
       });
 
@@ -779,6 +908,9 @@ export class VendorBillsService {
         );
       }
 
+      // Capture original values before cancellation.
+      const oldValues = this.createAuditSnapshot(bill);
+
       if (bill.journal_entry_id) {
         await this.accountingService.reverseJournalEntry(
           bill.journal_entry_id,
@@ -793,7 +925,25 @@ export class VendorBillsService {
 
       await manager.save(VendorBill, bill);
 
-      return bill;
+      return {
+        cancelledBill: bill,
+        oldValues,
+      };
     });
+
+    // Log cancellation after the cancellation transaction succeeds.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CANCEL_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: {
+        ...this.createAuditSnapshot(outcome.cancelledBill),
+        cancellation_reason: reason.trim(),
+      },
+    });
+
+    return outcome.cancelledBill;
   }
 }

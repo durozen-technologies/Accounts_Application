@@ -1,3 +1,4 @@
+
 import {
   BadRequestException,
   ConflictException,
@@ -9,6 +10,7 @@ import { DataSource, Repository } from 'typeorm';
 
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { AuditService } from '../audit/audit.service';
 
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { Vendor } from '../vendors/entities/vendor.entity';
@@ -24,6 +26,7 @@ import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CreateVendorPaymentDto } from './dto/create-vendor-payment.dto';
 import { VendorPaymentAllocation } from './entities/vendor-payment-allocation.entity';
 import { VendorPayment } from './entities/vendor-payment.entity';
+
 @Injectable()
 export class PayablesService {
   constructor(
@@ -45,6 +48,7 @@ export class PayablesService {
     private readonly dataSource: DataSource,
     private readonly companyService: CompanyService,
     private readonly accountingService: AccountingService,
+    private readonly auditService: AuditService,
   ) {}
 
   private round(value: number): number {
@@ -55,6 +59,22 @@ export class PayablesService {
     return `vendor-advance-application:${allocationId}`;
   }
 
+  private createPaymentAuditSnapshot(payment: VendorPayment) {
+    return {
+      id: payment.id,
+      payment_number: payment.payment_number,
+      vendor_id: payment.vendor_id,
+      payment_date: payment.payment_date,
+      amount: Number(payment.amount),
+      payment_mode: payment.payment_mode,
+      paying_account_id: payment.paying_account_id,
+      status: payment.status,
+      journal_entry_id: payment.journal_entry_id,
+      financial_year_id: payment.financial_year_id,
+      created_by_id: payment.created_by_id,
+    };
+  }
+
   // ============================================
   // CREATE VENDOR PAYMENT
   // ============================================
@@ -63,7 +83,9 @@ export class PayablesService {
     const amount = this.round(Number(dto.amount));
 
     if (!(amount > 0)) {
-      throw new BadRequestException('Payment amount must be greater than zero');
+      throw new BadRequestException(
+        'Payment amount must be greater than zero',
+      );
     }
 
     const fy = await this.companyService.getActiveFinancialYear();
@@ -72,23 +94,30 @@ export class PayablesService {
       throw new BadRequestException('No active financial year found');
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    let paymentCreated = false;
+
+    const result = await this.dataSource.transaction(async (manager) => {
       if (dto.idempotency_key) {
         const existing = await manager.findOne(VendorPayment, {
           where: { idempotency_key: dto.idempotency_key },
         });
 
-        if (existing) return existing;
+        if (existing) {
+          return existing;
+        }
       }
 
+      // FIX: Lock only the CashBankAccount row.
+      // Do not load ledger_account through a relation in this locking query.
       const paymentAccount = await manager.findOne(CashBankAccount, {
         where: { id: dto.paying_account_id },
-        relations: ['ledger_account'],
         lock: { mode: 'pessimistic_write' },
       });
 
       if (!paymentAccount) {
-        throw new BadRequestException('Valid cash/bank payment account is required');
+        throw new BadRequestException(
+          'Valid cash/bank payment account is required',
+        );
       }
 
       if (!paymentAccount.ledger_account_id) {
@@ -102,10 +131,13 @@ export class PayablesService {
       });
 
       if (!vendor) {
-        throw new NotFoundException(`Vendor with ID ${dto.vendor_id} not found`);
+        throw new NotFoundException(
+          `Vendor with ID ${dto.vendor_id} not found`,
+        );
       }
 
       const paymentMode = dto.payment_mode || PaymentMode.BANK_TRANSFER;
+
       if (
         paymentMode === PaymentMode.BANK_TRANSFER &&
         vendor.bank_verification_status !== 'VERIFIED'
@@ -123,7 +155,9 @@ export class PayablesService {
 
       for (const allocation of allocations) {
         if (seen.has(allocation.bill_id)) {
-          throw new BadRequestException('Duplicate bill allocation is not allowed');
+          throw new BadRequestException(
+            'Duplicate bill allocation is not allowed',
+          );
         }
 
         seen.add(allocation.bill_id);
@@ -140,7 +174,9 @@ export class PayablesService {
         }
 
         if (bill.vendor_id !== dto.vendor_id) {
-          throw new BadRequestException('Bill belongs to another vendor');
+          throw new BadRequestException(
+            'Bill belongs to another vendor',
+          );
         }
 
         if (
@@ -152,7 +188,9 @@ export class PayablesService {
           );
         }
 
-        const allocAmount = this.round(Number(allocation.allocated_amount));
+        const allocAmount = this.round(
+          Number(allocation.allocated_amount),
+        );
 
         if (!(allocAmount > 0)) {
           throw new BadRequestException(
@@ -189,13 +227,17 @@ export class PayablesService {
       });
 
       if (duplicate) {
-        throw new ConflictException('Vendor payment number already exists');
+        throw new ConflictException(
+          'Vendor payment number already exists',
+        );
       }
 
       const payment = manager.create(VendorPayment, {
         vendor_id: dto.vendor_id,
         payment_number: paymentNumber,
-        payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
+        payment_date: dto.payment_date
+          ? new Date(dto.payment_date)
+          : new Date(),
         amount,
         payment_mode: paymentMode as VendorPayment['payment_mode'],
         paying_account_id: paymentAccount.id,
@@ -259,7 +301,9 @@ export class PayablesService {
       const unallocated = this.round(amount - allocatedTotal);
 
       if (unallocated > 0) {
-        const advance = await this.accountingService.getAccountByCode('1400');
+        const advance = await this.accountingService.getAccountByCode(
+          '1400',
+        );
 
         if (!advance) {
           throw new BadRequestException(
@@ -304,8 +348,23 @@ export class PayablesService {
 
       await manager.save(CashBankAccount, paymentAccount);
 
+      paymentCreated = true;
+
       return saved;
     });
+
+    if (paymentCreated) {
+      await this.auditService.log({
+        user_id: userId,
+        action: 'CREATE_VENDOR_PAYMENT',
+        entity_type: 'VENDOR_PAYMENT',
+        entity_id: result.id,
+        old_values: null,
+        new_values: this.createPaymentAuditSnapshot(result),
+      });
+    }
+
+    return result;
   }
 
   // ============================================
@@ -326,7 +385,7 @@ export class PayablesService {
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const result = await this.dataSource.transaction(async (manager) => {
       const payment = await manager.findOne(VendorPayment, {
         where: { id: paymentId },
         lock: { mode: 'pessimistic_write' },
@@ -369,7 +428,9 @@ export class PayablesService {
       const outstanding = this.round(Number(bill.balance_due));
 
       if (outstanding <= 0) {
-        throw new BadRequestException('Vendor bill has no outstanding balance');
+        throw new BadRequestException(
+          'Vendor bill has no outstanding balance',
+        );
       }
 
       if (amount > outstanding + 0.01) {
@@ -396,7 +457,9 @@ export class PayablesService {
       );
 
       if (availableAdvance <= 0) {
-        throw new BadRequestException('No unallocated vendor advance available');
+        throw new BadRequestException(
+          'No unallocated vendor advance available',
+        );
       }
 
       if (amount > availableAdvance + 0.01) {
@@ -480,8 +543,40 @@ export class PayablesService {
         journal_entry_id: journal.id,
         available_advance: this.round(availableAdvance - amount),
         bill_outstanding: bill.balance_due,
+        payment_number: payment.payment_number,
+        bill_number: bill.bill_number,
+        vendor_id: payment.vendor_id,
       };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'APPLY_VENDOR_ADVANCE',
+      entity_type: 'VENDOR_PAYMENT_ALLOCATION',
+      entity_id: result.allocation.id,
+      old_values: null,
+      new_values: {
+        allocation_id: result.allocation.id,
+        payment_id: result.allocation.payment_id,
+        payment_number: result.payment_number,
+        bill_id: result.allocation.bill_id,
+        bill_number: result.bill_number,
+        vendor_id: result.vendor_id,
+        allocated_amount: Number(
+          result.allocation.allocated_amount,
+        ),
+        journal_entry_id: result.journal_entry_id,
+      },
+    });
+
+    return {
+      success: result.success,
+      message: result.message,
+      allocation: result.allocation,
+      journal_entry_id: result.journal_entry_id,
+      available_advance: result.available_advance,
+      bill_outstanding: result.bill_outstanding,
+    };
   }
 
   // ============================================
@@ -544,8 +639,7 @@ export class PayablesService {
       throw new BadRequestException('Reversal reason is required');
     }
 
-    return this.dataSource.transaction(async (manager) => {
-      // Lock payment without joining nullable relations.
+    const result = await this.dataSource.transaction(async (manager) => {
       const payment = await manager.findOne(VendorPayment, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -558,7 +652,9 @@ export class PayablesService {
       }
 
       if (payment.status === PaymentStatus.REVERSED) {
-        throw new BadRequestException('Payment is already reversed');
+        throw new BadRequestException(
+          'Payment is already reversed',
+        );
       }
 
       if (!payment.journal_entry_id) {
@@ -567,12 +663,13 @@ export class PayablesService {
         );
       }
 
+      const oldSnapshot = this.createPaymentAuditSnapshot(payment);
+
       const allocations = await manager.find(
         VendorPaymentAllocation,
         { where: { payment_id: payment.id } },
       );
 
-      // Reverse advance application journals first.
       for (const allocation of allocations) {
         const applicationJournal = await manager.findOne(JournalEntry, {
           where: {
@@ -593,7 +690,6 @@ export class PayablesService {
         }
       }
 
-      // Restore all allocated bill balances.
       for (const allocation of allocations) {
         const bill = await manager.findOne(VendorBill, {
           where: { id: allocation.bill_id },
@@ -622,7 +718,6 @@ export class PayablesService {
         await manager.save(VendorBill, bill);
       }
 
-      // Reverse original payment journal.
       await this.accountingService.reverseJournalEntry(
         payment.journal_entry_id,
         userId,
@@ -630,7 +725,6 @@ export class PayablesService {
         manager,
       );
 
-      // Restore cash/bank balance.
       const account = await manager.findOne(CashBankAccount, {
         where: { id: payment.paying_account_id },
         lock: { mode: 'pessimistic_write' },
@@ -648,8 +742,30 @@ export class PayablesService {
       payment.remarks =
         `${payment.remarks || ''} [Reversed: ${reason.trim()}]`.trim();
 
-      return manager.save(VendorPayment, payment);
+      const savedPayment = await manager.save(
+        VendorPayment,
+        payment,
+      );
+
+      return {
+        payment: savedPayment,
+        oldSnapshot,
+      };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'REVERSE_VENDOR_PAYMENT',
+      entity_type: 'VENDOR_PAYMENT',
+      entity_id: result.payment.id,
+      old_values: result.oldSnapshot,
+      new_values: {
+        ...this.createPaymentAuditSnapshot(result.payment),
+        reversal_reason: reason.trim(),
+      },
+    });
+
+    return result.payment;
   }
 
   // ============================================
@@ -690,7 +806,8 @@ export class PayablesService {
       result.total_outstanding += outstanding;
 
       const diff = Math.floor(
-        (today.getTime() - new Date(bill.due_date).getTime()) / 86400000,
+        (today.getTime() - new Date(bill.due_date).getTime()) /
+          86400000,
       );
 
       if (diff <= 0) {

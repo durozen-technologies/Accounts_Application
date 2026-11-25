@@ -2,6 +2,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+
 import {
   Activity,
   CalendarDays,
@@ -53,6 +55,23 @@ interface AuditResponse {
   pagination: Pagination;
 }
 
+interface UserOption {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+}
+
+type AuditModule =
+  | 'customers'
+  | 'vendors'
+  | 'expenses'
+  | 'invoices'
+  | 'employees'
+  | 'payroll'
+  | 'reports'
+  | 'all';
+
 const initialPagination: Pagination = {
   total: 0,
   page: 1,
@@ -60,7 +79,282 @@ const initialPagination: Pagination = {
   totalPages: 0,
 };
 
+// Module to entity mapping.
+// Entity names must match backend audit entity_type values.
+const moduleEntityTypes: Record<AuditModule, string[]> = {
+  customers: [
+    'CUSTOMER',
+    'CUSTOMER_RECEIPT',
+    'RECEIPT',
+  ],
+
+  vendors: [
+    'VENDOR',
+    'VENDOR_PAYMENT',
+    'VENDOR_PAYMENT_ALLOCATION',
+    'PAYABLE',
+  ],
+
+  expenses: [
+    'EXPENSE',
+    'EXPENSE_PAYMENT',
+  ],
+
+  invoices: [
+    'INVOICE',
+    'SALES_INVOICE',
+  ],
+
+  employees: [
+    'EMPLOYEE',
+  ],
+
+  payroll: [
+    'PAYROLL_RUN',
+    'PAYROLL_ITEM',
+    'SALARY_PAYMENT',
+  ],
+
+  reports: [
+    'FINANCIAL_REPORT',
+  ],
+
+  all: [],
+};
+
+const moduleLabels: Record<AuditModule, string> = {
+  customers: 'Customer Management',
+  vendors: 'Vendor Management',
+  expenses: 'Expense Management',
+  invoices: 'Sales & Invoices',
+  employees: 'Employee Management',
+  payroll: 'Monthly Payroll',
+  reports: 'Executive Financial Reports',
+  all: 'All System Activities',
+};
+
+// Action groups displayed in the action filter.
+const actionGroups = [
+  {
+    label: 'Authentication & User Management',
+    actions: [
+      'LOGIN',
+      'LOGOUT',
+      'LOGIN_FAILED',
+      'TOKEN_REFRESH',
+      'PASSWORD_CHANGE',
+      'ACCOUNTANT_PASSWORD_RESET',
+      'ACCOUNTANT_DEACTIVATED',
+      'ACCOUNTANT_REACTIVATED',
+      'CEO_PASSWORD_RESET_VIA_CLI',
+    ],
+  },
+  {
+    label: 'Customer Management',
+    actions: [
+      'CREATE_CUSTOMER',
+      'UPDATE_CUSTOMER',
+      'DELETE_CUSTOMER',
+      'VERIFY_CUSTOMER',
+    ],
+  },
+  {
+    label: 'Receivables & Customer Receipts',
+    actions: [
+      'CREATE_RECEIPT',
+      'UPDATE_RECEIPT',
+      'DELETE_RECEIPT',
+      'ALLOCATE_ADVANCE',
+      'REVERSE_RECEIPT',
+      'POST_RECEIPT',
+      'CANCEL_RECEIPT',
+    ],
+  },
+  {
+    label: 'Vendor Management',
+    actions: [
+      'CREATE_VENDOR',
+      'UPDATE_VENDOR',
+      'DELETE_VENDOR',
+      'VERIFY_VENDOR_BANK_DETAILS',
+    ],
+  },
+  {
+    label: 'Vendor Payables & Disbursements',
+    actions: [
+      'CREATE_VENDOR_PAYMENT',
+      'APPLY_VENDOR_ADVANCE',
+      'REVERSE_VENDOR_PAYMENT',
+    ],
+  },
+  {
+    label: 'Expense Management',
+    actions: [
+      'CREATE_EXPENSE',
+      'UPDATE_EXPENSE',
+      'POST_EXPENSE',
+      'REVERSE_EXPENSE',
+      'DELETE_EXPENSE',
+      'CREATE_EXPENSE_PAYMENT',
+      'REVERSE_EXPENSE_PAYMENT',
+    ],
+  },
+  {
+    label: 'Sales & Invoices Management',
+    actions: [
+      'CREATE',
+      'UPDATE',
+      'DELETE',
+      'STATUS_CHANGE',
+      'CANCEL',
+      'INVOICE_DRAFT_CREATED',
+      'INVOICE_DRAFT_UPDATED',
+      'INVOICE_DRAFT_DELETED',
+      'INVOICE_POSTED',
+      'INVOICE_CANCELLED',
+      'INVOICE_PAYMENT_RECORDED',
+      'CREDIT_NOTE_ISSUED',
+    ],
+  },
+  {
+    label: 'Employee Management',
+    actions: [
+      'CREATE_EMPLOYEE',
+      'UPDATE_EMPLOYEE',
+    ],
+  },
+  {
+    label: 'Monthly Payroll',
+    actions: [
+      'CALCULATE_PAYROLL',
+      'POST_PAYROLL',
+      'RECORD_SALARY_PAYMENT',
+    ],
+  },
+  {
+    label: 'Financial Reports',
+    actions: [
+      'GENERATE_REPORT',
+      'EXPORT_REPORT',
+    ],
+  },
+];
+
+// Actions belonging to each module.
+const moduleActions: Record<AuditModule, string[]> = {
+  customers: [
+    'CREATE_CUSTOMER',
+    'UPDATE_CUSTOMER',
+    'DELETE_CUSTOMER',
+    'VERIFY_CUSTOMER',
+    'CREATE_RECEIPT',
+    'UPDATE_RECEIPT',
+    'DELETE_RECEIPT',
+    'ALLOCATE_ADVANCE',
+    'REVERSE_RECEIPT',
+    'POST_RECEIPT',
+    'CANCEL_RECEIPT',
+  ],
+
+  vendors: [
+    'CREATE_VENDOR',
+    'UPDATE_VENDOR',
+    'DELETE_VENDOR',
+    'VERIFY_VENDOR_BANK_DETAILS',
+    'CREATE_VENDOR_PAYMENT',
+    'APPLY_VENDOR_ADVANCE',
+    'REVERSE_VENDOR_PAYMENT',
+  ],
+
+  expenses: [
+    'CREATE_EXPENSE',
+    'UPDATE_EXPENSE',
+    'POST_EXPENSE',
+    'REVERSE_EXPENSE',
+    'DELETE_EXPENSE',
+    'CREATE_EXPENSE_PAYMENT',
+    'REVERSE_EXPENSE_PAYMENT',
+  ],
+
+  invoices: [
+    'CREATE',
+    'UPDATE',
+    'DELETE',
+    'STATUS_CHANGE',
+    'CANCEL',
+    'INVOICE_DRAFT_CREATED',
+    'INVOICE_DRAFT_UPDATED',
+    'INVOICE_DRAFT_DELETED',
+    'INVOICE_POSTED',
+    'INVOICE_CANCELLED',
+    'INVOICE_PAYMENT_RECORDED',
+    'CREDIT_NOTE_ISSUED',
+  ],
+
+  employees: [
+    'CREATE_EMPLOYEE',
+    'UPDATE_EMPLOYEE',
+  ],
+
+  payroll: [
+    'CALCULATE_PAYROLL',
+    'POST_PAYROLL',
+    'RECORD_SALARY_PAYMENT',
+  ],
+
+  reports: [
+    'GENERATE_REPORT',
+    'EXPORT_REPORT',
+  ],
+
+  all: [],
+};
+
+const entityTypes = [
+  'AUTH',
+  'USER',
+  'VENDOR',
+  'CUSTOMER',
+  'RECEIPT',
+  'CUSTOMER_RECEIPT',
+  'INVOICE',
+  'SALES_INVOICE',
+  'VENDOR_PAYMENT',
+  'VENDOR_PAYMENT_ALLOCATION',
+  'PAYABLE',
+  'EXPENSE',
+  'EXPENSE_PAYMENT',
+  'EMPLOYEE',
+  'PAYROLL_RUN',
+  'PAYROLL_ITEM',
+  'SALARY_PAYMENT',
+  'FINANCIAL_REPORT',
+];
+
 export default function AuditPage() {
+  const searchParams = useSearchParams();
+
+  const requestedModule = searchParams.get('module') || 'all';
+
+  const validModules: AuditModule[] = [
+    'customers',
+    'vendors',
+    'expenses',
+    'invoices',
+    'employees',
+    'payroll',
+    'reports',
+    'all',
+  ];
+
+  const module: AuditModule = validModules.includes(
+    requestedModule as AuditModule,
+  )
+    ? (requestedModule as AuditModule)
+    : 'all';
+
+  const currentModuleLabel = moduleLabels[module];
+
   const { user, isLoading: authLoading, checkAuth } = useAuthStore();
 
   const [records, setRecords] = useState<AuditRecord[]>([]);
@@ -69,6 +363,8 @@ export default function AuditPage() {
   const [action, setAction] = useState('');
   const [entityType, setEntityType] = useState('');
   const [userId, setUserId] = useState('');
+  const [users, setUsers] = useState<UserOption[]>([]);
+
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [search, setSearch] = useState('');
@@ -82,6 +378,8 @@ export default function AuditPage() {
   const isAuthorized =
     user?.role === 'CEO' || user?.role === 'ACCOUNTANT';
 
+  const allowedEntityTypes = moduleEntityTypes[module];
+
   // Restore authenticated user.
   useEffect(() => {
     if (!authLoading && !user) {
@@ -89,8 +387,76 @@ export default function AuditPage() {
     }
   }, [authLoading, user, checkAuth]);
 
+  // Reset filters when module changes.
+  useEffect(() => {
+    setAction('');
+    setEntityType('');
+    setUserId('');
+    setStartDate('');
+    setEndDate('');
+    setSearch('');
+    setSelectedRecord(null);
+
+    setPagination((previous) => ({
+      ...previous,
+      page: 1,
+    }));
+  }, [module]);
+
+  // Load users for the CEO's user filter.
+  useEffect(() => {
+    const fetchUsers = async () => {
+      if (user?.role !== 'CEO') {
+        return;
+      }
+
+      try {
+        const response = await api.get('/users');
+
+        const payload = response.data?.data;
+
+        const userList = Array.isArray(payload)
+          ? payload
+          : Array.isArray(payload?.data)
+            ? payload.data
+            : Array.isArray(payload?.users)
+              ? payload.users
+              : [];
+
+        const formattedUsers: UserOption[] = userList
+          .filter(
+            (item: any) =>
+              item?.id &&
+              ['CEO', 'ADMIN', 'ACCOUNTANT'].includes(
+                String(item.role || '').toUpperCase(),
+              ),
+          )
+          .map((item: any) => ({
+            id: item.id,
+            name:
+              item.name ||
+              item.full_name ||
+              item.email ||
+              'Unknown User',
+            email: item.email || '',
+            role: String(item.role || '').toUpperCase(),
+          }));
+
+        setUsers(formattedUsers);
+      } catch (err) {
+        console.error(
+          'Failed to load users for audit filter:',
+          err,
+        );
+
+        setUsers([]);
+      }
+    };
+
+    void fetchUsers();
+  }, [user?.role]);
+
   // Fetch audit records.
-  // The backend automatically restricts Accountants to their own records.
   const fetchAuditLogs = useCallback(
     async (page = 1) => {
       setLoading(true);
@@ -100,28 +466,54 @@ export default function AuditPage() {
         const params: Record<string, string | number> = {
           page,
           limit: pagination.limit,
+          module,
         };
 
-        if (action) params.action = action;
-        if (entityType) params.entityType = entityType;
+        if (action) {
+          params.action = action;
+        }
 
-        // Only CEO can select another user.
+        // Prevent selecting an entity outside the current module.
+        if (entityType) {
+          if (
+            module !== 'all' &&
+            !allowedEntityTypes.includes(entityType)
+          ) {
+            setEntityType('');
+          } else {
+            params.entityType = entityType;
+          }
+        }
+
+        // Only CEO can select another user's audit records.
         if (user?.role === 'CEO' && userId) {
           params.userId = userId;
         }
 
-        if (startDate) params.startDate = startDate;
-        if (endDate) params.endDate = endDate;
+        if (startDate) {
+          params.startDate = startDate;
+        }
+
+        if (endDate) {
+          params.endDate = endDate;
+        }
 
         const response = await api.get('/audit', { params });
 
         const result: AuditResponse = response.data.data;
 
         setRecords(result.data || []);
-        setPagination(result.pagination || initialPagination);
+
+        setPagination((previous) => ({
+          ...previous,
+          ...(result.pagination || {}),
+        }));
       } catch (err: unknown) {
         console.error('Failed to load audit logs:', err);
-        setError('Unable to load audit logs. Please try again.');
+
+        setError(
+          'Unable to load audit logs. Please try again.',
+        );
       } finally {
         setLoading(false);
       }
@@ -134,10 +526,12 @@ export default function AuditPage() {
       endDate,
       pagination.limit,
       user?.role,
+      module,
+      allowedEntityTypes,
     ],
   );
 
-  // Load records after authentication.
+  // Load records after authentication and module selection.
   useEffect(() => {
     if (authLoading || !user || !isAuthorized) {
       return;
@@ -146,17 +540,19 @@ export default function AuditPage() {
     void fetchAuditLogs(1);
   }, [authLoading, user, isAuthorized, fetchAuditLogs]);
 
+  // Search current page records.
   const filteredRecords = useMemo(() => {
     const term = search.trim().toLowerCase();
 
-    if (!term) return records;
+    if (!term) {
+      return records;
+    }
 
     return records.filter((record) =>
       [
         record.action,
         record.entity_type,
         record.entity_id,
-        record.ip_address,
         record.user?.name,
         record.user?.email,
       ]
@@ -186,16 +582,44 @@ export default function AuditPage() {
       second: '2-digit',
     });
 
+  const getRoleLabel = (role: string) => {
+    if (role === 'CEO' || role === 'ADMIN') {
+      return 'Admin';
+    }
+
+    if (role === 'ACCOUNTANT') {
+      return 'Accountant';
+    }
+
+    return role;
+  };
+
   const actionStyle = (value: string) => {
-    if (value.includes('FAILED')) {
+    if (
+      value.includes('FAILED') ||
+      value.includes('REVERSE') ||
+      value.includes('DELETE')
+    ) {
       return 'bg-red-50 text-red-700 border-red-100';
     }
 
-    if (value.includes('LOGIN') || value.includes('REACTIVATED')) {
+    if (
+      value.includes('CREATE') ||
+      value.includes('LOGIN') ||
+      value.includes('REACTIVATED') ||
+      value.includes('POST') ||
+      value.includes('CALCULATE') ||
+      value.includes('GENERATE') ||
+      value.includes('EXPORT')
+    ) {
       return 'bg-emerald-50 text-emerald-700 border-emerald-100';
     }
 
-    if (value.includes('DEACTIVATED') || value.includes('RESET')) {
+    if (
+      value.includes('UPDATE') ||
+      value.includes('RESET') ||
+      value.includes('DEACTIVATED')
+    ) {
       return 'bg-amber-50 text-amber-700 border-amber-100';
     }
 
@@ -218,9 +642,11 @@ export default function AuditPage() {
       <div className="flex min-h-screen items-center justify-center">
         <div className="text-center">
           <ShieldCheck className="mx-auto mb-3 h-8 w-8 text-red-500" />
+
           <h2 className="text-sm font-bold text-[#17223a]">
             Access Restricted
           </h2>
+
           <p className="mt-1 text-xs text-[#758195]">
             You do not have permission to view Audit Logs.
           </p>
@@ -251,15 +677,18 @@ export default function AuditPage() {
             <div>
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-5 w-5 text-[#173e48]" />
+
                 <h2 className="text-base font-bold text-[#17223a]">
-                  System Activity
+                  {currentModuleLabel} Activity
                 </h2>
               </div>
 
               <p className="mt-1 text-xs text-[#758195]">
-                {user.role === 'CEO'
-                  ? 'Review authentication, account and administrative events.'
-                  : 'Review your authentication, account and activity history.'}
+                {module === 'all'
+                  ? user.role === 'CEO'
+                    ? 'Review all user activities and system events.'
+                    : 'Review your own activities and system events.'
+                  : `Review ${currentModuleLabel} activities and events.`}
               </p>
             </div>
 
@@ -268,7 +697,9 @@ export default function AuditPage() {
               disabled={loading}
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#dfe5ed] bg-white px-3 py-2 text-xs font-semibold text-[#334155] shadow-sm transition hover:bg-gray-50 disabled:opacity-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+              />
               Refresh
             </button>
           </div>
@@ -280,11 +711,14 @@ export default function AuditPage() {
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
                   Total Events
                 </p>
+
                 <Activity className="h-4 w-4 text-[#2769d7]" />
               </div>
+
               <p className="mt-2 text-2xl font-bold text-[#17223a]">
                 {pagination.total.toLocaleString('en-IN')}
               </p>
+
               <p className="mt-1 text-[10px] text-[#8993a5]">
                 {user.role === 'CEO'
                   ? 'Matching audit records'
@@ -297,14 +731,18 @@ export default function AuditPage() {
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
                   Current Page
                 </p>
+
                 <CalendarDays className="h-4 w-4 text-[#1b9e76]" />
               </div>
+
               <p className="mt-2 text-2xl font-bold text-[#17223a]">
                 {pagination.page}
+
                 <span className="ml-1 text-sm font-medium text-[#8993a5]">
-                  / {pagination.totalPages}
+                  / {pagination.totalPages || 1}
                 </span>
               </p>
+
               <p className="mt-1 text-[10px] text-[#8993a5]">
                 Paginated results
               </p>
@@ -315,6 +753,7 @@ export default function AuditPage() {
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
                   Records Per Page
                 </p>
+
                 <Clock className="h-4 w-4 text-[#d5ad78]" />
               </div>
 
@@ -322,13 +761,14 @@ export default function AuditPage() {
                 value={pagination.limit}
                 onChange={(event) => {
                   const limit = Number(event.target.value);
+
                   setPagination((previous) => ({
                     ...previous,
                     limit,
                     page: 1,
                   }));
                 }}
-                className="mt-2 rounded-md border border-[#e8edf3] bg-white px-2 py-1.5 text-sm font-bold text-[#17223a] outline-none focus:border-[#2769d7]"
+                className="mt-2 rounded-md border border-[#e8edf3] bg-white px-2 py-1.5 text-xs font-bold text-[#17223a] outline-none focus:border-[#2769d7]"
               >
                 <option value={10}>10</option>
                 <option value={20}>20</option>
@@ -347,6 +787,7 @@ export default function AuditPage() {
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Filter className="h-4 w-4 text-[#173e48]" />
+
                 <h3 className="text-xs font-bold text-[#17223a]">
                   Filter Audit Records
                 </h3>
@@ -363,61 +804,100 @@ export default function AuditPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
 
+              {/* Action Filter */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Action
                 </label>
+
                 <select
                   value={action}
                   onChange={(event) => setAction(event.target.value)}
                   className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
                 >
                   <option value="">All Actions</option>
-                  <option value="LOGIN">LOGIN</option>
-                  <option value="LOGOUT">LOGOUT</option>
-                  <option value="LOGIN_FAILED">LOGIN_FAILED</option>
-                  <option value="TOKEN_REFRESH">TOKEN_REFRESH</option>
-                  <option value="PASSWORD_CHANGE">PASSWORD_CHANGE</option>
-                  <option value="ACCOUNTANT_PASSWORD_RESET">ACCOUNTANT_PASSWORD_RESET</option>
-                  <option value="ACCOUNTANT_DEACTIVATED">ACCOUNTANT_DEACTIVATED</option>
-                  <option value="ACCOUNTANT_REACTIVATED">ACCOUNTANT_REACTIVATED</option>
-                  <option value="CEO_PASSWORD_RESET_VIA_CLI">CEO_PASSWORD_RESET_VIA_CLI</option>
+
+                  {actionGroups
+                    .filter((group) =>
+                      module === 'all'
+                        ? true
+                        : group.actions.some((item) =>
+                            moduleActions[module].includes(item),
+                          ),
+                    )
+                    .map((group) => (
+                      <optgroup key={group.label} label={group.label}>
+                        {group.actions
+                          .filter((item) =>
+                            module === 'all' ||
+                            moduleActions[module].includes(item),
+                          )
+                          .map((item) => (
+                            <option
+                              key={`${group.label}-${item}`}
+                              value={item}
+                            >
+                              {item}
+                            </option>
+                          ))}
+                      </optgroup>
+                    ))}
                 </select>
               </div>
 
+              {/* Entity Type Filter */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Entity Type
                 </label>
+
                 <select
                   value={entityType}
                   onChange={(event) => setEntityType(event.target.value)}
                   className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
                 >
                   <option value="">All Entities</option>
-                  <option value="AUTH">AUTH</option>
-                  <option value="USER">USER</option>
+
+                  {(module === 'all'
+                    ? entityTypes
+                    : allowedEntityTypes
+                  ).map((item) => (
+                    <option key={item} value={item}>
+                      {item}
+                    </option>
+                  ))}
                 </select>
               </div>
 
+              {/* User Filter - CEO only */}
               {user.role === 'CEO' && (
                 <div>
                   <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
-                    User ID
+                    User
                   </label>
-                  <input
+
+                  <select
                     value={userId}
                     onChange={(event) => setUserId(event.target.value)}
-                    placeholder="Enter user UUID"
-                    className="w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
-                  />
+                    className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
+                  >
+                    <option value="">All Users</option>
+
+                    {users.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} ({getRoleLabel(item.role)})
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
 
+              {/* Start Date */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Start Date
                 </label>
+
                 <input
                   type="date"
                   value={startDate}
@@ -427,10 +907,12 @@ export default function AuditPage() {
                 />
               </div>
 
+              {/* End Date */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   End Date
                 </label>
+
                 <input
                   type="date"
                   value={endDate}
@@ -444,10 +926,11 @@ export default function AuditPage() {
             <div className="mt-3 flex flex-col gap-2 sm:flex-row">
               <div className="relative flex-1">
                 <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8993a5]" />
+
                 <input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search current page by action, entity or IP..."
+                  placeholder="Search current page by action, entity or user..."
                   className="w-full rounded-lg border border-[#e8edf3] py-2 pl-9 pr-3 text-xs outline-none focus:border-[#2769d7]"
                 />
               </div>
@@ -469,6 +952,7 @@ export default function AuditPage() {
                 <h3 className="text-xs font-bold text-[#17223a]">
                   Audit Activity
                 </h3>
+
                 <p className="mt-0.5 text-[10px] text-[#8993a5]">
                   Latest system events first
                 </p>
@@ -482,6 +966,7 @@ export default function AuditPage() {
             {error && (
               <div className="m-4 rounded-lg border border-red-100 bg-red-50 p-3 text-xs text-red-700">
                 {error}
+
                 <button
                   onClick={() => fetchAuditLogs(pagination.page)}
                   className="ml-2 font-bold underline"
@@ -495,32 +980,54 @@ export default function AuditPage() {
               <table className="w-full min-w-[850px] text-left">
                 <thead className="bg-[#f8fafc]">
                   <tr className="border-b border-[#edf0f4]">
-                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">Date & Time</th>
-                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">User</th>
-                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">Action</th>
-                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">Entity</th>
-                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">IP Address</th>
-                    <th className="px-4 py-3 text-right text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">Details</th>
+                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      Date & Time
+                    </th>
+
+                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      User
+                    </th>
+
+                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      Action
+                    </th>
+
+                    <th className="px-4 py-3 text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      Entity
+                    </th>
+
+                    <th className="px-4 py-3 text-right text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      Details
+                    </th>
                   </tr>
                 </thead>
 
                 <tbody className="divide-y divide-[#edf0f4]">
                   {loading ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-12 text-center text-xs text-[#8993a5]">
+                      <td
+                        colSpan={5}
+                        className="px-4 py-12 text-center text-xs text-[#8993a5]"
+                      >
                         <RefreshCw className="mx-auto mb-2 h-5 w-5 animate-spin" />
                         Loading audit records...
                       </td>
                     </tr>
                   ) : filteredRecords.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-12 text-center text-xs text-[#8993a5]">
+                      <td
+                        colSpan={5}
+                        className="px-4 py-12 text-center text-xs text-[#8993a5]"
+                      >
                         No audit records found.
                       </td>
                     </tr>
                   ) : (
                     filteredRecords.map((record) => (
-                      <tr key={record.id} className="transition hover:bg-[#fafbfd]">
+                      <tr
+                        key={record.id}
+                        className="transition hover:bg-[#fafbfd]"
+                      >
                         <td className="whitespace-nowrap px-4 py-3 text-[10px] font-medium text-[#526078]">
                           {formatDate(record.created_at)}
                         </td>
@@ -529,13 +1036,16 @@ export default function AuditPage() {
                           <p className="text-xs font-semibold text-[#17223a]">
                             {record.user?.name || 'Unknown User'}
                           </p>
+
                           <p className="mt-0.5 text-[10px] text-[#8993a5]">
                             {record.user?.email || 'No user account'}
                           </p>
                         </td>
 
                         <td className="px-4 py-3">
-                          <span className={`inline-flex rounded-md border px-2 py-1 text-[9px] font-bold ${actionStyle(record.action)}`}>
+                          <span
+                            className={`inline-flex rounded-md border px-2 py-1 text-[9px] font-bold ${actionStyle(record.action)}`}
+                          >
                             {record.action}
                           </span>
                         </td>
@@ -544,13 +1054,10 @@ export default function AuditPage() {
                           <p className="text-xs font-semibold text-[#526078]">
                             {record.entity_type}
                           </p>
+
                           <p className="mt-0.5 max-w-[150px] truncate text-[9px] text-[#8993a5]">
                             {record.entity_id || '—'}
                           </p>
-                        </td>
-
-                        <td className="px-4 py-3 text-xs text-[#526078]">
-                          {record.ip_address || '—'}
                         </td>
 
                         <td className="px-4 py-3 text-right">
@@ -590,7 +1097,10 @@ export default function AuditPage() {
 
                 <button
                   onClick={() => fetchAuditLogs(pagination.page + 1)}
-                  disabled={loading || pagination.page >= pagination.totalPages}
+                  disabled={
+                    loading ||
+                    pagination.page >= pagination.totalPages
+                  }
                   className="flex items-center gap-1 rounded-md border border-[#dfe5ed] px-3 py-2 text-[10px] font-semibold text-[#526078] hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Next
@@ -617,9 +1127,13 @@ export default function AuditPage() {
           >
             <div className="sticky top-0 flex items-center justify-between border-b border-[#edf0f4] bg-white px-5 py-4">
               <div>
-                <h3 id="audit-detail-title" className="text-sm font-bold text-[#17223a]">
+                <h3
+                  id="audit-detail-title"
+                  className="text-sm font-bold text-[#17223a]"
+                >
                   Audit Record Details
                 </h3>
+
                 <p className="mt-1 text-[10px] text-[#8993a5]">
                   Complete event information
                 </p>
@@ -637,53 +1151,65 @@ export default function AuditPage() {
             <div className="space-y-4 p-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="rounded-lg bg-[#f8fafc] p-3">
-                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">Action</p>
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    Action
+                  </p>
+
                   <p className="mt-1 text-xs font-bold text-[#17223a]">
                     {selectedRecord.action}
                   </p>
                 </div>
 
                 <div className="rounded-lg bg-[#f8fafc] p-3">
-                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">Entity Type</p>
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    Entity Type
+                  </p>
+
                   <p className="mt-1 text-xs font-bold text-[#17223a]">
                     {selectedRecord.entity_type}
                   </p>
                 </div>
 
                 <div className="rounded-lg bg-[#f8fafc] p-3">
-                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">User</p>
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    User
+                  </p>
+
                   <p className="mt-1 text-xs font-bold text-[#17223a]">
                     {selectedRecord.user?.name || 'Unknown User'}
                   </p>
+
                   <p className="text-[10px] text-[#758195]">
                     {selectedRecord.user?.email || '—'}
-                  </p>
-                </div>
-
-                <div className="rounded-lg bg-[#f8fafc] p-3">
-                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">IP Address</p>
-                  <p className="mt-1 text-xs font-bold text-[#17223a]">
-                    {selectedRecord.ip_address || 'Not recorded'}
                   </p>
                 </div>
               </div>
 
               <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">Record ID</p>
+                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                  Record ID
+                </p>
+
                 <p className="break-all rounded-lg border border-[#edf0f4] p-3 font-mono text-[10px] text-[#526078]">
                   {selectedRecord.id}
                 </p>
               </div>
 
               <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">Entity ID</p>
+                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                  Entity ID
+                </p>
+
                 <p className="break-all rounded-lg border border-[#edf0f4] p-3 font-mono text-[10px] text-[#526078]">
                   {selectedRecord.entity_id || '—'}
                 </p>
               </div>
 
               <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">Date & Time</p>
+                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                  Date & Time
+                </p>
+
                 <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
                   {formatDate(selectedRecord.created_at)}
                 </p>
@@ -692,8 +1218,11 @@ export default function AuditPage() {
               {(['old_values', 'new_values'] as const).map((key) => (
                 <div key={key}>
                   <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                    {key === 'old_values' ? 'Previous Values' : 'New Values'}
+                    {key === 'old_values'
+                      ? 'Previous Values'
+                      : 'New Values'}
                   </p>
+
                   <pre className="max-h-64 overflow-auto rounded-lg border border-[#edf0f4] bg-[#f8fafc] p-3 text-[10px] leading-5 text-[#526078]">
                     {selectedRecord[key]
                       ? JSON.stringify(selectedRecord[key], null, 2)
@@ -701,6 +1230,16 @@ export default function AuditPage() {
                   </pre>
                 </div>
               ))}
+
+              <div>
+                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                  IP Address
+                </p>
+
+                <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
+                  {selectedRecord.ip_address || '—'}
+                </p>
+              </div>
             </div>
           </div>
         </div>

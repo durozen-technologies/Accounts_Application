@@ -56,7 +56,10 @@ export class ExpensesController {
   }
 
   @Post()
-  create(@Body() dto: CreateExpenseDto, @CurrentUser() user: any) {
+  create(
+    @Body() dto: CreateExpenseDto,
+    @CurrentUser() user: any,
+  ) {
     return this.expensesService.createExpense(dto, user.id);
   }
 
@@ -66,7 +69,11 @@ export class ExpensesController {
     @Body() dto: CreateExpensePaymentDto,
     @CurrentUser() user: any,
   ) {
-    return this.expensesService.settleCreditExpense(id, dto, user.id);
+    return this.expensesService.settleCreditExpense(
+      id,
+      dto,
+      user.id,
+    );
   }
 
   @Post(':id/reimbursement-payments')
@@ -75,7 +82,11 @@ export class ExpensesController {
     @Body() dto: CreateExpensePaymentDto,
     @CurrentUser() user: any,
   ) {
-    return this.reimbursementService.recordPayment(id, dto, user.id);
+    return this.reimbursementService.recordPayment(
+      id,
+      dto,
+      user.id,
+    );
   }
 
   @Post(':id/reimbursement-payments/:paymentId/reverse')
@@ -114,12 +125,23 @@ export class ExpensesController {
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateExpenseDto) {
-    return this.expensesService.updateDraft(id, dto);
+  update(
+    @Param('id') id: string,
+    @Body() dto: UpdateExpenseDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.expensesService.updateDraft(
+      id,
+      dto,
+      user.id,
+    );
   }
 
   @Post(':id/post')
-  post(@Param('id') id: string, @CurrentUser() user: any) {
+  post(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
     return this.expensesService.postExpense(id, user.id);
   }
 
@@ -129,12 +151,19 @@ export class ExpensesController {
     @Body('reason') reason: string,
     @CurrentUser() user: any,
   ) {
-    return this.expensesService.reverseExpense(id, reason || '', user.id);
+    return this.expensesService.reverseExpense(
+      id,
+      reason || '',
+      user.id,
+    );
   }
 
   @Delete(':id')
-  deleteDraft(@Param('id') id: string) {
-    return this.expensesService.deleteDraft(id);
+  deleteDraft(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.expensesService.deleteDraft(id, user.id);
   }
 
   @Get(':id')

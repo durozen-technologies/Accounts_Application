@@ -3,6 +3,7 @@ import type { Metadata } from 'next';
 import { Montserrat } from 'next/font/google';
 
 import SessionActivityMonitor from '../components/SessionActivityMonitor';
+import AuthGuard from '../components/AuthGuard';
 
 import './globals.css';
 
@@ -29,7 +30,7 @@ export default function RootLayout({
       <body className="min-h-full font-sans antialiased bg-[#f6f8fb] text-[#17223a] selection:bg-[#2769d7] selection:text-white">
         <SessionActivityMonitor />
 
-        {children}
+        <AuthGuard>{children}</AuthGuard>
       </body>
     </html>
   );

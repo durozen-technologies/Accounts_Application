@@ -1,57 +1,89 @@
 ﻿
 import {
-  Controller,
-  Get,
-  Post,
   Body,
-  Param,
-  Query,
-  Patch,
+  Controller,
   Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
+
 import { VendorBillsService } from './vendor-bills.service';
 import { CreateVendorBillDto } from './dto/create-vendor-bill.dto';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
-import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { CurrentUser } from '../../shared/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('vendor-bills')
 export class VendorBillsController {
-  constructor(private readonly vendorBillsService: VendorBillsService) {}
+  constructor(
+    private readonly vendorBillsService: VendorBillsService,
+  ) {}
 
+  // CREATE VENDOR BILL
   @Post()
-  async create(@Body() createVendorBillDto: CreateVendorBillDto, @CurrentUser() user: any) {
-    const data = await this.vendorBillsService.create(createVendorBillDto, user.id, user.role);
+  async create(
+    @Body() createVendorBillDto: CreateVendorBillDto,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.create(
+      createVendorBillDto,
+      user.id,
+      user.role,
+    );
+
     return {
       success: true,
-      message: data.status === 'POSTED' ? 'Vendor bill posted successfully' : 'Vendor bill saved as draft',
+      message:
+        data.status === 'POSTED'
+          ? 'Vendor bill posted successfully'
+          : 'Vendor bill saved as draft',
       data,
     };
   }
 
+  // GET ALL VENDOR BILLS
   @Get()
   async findAll(@Query() query: any) {
     const data = await this.vendorBillsService.findAll(query);
+
     return {
       success: true,
       data,
     };
   }
 
+  // GET SINGLE VENDOR BILL
   @Get(':id')
-  async findOne(@Param('id') id: string) {
+  async findOne(
+    @Param('id') id: string,
+  ) {
     const data = await this.vendorBillsService.findOne(id);
+
     return {
       success: true,
       data,
     };
   }
 
+  // UPDATE DRAFT VENDOR BILL
   @Patch(':id')
-  async updateDraft(@Param('id') id: string, @Body() dto: Partial<CreateVendorBillDto>) {
-    const data = await this.vendorBillsService.updateDraft(id, dto);
+  async updateDraft(
+    @Param('id') id: string,
+    @Body() dto: Partial<CreateVendorBillDto>,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.updateDraft(
+      id,
+      dto,
+      user.id,
+    );
+
     return {
       success: true,
       message: 'Draft vendor bill updated successfully',
@@ -59,9 +91,17 @@ export class VendorBillsController {
     };
   }
 
+  // DELETE DRAFT VENDOR BILL
   @Delete(':id')
-  async deleteDraft(@Param('id') id: string) {
-    const data = await this.vendorBillsService.deleteDraft(id);
+  async deleteDraft(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.deleteDraft(
+      id,
+      user.id,
+    );
+
     return {
       success: true,
       message: 'Draft vendor bill deleted successfully',
@@ -69,9 +109,17 @@ export class VendorBillsController {
     };
   }
 
+  // POST VENDOR BILL TO ACCOUNTING
   @Post(':id/post')
-  async postBill(@Param('id') id: string, @CurrentUser() user: any) {
-    const data = await this.vendorBillsService.postBill(id, user.id);
+  async postBill(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.postBill(
+      id,
+      user.id,
+    );
+
     return {
       success: true,
       message: 'Vendor bill posted to accounting ledger successfully',
@@ -79,13 +127,19 @@ export class VendorBillsController {
     };
   }
 
+  // CANCEL VENDOR BILL
   @Post(':id/cancel')
   async cancelBill(
     @Param('id') id: string,
-    @Body('reason') reason?: string,
-    @CurrentUser() user?: any,
+    @Body('reason') reason: string,
+    @CurrentUser() user: any,
   ) {
-    const data = await this.vendorBillsService.cancelBill(id, reason || '', user?.id);
+    const data = await this.vendorBillsService.cancelBill(
+      id,
+      reason || '',
+      user.id,
+    );
+
     return {
       success: true,
       message: 'Vendor bill cancelled successfully',

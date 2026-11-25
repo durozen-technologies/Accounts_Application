@@ -9,6 +9,8 @@ import { DataSource, ILike, Repository } from 'typeorm';
 
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { AuditService } from '../audit/audit.service';
+
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { Employee } from '../employees/entities/employee.entity';
 import { Vendor } from '../vendors/entities/vendor.entity';
@@ -52,10 +54,64 @@ export class ExpensesService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+    private readonly auditService: AuditService,
   ) {}
 
   private round(value: number): number {
     return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  /**
+   * Creates a safe snapshot for the audit log.
+   * Attachment paths and unnecessary private information are excluded.
+   */
+  private createExpenseAuditSnapshot(expense: Expense) {
+    return {
+      id: expense.id,
+      expense_number: expense.expense_number,
+      category_id: expense.category_id,
+      vendor_id: expense.vendor_id,
+      employee_id: expense.employee_id,
+      description: expense.description,
+      expense_date: expense.expense_date,
+      taxable_amount: expense.taxable_amount,
+      cgst_amount: expense.cgst_amount,
+      sgst_amount: expense.sgst_amount,
+      igst_amount: expense.igst_amount,
+      total_amount: expense.total_amount,
+      payment_account_id: expense.payment_account_id,
+      payment_mode: expense.payment_mode,
+      bill_number: expense.bill_number,
+      expense_type: expense.expense_type,
+      status: expense.status,
+      recurring_frequency: expense.recurring_frequency,
+      next_recurring_date: expense.next_recurring_date,
+      recurring_end_date: expense.recurring_end_date,
+      is_fixed_asset: expense.is_fixed_asset,
+      fixed_asset_account_id: expense.fixed_asset_account_id,
+      financial_year_id: expense.financial_year_id,
+      journal_entry_id: expense.journal_entry_id,
+      created_by_id: expense.created_by_id,
+    };
+  }
+
+  private createExpensePaymentAuditSnapshot(payment: ExpensePayment) {
+    return {
+      id: payment.id,
+      payment_number: payment.payment_number,
+      expense_id: payment.expense_id,
+      payment_date: payment.payment_date,
+      amount: payment.amount,
+      payment_account_id: payment.payment_account_id,
+      payment_mode: payment.payment_mode,
+      journal_entry_id: payment.journal_entry_id,
+      payment_status: payment.payment_status,
+      reversal_reason: payment.reversal_reason,
+      reversed_at: payment.reversed_at,
+      reversed_by_id: payment.reversed_by_id,
+      reversal_journal_entry_id: payment.reversal_journal_entry_id,
+      created_by_id: payment.created_by_id,
+    };
   }
 
   private validateAmounts(
@@ -152,7 +208,6 @@ export class ExpensesService {
 
   /**
    * Creates one Fixed Asset Register record for a posted capital purchase.
-   * Called from the same database transaction as the expense journal posting.
    */
   private async createFixedAssetForExpense(
     manager: any,
@@ -304,6 +359,10 @@ export class ExpensesService {
     return expense;
   }
 
+  // ---------------------------------------------------------
+  // CREATE EXPENSE + AUDIT
+  // ---------------------------------------------------------
+
   async createExpense(dto: CreateExpenseDto, userId: string) {
     const fy = await this.companyService.getActiveFinancialYear();
 
@@ -412,7 +471,7 @@ export class ExpensesService {
       throw new BadRequestException('Invalid expense date');
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const savedExpense = await this.dataSource.transaction(async (manager) => {
       const supplierBillNumber = dto.bill_number?.trim();
 
       if (dto.vendor_id && supplierBillNumber) {
@@ -590,12 +649,21 @@ export class ExpensesService {
 
         await manager.save(Expense, saved);
 
-        // Capital purchase enters Fixed Asset Register only after posting.
         await this.createFixedAssetForExpense(manager, saved);
       }
 
       return saved;
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE_EXPENSE',
+      entity_type: 'EXPENSE',
+      entity_id: savedExpense.id,
+      new_values: this.createExpenseAuditSnapshot(savedExpense),
+    });
+
+    return savedExpense;
   }
 
   private async addTaxJournalLines(
@@ -722,8 +790,16 @@ export class ExpensesService {
     );
   }
 
-  async updateDraft(id: string, dto: UpdateExpenseDto) {
-    return this.dataSource.transaction(async (manager) => {
+  // ---------------------------------------------------------
+  // UPDATE DRAFT EXPENSE + AUDIT
+  // ---------------------------------------------------------
+
+  async updateDraft(
+    id: string,
+    dto: UpdateExpenseDto,
+    userId: string,
+  ) {
+    const result = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -738,6 +814,8 @@ export class ExpensesService {
           'Only draft expenses can be updated',
         );
       }
+
+      const oldValues = this.createExpenseAuditSnapshot(expense);
 
       if (dto.category_id !== undefined) {
         const category = await this.validateCategory(dto.category_id);
@@ -959,12 +1037,53 @@ export class ExpensesService {
         Number(expense.igst_amount),
       );
 
-      return manager.save(Expense, expense);
+      const saved = await manager.save(Expense, expense);
+
+      return {
+        saved,
+        oldValues,
+      };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'UPDATE_EXPENSE',
+      entity_type: 'EXPENSE',
+      entity_id: result.saved.id,
+      old_values: result.oldValues,
+      new_values: this.createExpenseAuditSnapshot(result.saved),
+    });
+
+    return result.saved;
   }
 
+  // ---------------------------------------------------------
+  // POST EXPENSE + AUDIT
+  // ---------------------------------------------------------
+
   async postExpense(id: string, userId: string) {
-    return this.createPostedExisting(id, userId);
+    const oldExpense = await this.expenseRepository.findOne({
+      where: { id },
+    });
+
+    if (!oldExpense) {
+      throw new NotFoundException('Expense not found');
+    }
+
+    const oldValues = this.createExpenseAuditSnapshot(oldExpense);
+
+    const postedExpense = await this.createPostedExisting(id, userId);
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'POST_EXPENSE',
+      entity_type: 'EXPENSE',
+      entity_id: postedExpense.id,
+      old_values: oldValues,
+      new_values: this.createExpenseAuditSnapshot(postedExpense),
+    });
+
+    return postedExpense;
   }
 
   private async createPostedExisting(id: string, userId: string) {
@@ -1138,12 +1257,15 @@ export class ExpensesService {
         await manager.save(CashBankAccount, paymentAccount);
       }
 
-      // Draft capital purchase is added to the register when posted.
       await this.createFixedAssetForExpense(manager, expense);
 
       return expense;
     });
   }
+
+  // ---------------------------------------------------------
+  // RECORD CREDIT EXPENSE PAYMENT + AUDIT
+  // ---------------------------------------------------------
 
   async settleCreditExpense(
     id: string,
@@ -1163,7 +1285,7 @@ export class ExpensesService {
       throw new BadRequestException('Invalid payment date');
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const result = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -1319,6 +1441,20 @@ export class ExpensesService {
         payment_status: balanceDue <= 0 ? 'PAID' : 'PARTIALLY_PAID',
       };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE_EXPENSE_PAYMENT',
+      entity_type: 'EXPENSE_PAYMENT',
+      entity_id: result.payment.id,
+      new_values: {
+        ...this.createExpensePaymentAuditSnapshot(result.payment),
+        expense_number: result.expense_number,
+        outstanding_balance: result.outstanding_balance,
+      },
+    });
+
+    return result;
   }
 
   async getExpensePaymentHistory(id: string) {
@@ -1375,6 +1511,10 @@ export class ExpensesService {
     };
   }
 
+  // ---------------------------------------------------------
+  // REVERSE CREDIT EXPENSE PAYMENT + AUDIT
+  // ---------------------------------------------------------
+
   async reverseExpensePayment(
     expenseId: string,
     paymentId: string,
@@ -1387,7 +1527,7 @@ export class ExpensesService {
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const result = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id: expenseId },
         lock: { mode: 'pessimistic_write' },
@@ -1432,6 +1572,8 @@ export class ExpensesService {
           'Expense payment has no linked journal entry',
         );
       }
+
+      const oldValues = this.createExpensePaymentAuditSnapshot(payment);
 
       const paymentAccount = await manager.findOne(CashBankAccount, {
         where: { id: payment.payment_account_id },
@@ -1480,23 +1622,46 @@ export class ExpensesService {
       );
 
       return {
-        message: 'Expense payment reversed successfully',
-        payment,
-        reversal_journal_entry: reversalJournal,
-        expense_id: expense.id,
-        expense_number: expense.expense_number,
-        total_amount: Number(expense.total_amount),
-        total_paid: totalPaid,
-        outstanding_balance: Math.max(0, balanceDue),
-        payment_status:
-          balanceDue <= 0
-            ? 'PAID'
-            : totalPaid > 0
-              ? 'PARTIALLY_PAID'
-              : 'UNPAID',
+        response: {
+          message: 'Expense payment reversed successfully',
+          payment,
+          reversal_journal_entry: reversalJournal,
+          expense_id: expense.id,
+          expense_number: expense.expense_number,
+          total_amount: Number(expense.total_amount),
+          total_paid: totalPaid,
+          outstanding_balance: Math.max(0, balanceDue),
+          payment_status:
+            balanceDue <= 0
+              ? 'PAID'
+              : totalPaid > 0
+                ? 'PARTIALLY_PAID'
+                : 'UNPAID',
+        },
+        oldValues,
       };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'REVERSE_EXPENSE_PAYMENT',
+      entity_type: 'EXPENSE_PAYMENT',
+      entity_id: result.response.payment.id,
+      old_values: result.oldValues,
+      new_values: {
+        ...this.createExpensePaymentAuditSnapshot(
+          result.response.payment,
+        ),
+        reversal_reason: reason.trim(),
+      },
+    });
+
+    return result.response;
   }
+
+  // ---------------------------------------------------------
+  // REVERSE EXPENSE + AUDIT
+  // ---------------------------------------------------------
 
   async reverseExpense(
     id: string,
@@ -1507,7 +1672,7 @@ export class ExpensesService {
       throw new BadRequestException('Reversal reason is required');
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const result = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -1528,6 +1693,8 @@ export class ExpensesService {
           'Expense has no linked journal',
         );
       }
+
+      const oldValues = this.createExpenseAuditSnapshot(expense);
 
       if (
         expense.expense_type === ExpenseType.CREDIT ||
@@ -1574,7 +1741,6 @@ export class ExpensesService {
         await manager.save(CashBankAccount, account);
       }
 
-      // Keep the register record for audit history; mark it reversed.
       if (expense.expense_type === ExpenseType.CAPITAL_PURCHASE) {
         const fixedAsset = await manager.findOne(FixedAsset, {
           where: { source_expense_id: expense.id },
@@ -1591,12 +1757,35 @@ export class ExpensesService {
       expense.remarks =
         `${expense.remarks || ''} [Reversed: ${reason.trim()}]`.trim();
 
-      return manager.save(Expense, expense);
+      const saved = await manager.save(Expense, expense);
+
+      return {
+        saved,
+        oldValues,
+      };
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'REVERSE_EXPENSE',
+      entity_type: 'EXPENSE',
+      entity_id: result.saved.id,
+      old_values: result.oldValues,
+      new_values: {
+        ...this.createExpenseAuditSnapshot(result.saved),
+        reversal_reason: reason.trim(),
+      },
+    });
+
+    return result.saved;
   }
 
-  async deleteDraft(id: string) {
-    return this.dataSource.transaction(async (manager) => {
+  // ---------------------------------------------------------
+  // DELETE DRAFT EXPENSE + AUDIT
+  // ---------------------------------------------------------
+
+  async deleteDraft(id: string, userId: string) {
+    const oldValues = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -1618,12 +1807,24 @@ export class ExpensesService {
         );
       }
 
+      const snapshot = this.createExpenseAuditSnapshot(expense);
+
       await manager.delete(Expense, { id });
 
-      return {
-        success: true,
-        message: 'Draft expense deleted successfully',
-      };
+      return snapshot;
     });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'DELETE_EXPENSE',
+      entity_type: 'EXPENSE',
+      entity_id: id,
+      old_values: oldValues,
+    });
+
+    return {
+      success: true,
+      message: 'Draft expense deleted successfully',
+    };
   }
 }

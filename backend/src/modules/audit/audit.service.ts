@@ -1,5 +1,8 @@
 
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+} from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
 
@@ -20,9 +23,65 @@ export interface CreateAuditLogInput {
   ip_address?: string | null;
 }
 
+export type AuditModule =
+  | 'customers'
+  | 'vendors'
+  | 'expenses'
+  | 'invoices'
+  | 'employees'
+  | 'payroll'
+  | 'reports'
+  | 'all';
+
+// Entity types must match the values saved in audit_logs.
+export const AUDIT_MODULE_ENTITY_TYPES: Record<
+  AuditModule,
+  string[]
+> = {
+  customers: [
+    'CUSTOMER',
+    'CUSTOMER_RECEIPT',
+    'RECEIPT',
+  ],
+
+  vendors: [
+    'VENDOR',
+    'VENDOR_PAYMENT',
+    'VENDOR_PAYMENT_ALLOCATION',
+    'PAYABLE',
+  ],
+
+  expenses: [
+    'EXPENSE',
+    'EXPENSE_PAYMENT',
+  ],
+
+  invoices: [
+    'INVOICE',
+    'SALES_INVOICE',
+  ],
+
+  employees: [
+    'EMPLOYEE',
+  ],
+
+  payroll: [
+    'PAYROLL',
+    'PAYROLL_ITEM',
+    'MONTHLY_PAYROLL',
+  ],
+
+  reports: [
+    'FINANCIAL_REPORT',
+  ],
+
+  all: [],
+};
+
 export interface AuditFilterOptions {
   action?: string;
   entityType?: string;
+  module: AuditModule;
   userId?: string;
   startDate?: Date;
   endDateExclusive?: Date;
@@ -39,6 +98,7 @@ export class AuditService {
 
   // Sensitive field names after normalization.
   private readonly sensitiveKeys = new Set([
+    // Passwords
     'password',
     'passwordhash',
     'currentpassword',
@@ -46,6 +106,8 @@ export class AuditService {
     'oldpassword',
     'confirmpassword',
     'userpassword',
+
+    // Authentication secrets
     'accesstoken',
     'refreshtoken',
     'token',
@@ -58,9 +120,56 @@ export class AuditService {
     'recoverycode',
     'recoverycodehash',
     'apikey',
+
+    // Employee personal information
+    'pan',
+    'uan',
+    'esi',
+    'esinumber',
+
+    // Employee bank information
+    'bankname',
+    'bankaccountnumber',
+    'accountnumber',
+    'bankifsc',
+    'ifsc',
+
+    // Salary information
+    'basicsalary',
+    'hra',
+    'allowances',
+
+    // Payroll and compensation information
+    'grosssalary',
+    'netsalary',
+    'netpay',
+    'grosspay',
+    'deductions',
+    'tax',
+    'tds',
+    'providentfund',
+    'pf',
+    'professionaltax',
+    'bonus',
+    'incentive',
+    'overtime',
+
+    // Financial report data
+    'amount',
+    'balance',
+    'totalincome',
+    'totalexpense',
+    'netprofit',
+    'totalassets',
+    'totalliabilities',
+    'totalequity',
+    'currentyearearnings',
+    'financialdata',
+    'reportdata',
+    'accountbalances',
   ]);
 
-  // Remove sensitive information recursively.
+  // Recursively remove sensitive information.
   private sanitizeValues(value: any): any {
     if (value === null || value === undefined) {
       return value;
@@ -130,14 +239,15 @@ export class AuditService {
       ]);
   }
 
-  // Retrieve audit logs with filters and pagination.
-  // The controller supplies the authenticated Accountant's ID.
+  // Retrieve audit logs with module filters,
+  // additional filters and pagination.
   async findAll(
     filters: AuditFilterOptions,
   ) {
     const {
       action,
       entityType,
+      module,
       userId,
       startDate,
       endDateExclusive,
@@ -157,6 +267,37 @@ export class AuditService {
 
     const query = this.createSafeQuery();
 
+    // Apply module-level entity filtering.
+    // "all" does not restrict entity types.
+    if (module !== 'all') {
+      const moduleEntityTypes =
+        AUDIT_MODULE_ENTITY_TYPES[module];
+
+      if (
+        !moduleEntityTypes ||
+        moduleEntityTypes.length === 0
+      ) {
+        throw new BadRequestException(
+          'Invalid audit module configuration',
+        );
+      }
+
+      query.andWhere(
+        'audit.entity_type IN (:...moduleEntityTypes)',
+        { moduleEntityTypes },
+      );
+
+      // Ensure entity type belongs to selected module.
+      if (
+        entityType &&
+        !moduleEntityTypes.includes(entityType)
+      ) {
+        throw new BadRequestException(
+          'Entity type does not belong to the selected audit module',
+        );
+      }
+    }
+
     if (action) {
       query.andWhere(
         'audit.action = :action',
@@ -171,6 +312,8 @@ export class AuditService {
       );
     }
 
+    // Accountant is restricted to their own activity
+    // by the controller-supplied userId.
     if (userId) {
       query.andWhere(
         'audit.user_id = :userId',
@@ -213,7 +356,7 @@ export class AuditService {
 
   // Retrieve history for a specific entity.
   // CEO: complete entity history.
-  // Accountant: only their own activity for that entity.
+  // Accountant: only their own activity.
   async findByEntity(
     entityType: string,
     entityId: string,

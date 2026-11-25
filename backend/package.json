@@ -6,16 +6,26 @@
   "author": "Durozen Technologies",
   "private": true,
   "license": "UNLICENSED",
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "format": "prettier --write \"src/**/*.ts\"",
-    "start": "nest start",
-    "start:dev": "nest start --watch",
-    "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
-    "seed": "ts-node src/database/seeds/seed.ts",
-    "admin:reset-password": "ts-node -r dotenv/config src/scripts/admin-reset-password.ts"
-  },
+  
+"scripts": {
+  "build": "tsc -p tsconfig.json",
+  "format": "prettier --write \"src/**/*.ts\"",
+  "start": "nest start",
+  "start:dev": "nest start --watch",
+  "start:debug": "nest start --debug --watch",
+  "start:prod": "node dist/main",
+  "seed": "ts-node src/database/seeds/seed.ts",
+
+  "admin:reset-password": "ts-node -r dotenv/config src/scripts/admin-reset-password.ts",
+  "admin:set-user-password": "ts-node -r dotenv/config src/scripts/admin-set-user-password.ts",
+
+  "migration:generate": "typeorm-ts-node-commonjs migration:generate",
+  "migration:create": "typeorm migration:create",
+  "migration:run": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
+  "migration:revert": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
+  "migration:show": "typeorm-ts-node-commonjs migration:show -d src/database/data-source.ts"
+}
+,
   "dependencies": {
     "@nestjs/common": "^11.0.10",
     "@nestjs/config": "^4.0.0",

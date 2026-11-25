@@ -4,7 +4,7 @@
 import type { LucideIcon } from 'lucide-react';
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useSearchParams } from 'next/navigation';
 
 import {
   LayoutDashboard,
@@ -53,12 +53,33 @@ const navItems: NavItem[] = [
   { name: 'Settings', href: '/settings', icon: Settings },
 ];
 
+// Maps Audit Logs modules to their original sidebar pages.
+const auditModulePaths: Record<string, string> = {
+  customers: '/customers',
+  vendors: '/vendors',
+  expenses: '/expenses',
+  invoices: '/invoices',
+  employees: '/payroll',
+  payroll: '/payroll',
+  reports: '/reports',
+};
+
 export default function Sidebar() {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
 
   const { user, logout, isLoading } = useAuthStore();
 
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+
+  const isAuditPage = pathname === '/audit';
+
+  const auditModule = searchParams.get('module') || 'all';
+
+  // On Audit Logs, keep the originating module selected.
+  const activePath = isAuditPage
+    ? auditModulePaths[auditModule] || ''
+    : pathname;
 
   useEffect(() => {
     setIsMobileOpen(false);
@@ -87,7 +108,6 @@ export default function Sidebar() {
     window.location.href = '/login';
   };
 
-  // Display role using readable labels.
   const getRoleLabel = () => {
     if (user?.role === 'CEO') {
       return 'CEO Administrator';
@@ -177,14 +197,16 @@ export default function Sidebar() {
 
             const isActive =
               item.href === '/'
-                ? pathname === '/'
-                : pathname.startsWith(item.href);
+                ? activePath === '/'
+                : activePath === item.href ||
+                  activePath.startsWith(`${item.href}/`);
 
             return (
               <Link
                 key={item.name}
                 href={item.href}
                 onClick={() => setIsMobileOpen(false)}
+                aria-current={isActive ? 'page' : undefined}
                 className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
                   isActive
                     ? 'bg-[#2a606b] font-semibold text-white shadow-sm'

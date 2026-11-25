@@ -5,20 +5,32 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common';
+
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Not, DataSource, In } from 'typeorm';
+
+import {
+  Repository,
+  Not,
+  DataSource,
+  In,
+} from 'typeorm';
 
 import { Vendor } from './entities/vendor.entity';
+
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { VendorBillItem } from '../vendor-bills/entities/vendor-bill-item.entity';
+
 import { VendorPayment } from '../payables/entities/vendor-payment.entity';
 import { VendorPaymentAllocation } from '../payables/entities/vendor-payment-allocation.entity';
+
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-note.entity';
 
+import { AuditService } from '../audit/audit.service';
+
 import { CreateVendorDto } from './dto/create-vendor.dto';
 import { UpdateVendorDto } from './dto/update-vendor.dto';
-import { CustomerStatus } from '../../shared/enums/customer-status.enum';
+
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 export interface LedgerEntry {
@@ -48,7 +60,32 @@ export class VendorsService {
     private readonly debitNoteRepository: Repository<VendorDebitNote>,
 
     private readonly dataSource: DataSource,
+
+    private readonly auditService: AuditService,
   ) {}
+
+  // ==========================================
+  // SAFE AUDIT SNAPSHOT
+  // ==========================================
+
+  private createAuditSnapshot(vendor: Vendor) {
+    return {
+      id: vendor.id,
+      vendor_code: vendor.vendor_code,
+      name: vendor.name,
+      mobile: vendor.mobile,
+      email: vendor.email,
+      gstin: vendor.gstin,
+      city: vendor.city,
+      opening_balance: vendor.opening_balance,
+      bank_verification_status:
+        vendor.bank_verification_status,
+    };
+  }
+
+  // ==========================================
+  // HELPER METHODS
+  // ==========================================
 
   private round(value: number): number {
     return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -126,7 +163,14 @@ export class VendorsService {
     }
   }
 
-  async create(createVendorDto: CreateVendorDto) {
+  // ==========================================
+  // CREATE VENDOR + AUDIT
+  // ==========================================
+
+  async create(
+    createVendorDto: CreateVendorDto,
+    userId: string,
+  ) {
     const mobile = createVendorDto.mobile?.trim();
     const gstin = createVendorDto.gstin?.trim().toUpperCase();
 
@@ -142,22 +186,43 @@ export class VendorsService {
       vendor_code: vendorCode,
       city: createVendorDto.city?.trim() || '',
       bank_ifsc: createVendorDto.bank_ifsc?.trim().toUpperCase(),
-      bank_verification_status: createVendorDto.bank_name && createVendorDto.bank_account_number && createVendorDto.bank_ifsc
-        ? 'PENDING'
-        : 'NOT_SUBMITTED',
+      bank_verification_status:
+        createVendorDto.bank_name &&
+        createVendorDto.bank_account_number &&
+        createVendorDto.bank_ifsc
+          ? 'PENDING'
+          : 'NOT_SUBMITTED',
       bank_verified_by_id: null,
       bank_verified_at: null,
       bank_verification_notes: null,
     });
 
-    return this.vendorRepository.save(vendor);
+    const savedVendor = await this.vendorRepository.save(vendor);
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE_VENDOR',
+      entity_type: 'VENDOR',
+      entity_id: savedVendor.id,
+      new_values: this.createAuditSnapshot(savedVendor),
+    });
+
+    return savedVendor;
   }
+
+  // ==========================================
+  // FIND ALL VENDORS
+  // ==========================================
 
   async findAll() {
     return this.vendorRepository.find({
       order: { created_at: 'DESC' },
     });
   }
+
+  // ==========================================
+  // FIND ONE VENDOR
+  // ==========================================
 
   async findOne(id: string) {
     const vendor = await this.vendorRepository.findOne({
@@ -173,8 +238,18 @@ export class VendorsService {
     return vendor;
   }
 
-  async update(id: string, updateVendorDto: UpdateVendorDto) {
+  // ==========================================
+  // UPDATE VENDOR + AUDIT
+  // ==========================================
+
+  async update(
+    id: string,
+    updateVendorDto: UpdateVendorDto,
+    userId: string,
+  ) {
     const vendor = await this.findOne(id);
+
+    const oldValues = this.createAuditSnapshot(vendor);
 
     const mobile = updateVendorDto.mobile?.trim();
     const gstin = updateVendorDto.gstin?.trim().toUpperCase();
@@ -192,7 +267,9 @@ export class VendorsService {
       ...(mobile !== undefined ? { mobile } : {}),
       ...(gstin !== undefined ? { gstin } : {}),
       ...(updateVendorDto.bank_ifsc !== undefined
-        ? { bank_ifsc: updateVendorDto.bank_ifsc.trim().toUpperCase() }
+        ? {
+            bank_ifsc: updateVendorDto.bank_ifsc.trim().toUpperCase(),
+          }
         : {}),
     };
 
@@ -204,16 +281,33 @@ export class VendorsService {
         vendor.bank_account_number?.trim() &&
         vendor.bank_ifsc?.trim(),
       );
+
       vendor.bank_verification_status = hasCompleteBankDetails
         ? 'PENDING'
         : 'NOT_SUBMITTED';
+
       vendor.bank_verified_by_id = null;
       vendor.bank_verified_at = null;
       vendor.bank_verification_notes = null;
     }
 
-    return this.vendorRepository.save(vendor);
+    const savedVendor = await this.vendorRepository.save(vendor);
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'UPDATE_VENDOR',
+      entity_type: 'VENDOR',
+      entity_id: savedVendor.id,
+      old_values: oldValues,
+      new_values: this.createAuditSnapshot(savedVendor),
+    });
+
+    return savedVendor;
   }
+
+  // ==========================================
+  // VERIFY BANK DETAILS + AUDIT
+  // ==========================================
 
   async verifyBankDetails(
     id: string,
@@ -222,25 +316,50 @@ export class VendorsService {
     notes?: string,
   ) {
     if (typeof approved !== 'boolean') {
-      throw new BadRequestException('approved must be true or false');
+      throw new BadRequestException(
+        'approved must be true or false',
+      );
     }
 
     const vendor = await this.findOne(id);
+
     if (
       !vendor.bank_name?.trim() ||
       !vendor.bank_account_number?.trim() ||
       !vendor.bank_ifsc?.trim()
     ) {
-      throw new BadRequestException('Complete vendor bank details are required before verification');
+      throw new BadRequestException(
+        'Complete vendor bank details are required before verification',
+      );
     }
 
-    vendor.bank_verification_status = approved ? 'VERIFIED' : 'REJECTED';
+    const oldValues = this.createAuditSnapshot(vendor);
+
+    vendor.bank_verification_status = approved
+      ? 'VERIFIED'
+      : 'REJECTED';
+
     vendor.bank_verified_by_id = userId;
     vendor.bank_verified_at = new Date();
     vendor.bank_verification_notes = notes?.trim() || null;
 
-    return this.vendorRepository.save(vendor);
+    const savedVendor = await this.vendorRepository.save(vendor);
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'VERIFY_VENDOR_BANK_DETAILS',
+      entity_type: 'VENDOR',
+      entity_id: savedVendor.id,
+      old_values: oldValues,
+      new_values: this.createAuditSnapshot(savedVendor),
+    });
+
+    return savedVendor;
   }
+
+  // ==========================================
+  // DELETE VENDOR + RELATED RECORDS + AUDIT
+  // ==========================================
 
   /**
    * Permanently deletes:
@@ -255,213 +374,261 @@ export class VendorsService {
    * Journal entries and journal entry lines are NEVER deleted or modified.
    * Their source_id values are retained as historical references.
    */
-  async remove(id: string) {
-    return this.dataSource.transaction(async (manager) => {
-      const vendorRepo = manager.getRepository(Vendor);
-      const billRepo = manager.getRepository(VendorBill);
-      const billItemRepo = manager.getRepository(VendorBillItem);
-      const paymentRepo = manager.getRepository(VendorPayment);
-      const debitNoteRepo = manager.getRepository(VendorDebitNote);
-      const allocationRepo = manager.getRepository(
-        VendorPaymentAllocation,
-      );
-      const journalRepo = manager.getRepository(JournalEntry);
 
-      // 1. Lock and verify vendor.
-      const vendor = await vendorRepo.findOne({
-        where: { id },
-        lock: { mode: 'pessimistic_write' },
-      });
+  async remove(id: string, userId: string) {
+    const deletion = await this.dataSource.transaction(
+      async (manager) => {
+        const vendorRepo = manager.getRepository(Vendor);
+        const billRepo = manager.getRepository(VendorBill);
+        const billItemRepo = manager.getRepository(VendorBillItem);
+        const paymentRepo = manager.getRepository(VendorPayment);
+        const debitNoteRepo = manager.getRepository(VendorDebitNote);
 
-      if (!vendor) {
-        throw new NotFoundException(
-          `Vendor with ID ${id} not found`,
-        );
-      }
-
-      // 2. Load and lock all bills belonging to this vendor.
-      const bills = await billRepo.find({
-        where: { vendor_id: id },
-        select: ['id', 'journal_entry_id'],
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      // 3. Load and lock all payments belonging to this vendor.
-      const payments = await paymentRepo.find({
-        where: { vendor_id: id },
-        select: ['id', 'journal_entry_id'],
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      const debitNotes = await debitNoteRepo.find({
-        where: { vendor_id: id },
-        select: ['id', 'journal_entry_id'],
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      const billIds = bills.map((bill) => bill.id);
-      const paymentIds = payments.map((payment) => payment.id);
-      const debitNoteIds = debitNotes.map((note) => note.id);
-
-      // 4. Collect journal IDs directly referenced by bills/payments.
-      const directJournalIds = [
-        ...new Set(
-          [
-            ...bills.map((bill) => bill.journal_entry_id),
-            ...payments.map((payment) => payment.journal_entry_id),
-            ...debitNotes.map((note) => note.journal_entry_id),
-          ].filter((journalId): journalId is string => !!journalId),
-        ),
-      ];
-
-      // 5. Find every related journal by direct journal ID
-      //    OR by source_type + source_id.
-      //
-      //    This also finds reversal entries whose source_id points
-      //    to the original payment/bill.
-      const journalConditions: string[] = [];
-      const journalParameters: Record<string, any> = {};
-
-      if (directJournalIds.length > 0) {
-        journalConditions.push(
-          'journal.id IN (:...directJournalIds)',
+        const allocationRepo = manager.getRepository(
+          VendorPaymentAllocation,
         );
 
-        journalParameters.directJournalIds = directJournalIds;
-      }
+        const journalRepo = manager.getRepository(JournalEntry);
 
-      if (billIds.length > 0) {
-        journalConditions.push(
-          `(
-            journal.source_type = :billSourceType
-            AND journal.source_id IN (:...billSourceIds)
-          )`,
-        );
-
-        journalParameters.billSourceType =
-          JournalSourceType.VENDOR_BILL;
-
-        journalParameters.billSourceIds = billIds;
-      }
-
-      if (paymentIds.length > 0) {
-        journalConditions.push(
-          `(
-            journal.source_type = :paymentSourceType
-            AND journal.source_id IN (:...paymentSourceIds)
-          )`,
-        );
-
-        journalParameters.paymentSourceType =
-          JournalSourceType.VENDOR_PAYMENT;
-
-        journalParameters.paymentSourceIds = paymentIds;
-      }
-
-      if (debitNoteIds.length > 0) {
-        journalConditions.push(
-          `(journal.source_type = :debitNoteSourceType AND journal.source_id IN (:...debitNoteSourceIds))`,
-        );
-        journalParameters.debitNoteSourceType = JournalSourceType.VENDOR_DEBIT_NOTE;
-        journalParameters.debitNoteSourceIds = debitNoteIds;
-      }
-
-      let preservedJournalCount = 0;
-
-      if (journalConditions.length > 0) {
-        const linkedJournals = await journalRepo
-          .createQueryBuilder('journal')
-          .select(['journal.id'])
-          .where(journalConditions.join(' OR '), journalParameters)
-          .getMany();
-
-        preservedJournalCount = linkedJournals.length;
-      }
-
-      // 6. Delete allocations belonging to this vendor's payments.
-      let deletedPaymentAllocations = 0;
-
-      if (paymentIds.length > 0) {
-        const result = await allocationRepo.delete({
-          payment_id: In(paymentIds),
+        // 1. Lock and verify vendor.
+        const vendor = await vendorRepo.findOne({
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
         });
 
-        deletedPaymentAllocations += result.affected ?? 0;
-      }
+        if (!vendor) {
+          throw new NotFoundException(
+            `Vendor with ID ${id} not found`,
+          );
+        }
 
-      // 7. Delete allocations belonging to this vendor's bills.
-      if (billIds.length > 0) {
-        const result = await allocationRepo.delete({
-          bill_id: In(billIds),
+        // Capture audit snapshot before deletion.
+        const vendorSnapshot = this.createAuditSnapshot(vendor);
+
+        // 2. Load and lock all bills belonging to this vendor.
+        const bills = await billRepo.find({
+          where: { vendor_id: id },
+          select: ['id', 'journal_entry_id'],
+          lock: { mode: 'pessimistic_write' },
         });
 
-        deletedPaymentAllocations += result.affected ?? 0;
-      }
-
-      // 8. Delete vendor bill items.
-      let deletedBillItems = 0;
-
-      if (billIds.length > 0) {
-        const result = await billItemRepo.delete({
-          bill_id: In(billIds),
+        // 3. Load and lock all payments belonging to this vendor.
+        const payments = await paymentRepo.find({
+          where: { vendor_id: id },
+          select: ['id', 'journal_entry_id'],
+          lock: { mode: 'pessimistic_write' },
         });
 
-        deletedBillItems = result.affected ?? 0;
-      }
-
-      // 9. Delete vendor payments.
-      let deletedPayments = 0;
-
-      if (paymentIds.length > 0) {
-        const result = await paymentRepo.delete({
-          id: In(paymentIds),
+        const debitNotes = await debitNoteRepo.find({
+          where: { vendor_id: id },
+          select: ['id', 'journal_entry_id'],
+          lock: { mode: 'pessimistic_write' },
         });
 
-        deletedPayments = result.affected ?? 0;
-      }
+        const billIds = bills.map((bill) => bill.id);
+        const paymentIds = payments.map((payment) => payment.id);
+        const debitNoteIds = debitNotes.map((note) => note.id);
 
-      // 10. Delete vendor debit notes before their referenced bills.
-      let deletedDebitNotes = 0;
-      if (debitNoteIds.length > 0) {
-        const result = await debitNoteRepo.delete({ id: In(debitNoteIds) });
-        deletedDebitNotes = result.affected ?? 0;
-      }
+        // 4. Collect journal IDs directly referenced by bills/payments.
+        const directJournalIds = [
+          ...new Set(
+            [
+              ...bills.map((bill) => bill.journal_entry_id),
+              ...payments.map((payment) => payment.journal_entry_id),
+              ...debitNotes.map((note) => note.journal_entry_id),
+            ].filter(
+              (journalId): journalId is string => !!journalId,
+            ),
+          ),
+        ];
 
-      // 11. Delete vendor bills.
-      let deletedBills = 0;
+        // 5. Find every related journal by direct journal ID
+        // OR by source_type + source_id.
+        const journalConditions: string[] = [];
+        const journalParameters: Record<string, any> = {};
 
-      if (billIds.length > 0) {
-        const result = await billRepo.delete({
-          id: In(billIds),
-        });
+        if (directJournalIds.length > 0) {
+          journalConditions.push(
+            'journal.id IN (:...directJournalIds)',
+          );
 
-        deletedBills = result.affected ?? 0;
-      }
+          journalParameters.directJournalIds = directJournalIds;
+        }
 
-      // 12. Delete vendor last.
-      await vendorRepo.delete({ id });
+        if (billIds.length > 0) {
+          journalConditions.push(
+            `(
+              journal.source_type = :billSourceType
+              AND journal.source_id IN (:...billSourceIds)
+            )`,
+          );
 
-      // 13. Journal entries and their lines are deliberately untouched.
-      return {
-        success: true,
-        message:
-          'Vendor and related bills/payments deleted. Accounting journal history preserved.',
+          journalParameters.billSourceType =
+            JournalSourceType.VENDOR_BILL;
+
+          journalParameters.billSourceIds = billIds;
+        }
+
+        if (paymentIds.length > 0) {
+          journalConditions.push(
+            `(
+              journal.source_type = :paymentSourceType
+              AND journal.source_id IN (:...paymentSourceIds)
+            )`,
+          );
+
+          journalParameters.paymentSourceType =
+            JournalSourceType.VENDOR_PAYMENT;
+
+          journalParameters.paymentSourceIds = paymentIds;
+        }
+
+        if (debitNoteIds.length > 0) {
+          journalConditions.push(
+            `(
+              journal.source_type = :debitNoteSourceType
+              AND journal.source_id IN (:...debitNoteSourceIds)
+            )`,
+          );
+
+          journalParameters.debitNoteSourceType =
+            JournalSourceType.VENDOR_DEBIT_NOTE;
+
+          journalParameters.debitNoteSourceIds = debitNoteIds;
+        }
+
+        let preservedJournalCount = 0;
+
+        if (journalConditions.length > 0) {
+          const linkedJournals = await journalRepo
+            .createQueryBuilder('journal')
+            .select(['journal.id'])
+            .where(
+              journalConditions.join(' OR '),
+              journalParameters,
+            )
+            .getMany();
+
+          preservedJournalCount = linkedJournals.length;
+        }
+
+        // 6. Delete allocations belonging to this vendor's payments.
+        let deletedPaymentAllocations = 0;
+
+        if (paymentIds.length > 0) {
+          const result = await allocationRepo.delete({
+            payment_id: In(paymentIds),
+          });
+
+          deletedPaymentAllocations += result.affected ?? 0;
+        }
+
+        // 7. Delete allocations belonging to this vendor's bills.
+        if (billIds.length > 0) {
+          const result = await allocationRepo.delete({
+            bill_id: In(billIds),
+          });
+
+          deletedPaymentAllocations += result.affected ?? 0;
+        }
+
+        // 8. Delete vendor bill items.
+        let deletedBillItems = 0;
+
+        if (billIds.length > 0) {
+          const result = await billItemRepo.delete({
+            bill_id: In(billIds),
+          });
+
+          deletedBillItems = result.affected ?? 0;
+        }
+
+        // 9. Delete vendor payments.
+        let deletedPayments = 0;
+
+        if (paymentIds.length > 0) {
+          const result = await paymentRepo.delete({
+            id: In(paymentIds),
+          });
+
+          deletedPayments = result.affected ?? 0;
+        }
+
+        // 10. Delete vendor debit notes before their referenced bills.
+        let deletedDebitNotes = 0;
+
+        if (debitNoteIds.length > 0) {
+          const result = await debitNoteRepo.delete({
+            id: In(debitNoteIds),
+          });
+
+          deletedDebitNotes = result.affected ?? 0;
+        }
+
+        // 11. Delete vendor bills.
+        let deletedBills = 0;
+
+        if (billIds.length > 0) {
+          const result = await billRepo.delete({
+            id: In(billIds),
+          });
+
+          deletedBills = result.affected ?? 0;
+        }
+
+        // 12. Delete vendor last.
+        await vendorRepo.delete({ id });
+
+        // 13. Journal entries and their lines are deliberately untouched.
+        return {
+          vendorSnapshot,
+
+          response: {
+            success: true,
+            message:
+              'Vendor and related bills/payments deleted. Accounting journal history preserved.',
+            status: 'DELETED',
+
+            deleted: {
+              vendor: 1,
+              bills: deletedBills,
+              billItems: deletedBillItems,
+              payments: deletedPayments,
+              debitNotes: deletedDebitNotes,
+              allocations: deletedPaymentAllocations,
+            },
+
+            preserved: {
+              journalEntries: preservedJournalCount,
+              journalEntryLines:
+                'Preserved; not modified or deleted',
+            },
+          },
+        };
+      },
+    );
+
+    // Audit only after the deletion transaction successfully commits.
+    await this.auditService.log({
+      user_id: userId,
+      action: 'DELETE_VENDOR',
+      entity_type: 'VENDOR',
+      entity_id: id,
+
+      old_values: deletion.vendorSnapshot,
+
+      new_values: {
         status: 'DELETED',
-        deleted: {
-          vendor: 1,
-          bills: deletedBills,
-          billItems: deletedBillItems,
-          payments: deletedPayments,
-          debitNotes: deletedDebitNotes,
-          allocations: deletedPaymentAllocations,
-        },
-        preserved: {
-          journalEntries: preservedJournalCount,
-          journalEntryLines: 'Preserved; not modified or deleted',
-        },
-      };
+        message: 'Vendor and related records deleted',
+      },
     });
+
+    return deletion.response;
   }
+
+  // ==========================================
+  // VENDOR LEDGER
+  // ==========================================
 
   async getLedger(
     vendorId: string,
@@ -499,7 +666,9 @@ export class VendorsService {
     const allDebitNotes = await this.debitNoteRepository
       .createQueryBuilder('note')
       .where('note.vendor_id = :vendorId', { vendorId })
-      .andWhere('note.status = :status', { status: 'POSTED' })
+      .andWhere('note.status = :status', {
+        status: 'POSTED',
+      })
       .orderBy('note.note_date', 'ASC')
       .getMany();
 
@@ -537,7 +706,8 @@ export class VendorsService {
         date: this.normalizeDate(note.note_date),
         type: 'DEBIT_NOTE',
         reference: note.note_number,
-        description: note.reason || `Debit Note #${note.note_number}`,
+        description:
+          note.reason || `Debit Note #${note.note_number}`,
         debit: Number(note.total_amount || 0),
         credit: 0,
       });
@@ -577,9 +747,16 @@ export class VendorsService {
       }
 
       visibleEntries.push(item);
+
       totalBilled += item.credit;
-      if (item.type === 'PAYMENT') totalPaid += item.debit;
-      if (item.type === 'DEBIT_NOTE') totalDebitNotes += item.debit;
+
+      if (item.type === 'PAYMENT') {
+        totalPaid += item.debit;
+      }
+
+      if (item.type === 'DEBIT_NOTE') {
+        totalDebitNotes += item.debit;
+      }
     }
 
     const entries: LedgerEntry[] = visibleEntries.map((item) => {
@@ -631,6 +808,7 @@ export class VendorsService {
       const dueDate = this.normalizeDate(bill.due_date);
 
       const due = new Date(`${dueDate}T00:00:00`);
+
       const diffDays = Math.floor(
         (today.getTime() - due.getTime()) /
           (1000 * 60 * 60 * 24),

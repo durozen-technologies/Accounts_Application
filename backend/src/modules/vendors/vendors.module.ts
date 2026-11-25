@@ -5,6 +5,8 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { VendorsService } from './vendors.service';
 import { VendorsController } from './vendors.controller';
 
+import { AuditModule } from '../audit/audit.module';
+
 import { Vendor } from './entities/vendor.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { VendorBillItem } from '../vendor-bills/entities/vendor-bill-item.entity';
@@ -26,6 +28,7 @@ import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-not
       JournalEntry,
       VendorDebitNote,
     ]),
+    AuditModule,
   ],
   controllers: [VendorsController],
   providers: [VendorsService],

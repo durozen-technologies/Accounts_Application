@@ -25,7 +25,7 @@ interface AuthState {
   setUser: (user: User | null) => void;
 }
 
-// Prevent duplicate /auth/me requests during simultaneous calls.
+// Prevent duplicate /auth/me requests.
 let authCheckPromise: Promise<void> | null = null;
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -33,6 +33,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   isLoading: true,
   isChecked: false,
 
+  // Set authenticated user.
   setUser: (user) => {
     set({
       user,
@@ -41,6 +42,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
   },
 
+  // Login.
   login: async (email, password) => {
     set({
       isLoading: true,
@@ -58,6 +60,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       if (!user || !user.id || !user.role) {
         throw new Error('Invalid login response from server.');
       }
+
+      authCheckPromise = null;
 
       set({
         user,
@@ -91,11 +95,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
+  // Logout.
   logout: async () => {
     try {
       await api.post('/auth/logout');
-    } catch (error) {
-      console.error('Logout API error:', error);
+    } catch (error: unknown) {
+      if (
+        !(
+          axios.isAxiosError(error) &&
+          error.response?.status === 401
+        )
+      ) {
+        console.error('Logout API error:', error);
+      }
     } finally {
       authCheckPromise = null;
 
@@ -107,13 +119,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
+  // Check current authentication.
   checkAuth: async () => {
-    // Authentication has already been checked.
+    // Already checked.
     if (get().isChecked) {
       return;
     }
 
-    // Reuse an existing request if one is already running.
+    // Reuse existing request.
     if (authCheckPromise) {
       return authCheckPromise;
     }
@@ -134,7 +147,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const user: User | undefined = res.data?.data?.user;
 
         if (!user || !user.id || !user.role) {
-          throw new Error('Invalid authentication response from server.');
+          throw new Error(
+            'Invalid authentication response from server.',
+          );
         }
 
         set({
@@ -142,14 +157,26 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           isLoading: false,
           isChecked: true,
         });
-      } catch (error) {
-        console.error('Authentication check failed:', error);
+      } catch (error: unknown) {
+        // 401 is expected when a user is not logged in.
+        if (
+          axios.isAxiosError(error) &&
+          error.response?.status === 401
+        ) {
+          set({
+            user: null,
+            isLoading: false,
+            isChecked: true,
+          });
+        } else {
+          console.error('Authentication check failed:', error);
 
-        set({
-          user: null,
-          isLoading: false,
-          isChecked: true,
-        });
+          set({
+            user: null,
+            isLoading: false,
+            isChecked: true,
+          });
+        }
       } finally {
         authCheckPromise = null;
       }

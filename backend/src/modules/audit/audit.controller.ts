@@ -13,7 +13,10 @@ import {
 
 import { Request } from 'express';
 
-import { AuditService } from './audit.service';
+import {
+  AuditService,
+  AuditModule,
+} from './audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -76,9 +79,57 @@ export class AuditController {
     return parsed;
   }
 
+  private parseModule(
+    value: string | undefined,
+  ): AuditModule {
+    if (value === undefined || value === '') {
+      return 'all';
+    }
+
+    const normalized = value.trim().toLowerCase();
+
+    const allowedModules: AuditModule[] = [
+      'customers',
+      'vendors',
+      'expenses',
+      'invoices',
+      'employees',
+      'payroll',
+      'reports',
+      'all',
+    ];
+
+    if (
+      !allowedModules.includes(normalized as AuditModule)
+    ) {
+      throw new BadRequestException(
+        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, all',
+      );
+    }
+
+    return normalized as AuditModule;
+  }
+
   // GET /api/v1/audit
-  // CEO: all audit logs.
-  // Accountant: only their own audit logs.
+  //
+  // CEO:
+  // - Can see all users' activities.
+  // - Can optionally filter by userId.
+  //
+  // Accountant:
+  // - Can only see their own activities.
+  // - Client-supplied userId is ignored.
+  //
+  // Module:
+  // - customers
+  // - vendors
+  // - expenses
+  // - invoices
+  // - employees
+  // - payroll
+  // - reports
+  // - all
+
   @Get()
   @Roles(Role.CEO, Role.ACCOUNTANT)
   async findAll(
@@ -90,9 +141,12 @@ export class AuditController {
     @Query('endDate') endDate?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('module') module?: string,
   ) {
     const role = req.user?.['role'] as Role;
-    const authenticatedUserId = req.user?.['id'] as string;
+
+    const authenticatedUserId =
+      req.user?.['id'] as string;
 
     if (
       role === Role.ACCOUNTANT &&
@@ -102,6 +156,8 @@ export class AuditController {
         'Unable to identify the authenticated user',
       );
     }
+
+    const parsedModule = this.parseModule(module);
 
     const parsedPage = this.parsePositiveInteger(
       page,
@@ -162,6 +218,7 @@ export class AuditController {
 
     // Never trust an Accountant-supplied userId.
     // Always use the authenticated user's ID.
+
     const effectiveUserId =
       role === Role.ACCOUNTANT
         ? authenticatedUserId
@@ -170,6 +227,7 @@ export class AuditController {
     return this.auditService.findAll({
       action: action?.trim().toUpperCase(),
       entityType: entityType?.trim().toUpperCase(),
+      module: parsedModule,
       userId: effectiveUserId,
       startDate: parsedStartDate,
       endDateExclusive,
@@ -179,7 +237,10 @@ export class AuditController {
   }
 
   // GET /api/v1/audit/entity/:entityType/:entityId
-  // Accountant sees only their own activity for this entity.
+  //
+  // CEO: complete entity history.
+  // Accountant: only their own activity for this entity.
+
   @Get('entity/:entityType/:entityId')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   async findByEntity(
@@ -188,7 +249,9 @@ export class AuditController {
     @Param('entityId', ParseUUIDPipe) entityId: string,
   ) {
     const role = req.user?.['role'] as Role;
-    const authenticatedUserId = req.user?.['id'] as string;
+
+    const authenticatedUserId =
+      req.user?.['id'] as string;
 
     if (
       role === Role.ACCOUNTANT &&

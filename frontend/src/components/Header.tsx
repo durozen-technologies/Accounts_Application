@@ -10,6 +10,7 @@ import {
 
 import Link from 'next/link';
 import { useEffect } from 'react';
+import { usePathname, useSearchParams } from 'next/navigation';
 
 import { useAuthStore } from '../store/auth.store';
 import { useFinancialYearStore } from '../store/financial-year.store';
@@ -27,6 +28,9 @@ export default function Header({
 }) {
   const { user } = useAuthStore();
 
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+
   const {
     financialYears,
     selectedFinancialYear,
@@ -35,16 +39,104 @@ export default function Header({
     selectFinancialYear,
   } = useFinancialYearStore();
 
-  // Load financial years when the header mounts
   useEffect(() => {
     if (financialYears.length === 0) {
       fetchFinancialYears();
     }
   }, [financialYears.length, fetchFinancialYears]);
 
-  return (
-    <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/90 pl-14 pr-3 py-2 backdrop-blur-md sm:gap-3 sm:pl-14 sm:pr-4 md:px-6">
+  const isAuditPage = pathname === '/audit';
 
+  // Identify the current module from the page heading.
+  const pageContext = `${eyebrow || ''} ${title || ''}`.toLowerCase();
+
+  const getAuditModule = () => {
+    // Financial Reports
+    if (
+      pageContext.includes('financial report') ||
+      pageContext.includes('executive report') ||
+      pageContext.includes('reports')
+    ) {
+      return 'reports';
+    }
+
+    if (
+      pageContext.includes('customer') ||
+      pageContext.includes('receivable')
+    ) {
+      return 'customers';
+    }
+
+    if (
+      pageContext.includes('vendor') ||
+      pageContext.includes('payable')
+    ) {
+      return 'vendors';
+    }
+
+    if (pageContext.includes('expense')) {
+      return 'expenses';
+    }
+
+    if (
+      pageContext.includes('invoice') ||
+      pageContext.includes('sales')
+    ) {
+      return 'invoices';
+    }
+
+    if (
+      pageContext.includes('employee') ||
+      pageContext.includes('staff')
+    ) {
+      return 'employees';
+    }
+
+    if (
+      pageContext.includes('payroll') ||
+      pageContext.includes('salary')
+    ) {
+      return 'payroll';
+    }
+
+    return 'all';
+  };
+
+  const auditModule = getAuditModule();
+
+  // Remember the page from which Audit Logs was opened.
+  const currentQuery = searchParams.toString();
+
+  const currentPageUrl = currentQuery
+    ? `${pathname}?${currentQuery}`
+    : pathname;
+
+  // Fallback destinations for directly opened audit URLs.
+  const moduleReturnPaths: Record<string, string> = {
+    customers: '/customers',
+    vendors: '/vendors',
+    expenses: '/expenses',
+    invoices: '/invoices',
+    employees: '/payroll',
+    payroll: '/payroll',
+    reports: '/reports',
+  };
+
+  const requestedReturnTo = searchParams.get('returnTo');
+
+  const safeReturnTo =
+    requestedReturnTo &&
+    requestedReturnTo.startsWith('/') &&
+    !requestedReturnTo.startsWith('//')
+      ? requestedReturnTo
+      : moduleReturnPaths[searchParams.get('module') || ''] || '/';
+
+  const auditHref = isAuditPage
+    ? safeReturnTo
+    : `/audit?module=${auditModule}&returnTo=${encodeURIComponent(currentPageUrl)}`;
+
+  return (
+    <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/90 py-2 pl-14 pr-3 backdrop-blur-md sm:gap-3 sm:pl-14 sm:pr-4 md:px-6">
       {/* Page Title */}
       <div className="min-w-0 flex-1">
         {eyebrow && (
@@ -66,7 +158,6 @@ export default function Header({
 
       {/* Header Actions */}
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
-
         {/* Financial Year Selector */}
         <div className="relative hidden items-center sm:flex">
           <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#173e48]" />
@@ -103,12 +194,17 @@ export default function Header({
           </span>
         </div>
 
-        {/* Audit Logs - CEO and Accountant */}
+        {/* Context-Based Audit Logs Toggle */}
         {(user?.role === 'CEO' || user?.role === 'ACCOUNTANT') && (
           <Link
-            href="/audit"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-[10px] font-semibold text-[#526078] transition hover:border-[#c8ddfb] hover:bg-[#edf6f4] hover:text-[#173e48] sm:px-3 sm:text-xs"
-            title="View Audit Logs"
+            href={auditHref}
+            aria-current={isAuditPage ? 'page' : undefined}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-semibold transition sm:px-3 sm:text-xs ${
+              isAuditPage
+                ? 'border-[#b7dfcf] bg-[#dff3e9] text-[#176b4b] shadow-sm'
+                : 'border-[#e8edf3] bg-white text-[#526078] hover:border-[#b7dfcf] hover:bg-[#edf6f4] hover:text-[#173e48]'
+            }`}
+            title={isAuditPage ? 'Return to previous page' : 'View Audit Logs'}
           >
             <ClipboardList className="h-3.5 w-3.5" />
 
@@ -131,7 +227,6 @@ export default function Header({
 
         {/* Notifications */}
         <NotificationBell />
-
       </div>
     </header>
   );
