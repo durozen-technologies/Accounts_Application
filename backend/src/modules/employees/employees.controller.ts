@@ -1,5 +1,17 @@
-import { Controller, Get, Post, Put, Param, Body, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Put,
+  Param,
+  Body,
+  UseGuards,
+} from '@nestjs/common';
 import { EmployeesService } from './employees.service';
+import { CreateEmployeeDto } from './dto/create-employee.dto';
+import { UpdateEmployeeDto } from './dto/update-employee.dto';
+import { EmployeeDetailsResponse } from './dto/employee-details-response.dto';
+import { Employee } from './entities/employee.entity';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 
@@ -8,23 +20,54 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 export class EmployeesController {
   constructor(private readonly employeesService: EmployeesService) {}
 
+  private toSafeResponse(employee: Employee): EmployeeDetailsResponse {
+    return {
+      id: employee.id,
+      employee_code: employee.employee_code,
+      name: employee.name,
+      department: employee.department,
+      designation: employee.designation,
+      joining_date: employee.joining_date,
+      status: employee.status,
+      basic_salary: employee.basic_salary,
+      hra: employee.hra,
+      allowances: employee.allowances,
+    };
+  }
+
   @Get()
   findAll() {
     return this.employeesService.findAll();
   }
 
   @Post()
-  create(@Body() data: any) {
-    return this.employeesService.create(data);
+  async create(
+    @Body() createEmployeeDto: CreateEmployeeDto,
+  ): Promise<EmployeeDetailsResponse> {
+    const employee = await this.employeesService.create({
+      ...createEmployeeDto,
+      joining_date: new Date(createEmployeeDto.joining_date),
+    });
+    return this.toSafeResponse(employee);
   }
 
   @Get(':id')
   findOne(@Param('id') id: string) {
-    return this.employeesService.findById(id);
+    return this.employeesService.findDetailsById(id);
   }
 
   @Put(':id')
-  update(@Param('id') id: string, @Body() data: any) {
-    return this.employeesService.update(id, data);
+  async update(
+    @Param('id') id: string,
+    @Body() updateEmployeeDto: UpdateEmployeeDto,
+  ): Promise<EmployeeDetailsResponse> {
+    const { joining_date, ...employeeData } = updateEmployeeDto;
+    const employee = await this.employeesService.update(id, {
+      ...employeeData,
+      ...(joining_date !== undefined
+        ? { joining_date: new Date(joining_date) }
+        : {}),
+    });
+    return this.toSafeResponse(employee);
   }
 }
