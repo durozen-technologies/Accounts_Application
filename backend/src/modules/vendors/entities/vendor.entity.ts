@@ -46,6 +46,18 @@ export class Vendor extends BaseEntity {
   @Column({ nullable: true })
   bank_ifsc: string;
 
+  @Column({ type: 'varchar', length: 20, default: 'NOT_SUBMITTED' })
+  bank_verification_status: 'NOT_SUBMITTED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
+
+  @Column({ type: 'uuid', nullable: true })
+  bank_verified_by_id: string | null;
+
+  @Column({ type: 'timestamp', nullable: true })
+  bank_verified_at: Date | null;
+
+  @Column({ type: 'text', nullable: true })
+  bank_verification_notes: string | null;
+
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   opening_balance: number;
 

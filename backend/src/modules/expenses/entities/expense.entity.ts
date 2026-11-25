@@ -1,14 +1,29 @@
-import { Entity, Column, ManyToOne, JoinColumn } from 'typeorm';
+
+import {
+  Entity,
+  Column,
+  ManyToOne,
+  JoinColumn,
+} from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
-import { ExpenseType } from '../../../shared/enums/expense-type.enum';
-import { ExpenseStatus } from '../../../shared/enums/expense-status.enum';
-import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
 import { ExpenseCategory } from './expense-category.entity';
 import { Vendor } from '../../vendors/entities/vendor.entity';
 import { CashBankAccount } from '../../cash-bank/entities/cash-bank-account.entity';
 import { JournalEntry } from '../../accounting/entities/journal-entry.entity';
 import { FinancialYear } from '../../company/entities/financial-year.entity';
 import { User } from '../../users/entities/user.entity';
+import { Employee } from '../../employees/entities/employee.entity';
+import { ExpenseType } from '../../../shared/enums/expense-type.enum';
+import { ExpenseStatus } from '../../../shared/enums/expense-status.enum';
+import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
+
+export enum RecurringFrequency {
+  DAILY = 'DAILY',
+  WEEKLY = 'WEEKLY',
+  MONTHLY = 'MONTHLY',
+  QUARTERLY = 'QUARTERLY',
+  YEARLY = 'YEARLY',
+}
 
 @Entity('expenses')
 export class Expense extends BaseEntity {
@@ -20,6 +35,9 @@ export class Expense extends BaseEntity {
 
   @Column({ type: 'uuid', nullable: true })
   vendor_id: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  employee_id: string | null;
 
   @Column({ type: 'text' })
   description: string;
@@ -45,20 +63,52 @@ export class Expense extends BaseEntity {
   @Column({ type: 'uuid', nullable: true })
   payment_account_id: string | null;
 
-  @Column({ type: 'enum', enum: PaymentMode, nullable: true })
+  @Column({
+    type: 'enum',
+    enum: PaymentMode,
+    nullable: true,
+  })
   payment_mode: PaymentMode | null;
 
   @Column({ nullable: true })
-  bill_number: string;
+  bill_number: string | null;
 
   @Column({ type: 'text', nullable: true })
-  remarks: string;
+  attachment_path: string | null;
 
-  @Column({ type: 'enum', enum: ExpenseType, default: ExpenseType.CASH_BANK })
+  @Column({ type: 'text', nullable: true })
+  remarks: string | null;
+
+  @Column({
+    type: 'enum',
+    enum: ExpenseType,
+  })
   expense_type: ExpenseType;
 
-  @Column({ type: 'enum', enum: ExpenseStatus, default: ExpenseStatus.DRAFT })
+  @Column({
+    type: 'enum',
+    enum: ExpenseStatus,
+  })
   status: ExpenseStatus;
+
+  @Column({
+    type: 'enum',
+    enum: RecurringFrequency,
+    nullable: true,
+  })
+  recurring_frequency: RecurringFrequency | null;
+
+  @Column({ type: 'date', nullable: true })
+  next_recurring_date: Date | null;
+
+  @Column({ type: 'date', nullable: true })
+  recurring_end_date: Date | null;
+
+  @Column({ type: 'boolean', default: false })
+  is_fixed_asset: boolean;
+
+  @Column({ type: 'uuid', nullable: true })
+  fixed_asset_account_id: string | null;
 
   @Column({ type: 'uuid', nullable: true })
   journal_entry_id: string | null;
@@ -76,6 +126,10 @@ export class Expense extends BaseEntity {
   @ManyToOne(() => Vendor, { nullable: true })
   @JoinColumn({ name: 'vendor_id' })
   vendor: Vendor | null;
+
+  @ManyToOne(() => Employee, { nullable: true })
+  @JoinColumn({ name: 'employee_id' })
+  employee: Employee | null;
 
   @ManyToOne(() => CashBankAccount, { nullable: true })
   @JoinColumn({ name: 'payment_account_id' })

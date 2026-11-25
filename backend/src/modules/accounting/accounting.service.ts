@@ -7,7 +7,11 @@ import {
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import {
+  Repository,
+  DataSource,
+  EntityManager,
+} from 'typeorm';
 
 import { ChartOfAccounts } from './entities/chart-of-accounts.entity';
 import { JournalEntry } from './entities/journal-entry.entity';
@@ -62,18 +66,20 @@ export class AccountingService {
   }
 
   async getAccountById(id: string): Promise<ChartOfAccounts> {
-    const acc = await this.coaRepository.findOne({
+    const account = await this.coaRepository.findOne({
       where: { id },
     });
 
-    if (!acc) {
+    if (!account) {
       throw new NotFoundException('Account not found');
     }
 
-    return acc;
+    return account;
   }
 
-  async getAccountByCode(code: string): Promise<ChartOfAccounts | null> {
+  async getAccountByCode(
+    code: string,
+  ): Promise<ChartOfAccounts | null> {
     return this.coaRepository.findOne({
       where: { code },
     });
@@ -92,24 +98,25 @@ export class AccountingService {
       );
     }
 
-    const acc = this.coaRepository.create(data);
+    const account = this.coaRepository.create(data);
 
-    return this.coaRepository.save(acc);
+    return this.coaRepository.save(account);
   }
 
   // ==========================================
-  // JOURNAL ENTRIES ENGINE
+  // JOURNAL ENTRY POSTING
   // ==========================================
 
-  async postJournalEntry(dto: PostJournalDto): Promise<JournalEntry> {
-    // 1. Validate at least two lines
+  async postJournalEntry(
+    dto: PostJournalDto,
+    transactionManager?: EntityManager,
+  ): Promise<JournalEntry> {
     if (!dto.lines || dto.lines.length < 2) {
       throw new BadRequestException(
         'A journal entry must contain at least two lines',
       );
     }
 
-    // 2. Validate balanced debit and credit
     let totalDebit = 0;
     let totalCredit = 0;
 
@@ -129,89 +136,118 @@ export class AccountingService {
         );
       }
 
+      if (debit > 0 && credit > 0) {
+        throw new BadRequestException(
+          'A journal line cannot contain both debit and credit',
+        );
+      }
+
       totalDebit += debit;
       totalCredit += credit;
     }
 
-    // Rounding check to 2 decimal places
-    const diff = Math.abs(
-      Math.round(totalDebit * 100) -
-      Math.round(totalCredit * 100),
-    );
+    const debitPaise = Math.round(totalDebit * 100);
+    const creditPaise = Math.round(totalCredit * 100);
 
-    if (diff > 0.01) {
+    if (debitPaise !== creditPaise) {
       throw new BadRequestException(
-        `Journal entry is unbalanced: Total Debit = ₹${totalDebit.toFixed(2)}, Total Credit = ₹${totalCredit.toFixed(2)}`,
+        `Journal entry is unbalanced: Total Debit = ${totalDebit.toFixed(2)}, Total Credit = ${totalCredit.toFixed(2)}`,
       );
     }
 
-    // 3. Check idempotency
-    if (dto.idempotency_key) {
-      const existing = await this.journalRepository.findOne({
-        where: {
-          idempotency_key: dto.idempotency_key,
-        },
-        relations: ['lines'],
-      });
-
-      if (existing) {
-        return existing;
-      }
-    }
-
-    let fyId = dto.financial_year_id;
-
-    if (!fyId) {
-      const activeFy = await this.dataSource
-        .getRepository(FinancialYear)
-        .findOne({
+    const execute = async (
+      manager: EntityManager,
+    ): Promise<JournalEntry> => {
+      // Idempotency check inside the transaction.
+      if (dto.idempotency_key) {
+        const existing = await manager.findOne(JournalEntry, {
           where: {
-            status: FinancialYearStatus.ACTIVE,
+            idempotency_key: dto.idempotency_key,
           },
+          relations: ['lines', 'lines.account'],
         });
 
-      fyId = activeFy?.id;
-    }
+        if (existing) {
+          return existing;
+        }
+      }
 
-    // 4. Generate sequential entry number in atomic transaction
-    return this.dataSource.transaction(async (manager) => {
+      let financialYearId = dto.financial_year_id;
+
+      if (!financialYearId) {
+        const activeFinancialYear = await manager.findOne(
+          FinancialYear,
+          {
+            where: {
+              status: FinancialYearStatus.ACTIVE,
+            },
+          },
+        );
+
+        financialYearId = activeFinancialYear?.id;
+
+        if (!financialYearId) {
+          throw new BadRequestException(
+            'No active financial year found',
+          );
+        }
+      }
+
       const count = await manager.count(JournalEntry);
 
-      const entry_number =
+      const entryNumber =
         `JRN/${new Date().getFullYear()}/${String(count + 1).padStart(5, '0')}`;
 
       const entry = manager.create(JournalEntry, {
-        entry_number,
-        source_type: dto.source_type || JournalSourceType.MANUAL,
+        entry_number: entryNumber,
+        source_type:
+          dto.source_type || JournalSourceType.MANUAL,
         source_id: dto.source_id || null,
         narration: dto.narration,
         posting_date: dto.posting_date || new Date(),
         status: JournalStatus.POSTED,
-        financial_year_id: fyId,
+        financial_year_id: financialYearId,
         created_by_id: dto.created_by_id,
         idempotency_key: dto.idempotency_key,
       });
 
-      const savedEntry = await manager.save(entry);
+      const savedEntry = await manager.save(
+        JournalEntry,
+        entry,
+      );
 
-      const lines = dto.lines.map((l) =>
+      const lines = dto.lines.map((line) =>
         manager.create(JournalEntryLine, {
           journal_entry_id: savedEntry.id,
-          account_id: l.account_id,
-          debit: l.debit || 0,
-          credit: l.credit || 0,
+          account_id: line.account_id,
+          debit: line.debit || 0,
+          credit: line.credit || 0,
         }),
       );
 
-      await manager.save(lines);
+      await manager.save(JournalEntryLine, lines);
 
-      return manager.findOne(JournalEntry, {
+      const result = await manager.findOne(JournalEntry, {
         where: {
           id: savedEntry.id,
         },
         relations: ['lines', 'lines.account'],
       });
-    });
+
+      if (!result) {
+        throw new NotFoundException(
+          'Created journal entry could not be retrieved',
+        );
+      }
+
+      return result;
+    };
+
+    if (transactionManager) {
+      return execute(transactionManager);
+    }
+
+    return this.dataSource.transaction(execute);
   }
 
   // ==========================================
@@ -222,34 +258,54 @@ export class AccountingService {
     id: string,
     userId: string,
     reason: string,
+    transactionManager?: EntityManager,
   ): Promise<JournalEntry> {
-    const entry = await this.journalRepository.findOne({
-      where: { id },
-      relations: ['lines'],
-    });
-
-    if (!entry) {
-      throw new NotFoundException('Journal entry not found');
-    }
-
-    if (entry.status === JournalStatus.REVERSED) {
+    if (!reason?.trim()) {
       throw new BadRequestException(
-        'Journal entry is already reversed',
+        'Reversal reason is required',
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const execute = async (
+      manager: EntityManager,
+    ): Promise<JournalEntry> => {
+      const entry = await manager.findOne(JournalEntry, {
+        where: { id },
+        relations: ['lines'],
+        lock: {
+          mode: 'pessimistic_write',
+        },
+      });
+
+      if (!entry) {
+        throw new NotFoundException(
+          'Journal entry not found',
+        );
+      }
+
+      if (entry.status === JournalStatus.REVERSED) {
+        throw new BadRequestException(
+          'Journal entry is already reversed',
+        );
+      }
+
+      if (!entry.lines || entry.lines.length < 2) {
+        throw new BadRequestException(
+          'Journal entry has no valid lines to reverse',
+        );
+      }
+
       const count = await manager.count(JournalEntry);
 
-      const reversal_entry_number =
+      const reversalNumber =
         `REV/${new Date().getFullYear()}/${String(count + 1).padStart(5, '0')}`;
 
-      // Create reversing entry (swap debits and credits)
       const reversalEntry = manager.create(JournalEntry, {
-        entry_number: reversal_entry_number,
+        entry_number: reversalNumber,
         source_type: entry.source_type,
         source_id: entry.source_id,
-        narration: `Reversal of ${entry.entry_number}: ${reason}`,
+        narration:
+          `Reversal of ${entry.entry_number}: ${reason.trim()}`,
         posting_date: new Date(),
         status: JournalStatus.POSTED,
         reversal_of_id: entry.id,
@@ -257,27 +313,54 @@ export class AccountingService {
         created_by_id: userId,
       });
 
-      const savedReversal = await manager.save(reversalEntry);
+      const savedReversal = await manager.save(
+        JournalEntry,
+        reversalEntry,
+      );
 
-      const reversedLines = entry.lines.map((l) =>
+      // Preserve original lines and create new lines
+      // with debit and credit swapped.
+      const reversedLines = entry.lines.map((line) =>
         manager.create(JournalEntryLine, {
           journal_entry_id: savedReversal.id,
-          account_id: l.account_id,
-          debit: l.credit,
-          credit: l.debit,
+          account_id: line.account_id,
+          debit: line.credit,
+          credit: line.debit,
         }),
       );
 
-      await manager.save(reversedLines);
+      await manager.save(
+        JournalEntryLine,
+        reversedLines,
+      );
 
-      // Mark original entry as reversed
+      // Keep the original journal and mark it reversed.
       entry.status = JournalStatus.REVERSED;
       entry.reversed_by_id = savedReversal.id;
 
-      await manager.save(entry);
+      await manager.save(JournalEntry, entry);
 
-      return savedReversal;
-    });
+      const result = await manager.findOne(JournalEntry, {
+        where: {
+          id: savedReversal.id,
+        },
+        relations: ['lines', 'lines.account'],
+      });
+
+      if (!result) {
+        throw new NotFoundException(
+          'Reversal journal entry could not be retrieved',
+        );
+      }
+
+      return result;
+    };
+
+    if (transactionManager) {
+      return execute(transactionManager);
+    }
+
+    return this.dataSource.transaction(execute);
   }
 
   // ==========================================
@@ -288,7 +371,10 @@ export class AccountingService {
     page = 1,
     limit = 20,
     financialYearId?: string,
-  ): Promise<{ items: JournalEntry[]; total: number }> {
+  ): Promise<{
+    items: JournalEntry[];
+    total: number;
+  }> {
     const query = this.journalRepository
       .createQueryBuilder('journal')
       .leftJoinAndSelect('journal.lines', 'lines')
@@ -326,7 +412,10 @@ export class AccountingService {
 
     const query = this.lineRepository
       .createQueryBuilder('line')
-      .leftJoinAndSelect('line.journal_entry', 'entry')
+      .leftJoinAndSelect(
+        'line.journal_entry',
+        'entry',
+      )
       .where('line.account_id = :accountId', {
         accountId,
       })
@@ -360,14 +449,16 @@ export class AccountingService {
 
     let runningBalance = 0;
 
-    const items = lines.map((l) => {
-      const debit = Number(l.debit);
-      const credit = Number(l.credit);
+    const items = lines.map((line) => {
+      const debit = Number(line.debit);
+      const credit = Number(line.credit);
 
-      // For Assets and Expenses, debit increases balance.
-      // For Liabilities, Equity and Income, credit increases balance.
+      // Assets and Expenses increase with debit.
+      // Liabilities, Equity and Income increase with credit.
       if (
-        ['ASSET', 'EXPENSE'].includes(account.account_type)
+        ['ASSET', 'EXPENSE'].includes(
+          account.account_type,
+        )
       ) {
         runningBalance += debit - credit;
       } else {
@@ -375,11 +466,11 @@ export class AccountingService {
       }
 
       return {
-        id: l.id,
-        posting_date: l.journal_entry.posting_date,
-        entry_number: l.journal_entry.entry_number,
-        narration: l.journal_entry.narration,
-        source_type: l.journal_entry.source_type,
+        id: line.id,
+        posting_date: line.journal_entry.posting_date,
+        entry_number: line.journal_entry.entry_number,
+        narration: line.journal_entry.narration,
+        source_type: line.journal_entry.source_type,
         debit,
         credit,
         running_balance: runningBalance,
@@ -407,49 +498,66 @@ export class AccountingService {
       },
     });
 
-    const result = [];
+    const result: {
+      code: string;
+      name: string;
+      account_type: string;
+      debit: number;
+      credit: number;
+    }[] = [];
 
     let totalDebit = 0;
     let totalCredit = 0;
 
-    for (const acc of accounts) {
-      const q = this.lineRepository
+    for (const account of accounts) {
+      const query = this.lineRepository
         .createQueryBuilder('line')
-        .leftJoin('line.journal_entry', 'entry')
+        .leftJoin(
+          'line.journal_entry',
+          'entry',
+        )
         .where('line.account_id = :accountId', {
-          accountId: acc.id,
+          accountId: account.id,
         })
         .andWhere('entry.status = :status', {
           status: JournalStatus.POSTED,
         });
 
       if (asOfDate) {
-        q.andWhere(
+        query.andWhere(
           'entry.posting_date <= :asOfDate',
           { asOfDate },
         );
       }
 
       if (financialYearId) {
-        q.andWhere(
+        query.andWhere(
           'entry.financial_year_id = :financialYearId',
           { financialYearId },
         );
       }
 
-      const sums = await q
+      const sums = await query
         .select('SUM(line.debit)', 'total_debit')
-        .addSelect('SUM(line.credit)', 'total_credit')
+        .addSelect(
+          'SUM(line.credit)',
+          'total_credit',
+        )
         .getRawOne();
 
-      const sumDebit = Number(sums.total_debit) || 0;
-      const sumCredit = Number(sums.total_credit) || 0;
+      const sumDebit =
+        Number(sums?.total_debit) || 0;
+
+      const sumCredit =
+        Number(sums?.total_credit) || 0;
 
       let netDebit = 0;
       let netCredit = 0;
 
       if (
-        ['ASSET', 'EXPENSE'].includes(acc.account_type)
+        ['ASSET', 'EXPENSE'].includes(
+          account.account_type,
+        )
       ) {
         const net = sumDebit - sumCredit;
 
@@ -473,9 +581,9 @@ export class AccountingService {
         totalCredit += netCredit;
 
         result.push({
-          code: acc.code,
-          name: acc.name,
-          account_type: acc.account_type,
+          code: account.code,
+          name: account.name,
+          account_type: account.account_type,
           debit: netDebit,
           credit: netCredit,
         });
@@ -484,7 +592,8 @@ export class AccountingService {
 
     return {
       as_of_date:
-        asOfDate || new Date().toISOString().split('T')[0],
+        asOfDate ||
+        new Date().toISOString().split('T')[0],
       total_debit: totalDebit,
       total_credit: totalCredit,
       is_balanced:

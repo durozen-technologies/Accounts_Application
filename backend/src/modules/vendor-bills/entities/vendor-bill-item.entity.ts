@@ -1,3 +1,4 @@
+
 import { Entity, Column, ManyToOne, JoinColumn } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { VendorBill } from './vendor-bill.entity';
@@ -44,7 +45,12 @@ export class VendorBillItem extends BaseEntity {
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   total_amount: number;
 
-  @ManyToOne(() => VendorBill, (bill) => bill.items, { onDelete: 'CASCADE' })
+  @Column({ type: 'boolean', default: true })
+  eligible_itc: boolean;
+
+  @ManyToOne(() => VendorBill, (bill) => bill.items, {
+    onDelete: 'CASCADE',
+  })
   @JoinColumn({ name: 'bill_id' })
   bill: VendorBill;
 

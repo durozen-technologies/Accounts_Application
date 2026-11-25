@@ -7,6 +7,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 
+// Application modules
 import { UsersModule } from './modules/users/users.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { CompanyModule } from './modules/company/company.module';
@@ -19,6 +20,7 @@ import { AccountingModule } from './modules/accounting/accounting.module';
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { VendorBillsModule } from './modules/vendor-bills/vendor-bills.module';
+import { VendorDebitNotesModule } from './modules/vendor-debit-notes/vendor-debit-notes.module';
 import { PayablesModule } from './modules/payables/payables.module';
 
 import { ExpensesModule } from './modules/expenses/expenses.module';
@@ -38,7 +40,6 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
 
 @Module({
   imports: [
-    // Environment configuration
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: '.env',
@@ -86,6 +87,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
     InvoicesModule,
     ReceivablesModule,
     VendorBillsModule,
+    VendorDebitNotesModule,
     PayablesModule,
 
     ExpensesModule,
