@@ -1,0 +1,338 @@
+
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+
+import { VendorDebitNote } from './entities/vendor-debit-note.entity';
+import { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
+import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+import { AccountingService } from '../accounting/accounting.service';
+import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { BillStatus } from '../../shared/enums/bill-status.enum';
+
+@Injectable()
+export class VendorDebitNotesService {
+  constructor(
+    @InjectRepository(VendorDebitNote)
+    private readonly debitNoteRepository: Repository<VendorDebitNote>,
+
+    @InjectRepository(VendorBill)
+    private readonly vendorBillRepository: Repository<VendorBill>,
+
+    private readonly dataSource: DataSource,
+    private readonly accountingService: AccountingService,
+  ) {}
+
+  async create(dto: CreateVendorDebitNoteDto, userId: string) {
+    return this.dataSource.transaction(async (manager) => {
+      const bill = await manager.findOne(VendorBill, {
+        where: { id: dto.bill_id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!bill) {
+        throw new NotFoundException('Vendor bill not found');
+      }
+
+      if (!['POSTED', 'PARTIALLY_PAID'].includes(String(bill.status))) {
+        throw new BadRequestException(
+          'Debit note can only be created for a posted vendor bill',
+        );
+      }
+
+      const amount = Number(dto.amount);
+      const balanceDue = Number(bill.balance_due);
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new BadRequestException('Invalid debit note amount');
+      }
+
+      if (amount > balanceDue) {
+        throw new BadRequestException(
+          'Debit note amount cannot exceed the outstanding bill balance',
+        );
+      }
+
+      const billTotal = Number(bill.total_amount);
+
+      if (billTotal <= 0) {
+        throw new BadRequestException('Invalid vendor bill total');
+      }
+
+      const ratio = amount / billTotal;
+
+      const taxableAmount = Number(
+        (Number(bill.taxable_amount) * ratio).toFixed(2),
+      );
+
+      const cgstAmount = Number(
+        (Number(bill.cgst_amount) * ratio).toFixed(2),
+      );
+
+      const sgstAmount = Number(
+        (Number(bill.sgst_amount) * ratio).toFixed(2),
+      );
+
+      const igstAmount = Number(
+        (Number(bill.igst_amount) * ratio).toFixed(2),
+      );
+
+      const year = new Date(dto.note_date).getFullYear();
+      const count = await manager.count(VendorDebitNote);
+
+      const note = manager.create(VendorDebitNote, {
+        note_number: `VDN/${year}/${String(count + 1).padStart(5, '0')}`,
+        vendor_id: bill.vendor_id,
+        bill_id: bill.id,
+        note_date: new Date(dto.note_date),
+        reason: dto.reason,
+        taxable_amount: taxableAmount,
+        cgst_amount: cgstAmount,
+        sgst_amount: sgstAmount,
+        igst_amount: igstAmount,
+        total_amount: amount,
+        status: 'DRAFT',
+        journal_entry_id: null,
+        financial_year_id: bill.financial_year_id,
+        created_by_id: userId,
+      });
+
+      return manager.save(VendorDebitNote, note);
+    });
+  }
+
+  async findAll(query: any = {}) {
+    const qb = this.debitNoteRepository
+      .createQueryBuilder('note')
+      .leftJoinAndSelect('note.vendor', 'vendor')
+      .leftJoinAndSelect('note.bill', 'bill')
+      .orderBy('note.created_at', 'DESC');
+
+    if (query.vendor_id) {
+      qb.andWhere('note.vendor_id = :vendorId', {
+        vendorId: query.vendor_id,
+      });
+    }
+
+    if (query.bill_id) {
+      qb.andWhere('note.bill_id = :billId', {
+        billId: query.bill_id,
+      });
+    }
+
+    if (query.status) {
+      qb.andWhere('note.status = :status', {
+        status: query.status,
+      });
+    }
+
+    return qb.getMany();
+  }
+
+  async findOne(id: string) {
+    const note = await this.debitNoteRepository.findOne({
+      where: { id },
+      relations: ['vendor', 'bill', 'journal_entry'],
+    });
+
+    if (!note) {
+      throw new NotFoundException('Vendor debit note not found');
+    }
+
+    return note;
+  }
+
+  async post(id: string, userId: string) {
+    return this.dataSource.transaction(async (manager) => {
+      const note = await manager.findOne(VendorDebitNote, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!note) {
+        throw new NotFoundException('Vendor debit note not found');
+      }
+
+      if (note.status !== 'DRAFT') {
+        throw new BadRequestException(
+          'Only draft debit notes can be posted',
+        );
+      }
+
+      // Lock only the vendor bill row.
+      // This avoids PostgreSQL FOR UPDATE on nullable joined tables.
+      const bill = await manager
+        .createQueryBuilder(VendorBill, 'bill')
+        .leftJoinAndSelect('bill.items', 'item')
+        .where('bill.id = :billId', { billId: note.bill_id })
+        .setLock('pessimistic_write', undefined, ['bill'])
+        .getOne();
+
+      if (!bill) {
+        throw new NotFoundException('Vendor bill not found');
+      }
+
+      if (!['POSTED', 'PARTIALLY_PAID'].includes(String(bill.status))) {
+        throw new BadRequestException('Vendor bill is not available');
+      }
+
+      if (Number(note.total_amount) > Number(bill.balance_due)) {
+        throw new BadRequestException(
+          'Debit note amount exceeds the current outstanding balance',
+        );
+      }
+
+      const lines: {
+        account_id: string;
+        debit: number;
+        credit: number;
+        description: string;
+      }[] = [];
+
+      const taxableRatio =
+        Number(bill.taxable_amount) > 0
+          ? Number(note.taxable_amount) / Number(bill.taxable_amount)
+          : 0;
+
+      let totalPurchaseCredit = 0;
+
+      const items = bill.items || [];
+
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+
+        let credit = Number(
+          (Number(item.taxable_value) * taxableRatio).toFixed(2),
+        );
+
+        // Adjust the last item for rounding differences.
+        if (index === items.length - 1) {
+          credit = Number(
+            (Number(note.taxable_amount) - totalPurchaseCredit).toFixed(2),
+          );
+        }
+
+        if (credit > 0) {
+          lines.push({
+            account_id: item.account_id,
+            debit: 0,
+            credit,
+            description: `Purchase return - ${note.note_number}`,
+          });
+
+          totalPurchaseCredit = Number(
+            (totalPurchaseCredit + credit).toFixed(2),
+          );
+        }
+      }
+
+      const gstAccounts = [
+        {
+          code: '1200',
+          amount: Number(note.cgst_amount),
+          label: 'Input CGST',
+        },
+        {
+          code: '1201',
+          amount: Number(note.sgst_amount),
+          label: 'Input SGST',
+        },
+        {
+          code: '1202',
+          amount: Number(note.igst_amount),
+          label: 'Input IGST',
+        },
+      ];
+
+      for (const gst of gstAccounts) {
+        if (gst.amount <= 0) continue;
+
+        const account = await this.accountingService.getAccountByCode(
+          gst.code,
+        );
+
+        if (!account) {
+          throw new BadRequestException(
+            `Account ${gst.code} (${gst.label}) not found`,
+          );
+        }
+
+        lines.push({
+          account_id: account.id,
+          debit: 0,
+          credit: gst.amount,
+          description: `${gst.label} reversal - ${note.note_number}`,
+        });
+      }
+
+      const payableAccount =
+        await this.accountingService.getAccountByCode('2000');
+
+      if (!payableAccount) {
+        throw new BadRequestException('Accounts Payable account not found');
+      }
+
+      lines.push({
+        account_id: payableAccount.id,
+        debit: Number(note.total_amount),
+        credit: 0,
+        description: `Vendor debit note - ${note.note_number}`,
+      });
+
+      const totalDebits = Number(
+        lines.reduce((sum, line) => sum + line.debit, 0).toFixed(2),
+      );
+
+      const totalCredits = Number(
+        lines.reduce((sum, line) => sum + line.credit, 0).toFixed(2),
+      );
+
+      if (totalDebits !== totalCredits) {
+        throw new BadRequestException(
+          `Debit note journal is not balanced. Debit: ${totalDebits}, Credit: ${totalCredits}`,
+        );
+      }
+
+      const journal = await this.accountingService.postJournalEntry(
+        {
+          narration: `Vendor Debit Note ${note.note_number}`,
+          posting_date: new Date(note.note_date),
+          source_type: JournalSourceType.VENDOR_DEBIT_NOTE,
+          source_id: note.id,
+          financial_year_id: note.financial_year_id,
+          created_by_id: userId,
+          idempotency_key: `vendor-debit-note:${note.id}`,
+          lines,
+        },
+        manager,
+      );
+
+      const remainingBalance = Number(
+        (Number(bill.balance_due) - Number(note.total_amount)).toFixed(2),
+      );
+
+      // Keep the bill status consistent with its outstanding balance.
+      if (remainingBalance <= 0.005) {
+        bill.balance_due = 0;
+        bill.status = BillStatus.PAID;
+      } else {
+        bill.balance_due = remainingBalance;
+        bill.status =
+          Number(bill.amount_paid || 0) > 0
+            ? BillStatus.PARTIALLY_PAID
+            : BillStatus.POSTED;
+      }
+
+      await manager.save(VendorBill, bill);
+
+      note.status = 'POSTED';
+      note.journal_entry_id = journal.id;
+
+      return manager.save(VendorDebitNote, note);
+    });
+  }
+}

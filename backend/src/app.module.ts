@@ -1,7 +1,9 @@
+
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 
 // Modules
 import { UsersModule } from './modules/users/users.module';
@@ -13,6 +15,7 @@ import { AccountingModule } from './modules/accounting/accounting.module';
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { VendorBillsModule } from './modules/vendor-bills/vendor-bills.module';
+import { VendorDebitNotesModule } from './modules/vendor-debit-notes/vendor-debit-notes.module';
 import { PayablesModule } from './modules/payables/payables.module';
 import { ExpensesModule } from './modules/expenses/expenses.module';
 import { EmployeesModule } from './modules/employees/employees.module';
@@ -31,6 +34,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
       isGlobal: true,
       envFilePath: '.env',
     }),
+    ScheduleModule.forRoot(),
     ThrottlerModule.forRoot([{
       ttl: 60000,
       limit: 100,
@@ -45,7 +49,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
         password: configService.get<string>('DB_PASSWORD', 'postgres'),
         database: configService.get<string>('DB_NAME', 'Account_db'),
         autoLoadEntities: true,
-        synchronize: true, // Auto schema sync in development
+        synchronize: true,
         logging: false,
       }),
       inject: [ConfigService],
@@ -59,6 +63,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
     InvoicesModule,
     ReceivablesModule,
     VendorBillsModule,
+    VendorDebitNotesModule,
     PayablesModule,
     ExpensesModule,
     EmployeesModule,

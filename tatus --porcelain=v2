@@ -1,0 +1,22 @@
+warning: in the working copy of 'backend/src/modules/payables/payables.controller.ts', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'backend/src/modules/vendor-bills/vendor-bills.controller.ts', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'backend/src/modules/vendors/vendors.controller.ts', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'backend/src/modules/vendors/vendors.module.ts', CRLF will be replaced by LF the next time Git touches it
+warning: in the working copy of 'backend/src/modules/vendors/vendors.service.ts', CRLF will be replaced by LF the next time Git touches it
+ README.md                                          | Unmerged
+ README.md                                          |   7 [32m+[m
+ .../src/modules/expenses/expenses.controller.ts    |  17 [32m+[m[31m-[m
+ backend/src/modules/expenses/expenses.service.ts   | 276 [32m+++++++++++[m[31m-----[m
+ .../src/modules/payables/payables.controller.ts    |  65 [32m+++[m[31m-[m
+ backend/src/modules/payables/payables.service.ts   | 342 [32m+++++++++++[m[31m---------[m
+ .../vendor-bills/entities/vendor-bill.entity.ts    |   3 [32m+[m
+ .../vendor-bills/vendor-bills.controller.ts        |  77 [32m++++[m[31m-[m
+ .../modules/vendor-bills/vendor-bills.service.ts   | 353 [32m+++++++++++[m[31m----------[m
+ backend/src/modules/vendors/vendors.controller.ts  |  80 [32m++++[m[31m-[m
+ backend/src/modules/vendors/vendors.module.ts      |  10 [32m+[m[31m-[m
+ backend/src/modules/vendors/vendors.service.ts     | 226 [32m+++++++++++[m[31m--[m
+ frontend/src/app/expenses/page.tsx                 |  85 [32m++++[m[31m-[m
+ frontend/src/app/payables/page.tsx                 |  38 [32m++[m[31m-[m
+ frontend/src/app/vendor-bills/page.tsx             |  61 [32m+++[m[31m-[m
+ frontend/src/app/vendors/page.tsx                  |  44 [32m++[m[31m-[m
+ 15 files changed, 1196 insertions(+), 488 deletions(-)

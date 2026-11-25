@@ -53,6 +53,9 @@ export class VendorBill extends BaseEntity {
   @Column({ type: 'enum', enum: BillStatus, default: BillStatus.DRAFT })
   status: BillStatus;
 
+  @Column({ type: 'text', nullable: true })
+  notes: string | null;
+
   @Column({ type: 'uuid' })
   financial_year_id: string;
 

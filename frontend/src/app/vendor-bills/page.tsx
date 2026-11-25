@@ -1,83 +1,607 @@
+
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import axios from 'axios';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
-import { PlusCircle, ShoppingCart, X } from 'lucide-react';
+import {
+  PlusCircle,
+  ShoppingCart,
+  X,
+  RefreshCw,
+  Eye,
+  Pencil,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+
+interface Vendor {
+  id: string;
+  name: string;
+  state?: string;
+  state_code?: string;
+}
+
+interface Account {
+  id: string;
+  code: string;
+  name: string;
+  account_type: string;
+}
+
+interface BillItem {
+  id?: string;
+  account_id: string;
+  description: string;
+  hsn_sac?: string;
+  quantity: number;
+  unit_price: number;
+  taxable_value: number;
+  tax_rate: number;
+  cgst_amount?: number;
+  sgst_amount?: number;
+  igst_amount?: number;
+  total_amount?: number;
+}
+
+interface VendorBill {
+  id: string;
+  bill_number: string;
+  vendor_bill_number?: string;
+  vendor_id?: string;
+  vendor?: {
+    id?: string;
+    name: string;
+    state?: string;
+    state_code?: string;
+  };
+  bill_date: string;
+  due_date?: string;
+  subtotal?: number;
+  taxable_amount: number;
+  cgst_amount: number;
+  sgst_amount: number;
+  igst_amount: number;
+  total_amount: number;
+  amount_paid?: number;
+  balance_due: number;
+  status: string;
+  notes?: string;
+  journal_entry_id?: string | null;
+  items?: BillItem[];
+}
+
+interface ApiErrorResponse {
+  error?: {
+    message?: string | string[];
+  };
+  message?: string | string[];
+}
+
+interface BillItemForm {
+  account_id: string;
+  description: string;
+  hsn_sac: string;
+  quantity: string;
+  unit_price: string;
+  taxable_value: string;
+  tax_rate: string;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  const responseData = axios.isAxiosError<ApiErrorResponse>(err)
+    ? err.response?.data
+    : undefined;
+
+  const message =
+    responseData?.error?.message ?? responseData?.message;
+
+  if (Array.isArray(message)) {
+    return message.join(', ');
+  }
+
+  return typeof message === 'string' ? message : fallback;
+}
+
+function getDateInputValue(value?: string | Date): string {
+  if (!value) return '';
+
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return String(value).slice(0, 10);
+  }
+
+  return date.toISOString().slice(0, 10);
+}
+
+function createEmptyItem(accountId = ''): BillItemForm {
+  return {
+    account_id: accountId,
+    description: '',
+    hsn_sac: '',
+    quantity: '1',
+    unit_price: '',
+    taxable_value: '',
+    tax_rate: '18',
+  };
+}
+
+function getResponseData<T>(response: unknown): T {
+  const result = response as {
+    data?: {
+      data?: {
+        data?: T;
+      } | T;
+    } | T;
+  };
+
+  const first = result?.data;
+  if (first && typeof first === 'object' && 'data' in first) {
+    const second = (first as { data?: unknown }).data;
+    if (second && typeof second === 'object' && 'data' in second) {
+      return (second as { data: T }).data;
+    }
+    return second as T;
+  }
+
+  return first as T;
+}
 
 export default function VendorBillsPage() {
-  const [bills, setBills] = useState<any[]>([]);
-  const [vendors, setVendors] = useState<any[]>([]);
-  const [accounts, setAccounts] = useState<any[]>([]);
+  const [bills, setBills] = useState<VendorBill[]>([]);
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showModal, setShowModal] = useState(false);
 
-  // Form states
+  const [showModal, setShowModal] = useState(false);
+  const [modalMode, setModalMode] = useState<'create' | 'edit'>('create');
+
+  const [showViewModal, setShowViewModal] = useState(false);
+  const [viewBill, setViewBill] = useState<VendorBill | null>(null);
+  const [viewLoading, setViewLoading] = useState(false);
+
+  const [editingBillId, setEditingBillId] = useState<string | null>(null);
+
   const [vendorId, setVendorId] = useState('');
   const [vendorBillNumber, setVendorBillNumber] = useState('');
-  const [accountId, setAccountId] = useState('');
-  const [description, setDescription] = useState('AWS Cloud Servers Monthly Hosting');
-  const [unitPrice, setUnitPrice] = useState('10000');
-  const [taxRate, setTaxRate] = useState('18');
+  const [billDate, setBillDate] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [notes, setNotes] = useState('');
+  const [status, setStatus] = useState<'DRAFT' | 'POSTED'>('DRAFT');
 
-  const loadData = async () => {
+  const [items, setItems] = useState<BillItemForm[]>([
+    createEmptyItem(),
+  ]);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [pageError, setPageError] = useState('');
+  const [postingId, setPostingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
     setLoading(true);
+    setPageError('');
+
     try {
       const [billRes, vendRes, accRes] = await Promise.all([
         api.get('/vendor-bills'),
         api.get('/vendors'),
         api.get('/accounts'),
       ]);
-      setBills(billRes.data?.data || []);
-      const vends = vendRes.data?.data || [];
-      setVendors(vends);
-      if (vends.length > 0) setVendorId(vends[0].id);
 
-      // Filter expense & asset accounts for purchase classification
-      const expAccs = (accRes.data?.data || []).filter(
-        (a: any) => a.account_type === 'EXPENSE' || a.account_type === 'ASSET',
+      const billData = getResponseData<VendorBill[]>(billRes);
+      const vendorData = getResponseData<Vendor[]>(vendRes);
+      const accountData = getResponseData<Account[]>(accRes);
+
+      setBills(Array.isArray(billData) ? billData : []);
+
+      const vendorList = Array.isArray(vendorData) ? vendorData : [];
+      setVendors(vendorList);
+
+      setVendorId((previous) =>
+        previous || vendorList[0]?.id || '',
       );
-      setAccounts(expAccs);
-      if (expAccs.length > 0) setAccountId(expAccs[0].id);
-    } catch (err) {
-      console.error(err);
+
+      const expenseAccounts = (
+        Array.isArray(accountData) ? accountData : []
+      ).filter(
+        (account) =>
+          account.account_type === 'EXPENSE' ||
+          account.account_type === 'ASSET',
+      );
+
+      setAccounts(expenseAccounts);
+
+      setItems((previous) => {
+        if (
+          previous.length === 1 &&
+          !previous[0].account_id &&
+          expenseAccounts[0]?.id
+        ) {
+          return [
+            {
+              ...previous[0],
+              account_id: expenseAccounts[0].id,
+            },
+          ];
+        }
+
+        return previous;
+      });
+    } catch (err: unknown) {
+      setPageError(
+        getErrorMessage(err, 'Unable to load purchase bills.'),
+      );
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadData();
   }, []);
 
-  const handleRecordBill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await api.post('/vendor-bills', {
-        vendor_id: vendorId,
-        vendor_bill_number: vendorBillNumber,
-        bill_date: new Date(),
-        items: [
-          {
-            account_id: accountId,
-            description,
-            quantity: 1,
-            unit_price: Number(unitPrice),
-            tax_rate: Number(taxRate),
-          },
-        ],
-      });
+  useEffect(() => {
+    void Promise.resolve().then(() => loadData());
+  }, [loadData]);
 
-      alert('Vendor purchase bill posted and added to Accounts Payable!');
+  const resetForm = () => {
+    const today = new Date().toISOString().slice(0, 10);
+
+    setVendorId(vendors[0]?.id || '');
+    setVendorBillNumber('');
+    setBillDate(today);
+    setDueDate(today);
+    setNotes('');
+    setStatus('DRAFT');
+    setItems([createEmptyItem(accounts[0]?.id || '')]);
+    setEditingBillId(null);
+    setError('');
+  };
+
+  const openRecordModal = () => {
+    resetForm();
+    setModalMode('create');
+    setShowModal(true);
+  };
+
+  const closeRecordModal = () => {
+    if (submitting) return;
+
+    setShowModal(false);
+    setEditingBillId(null);
+    setError('');
+  };
+
+  const updateItem = (
+    index: number,
+    field: keyof BillItemForm,
+    value: string,
+  ) => {
+    setItems((previous) =>
+      previous.map((item, itemIndex) =>
+        itemIndex === index
+          ? {
+              ...item,
+              [field]: value,
+              ...(field === 'unit_price'
+                ? { taxable_value: value }
+                : {}),
+            }
+          : item,
+      ),
+    );
+  };
+
+  const addItem = () => {
+    setItems((previous) => [
+      ...previous,
+      createEmptyItem(accounts[0]?.id || ''),
+    ]);
+  };
+
+  const removeItem = (index: number) => {
+    if (items.length <= 1) {
+      setError('At least one bill item is required.');
+      return;
+    }
+
+    setItems((previous) =>
+      previous.filter((_, itemIndex) => itemIndex !== index),
+    );
+  };
+
+  const calculateTaxable = () =>
+    items.reduce(
+      (sum, item) =>
+        sum + (Number(item.taxable_value) || 0),
+      0,
+    );
+
+  const calculateTax = () =>
+    items.reduce((sum, item) => {
+      const taxable = Number(item.taxable_value) || 0;
+      const rate = Number(item.tax_rate) || 0;
+      return sum + (taxable * rate) / 100;
+    }, 0);
+
+  const calculateTotal = () =>
+    calculateTaxable() + calculateTax();
+
+  const validateForm = () => {
+    if (!vendorId || !vendorBillNumber.trim()) {
+      setError(
+        'Vendor and supplier bill number are required.',
+      );
+      return false;
+    }
+
+    if (!billDate || !dueDate) {
+      setError('Bill date and due date are required.');
+      return false;
+    }
+
+    if (dueDate < billDate) {
+      setError('Due date cannot be earlier than bill date.');
+      return false;
+    }
+
+    if (items.length === 0) {
+      setError('At least one bill item is required.');
+      return false;
+    }
+
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+
+      if (!item.account_id || !item.description.trim()) {
+        setError(
+          `Item ${index + 1}: account and description are required.`,
+        );
+        return false;
+      }
+
+      const quantity = Number(item.quantity);
+      const unitPrice = Number(item.unit_price);
+      const taxable = Number(item.taxable_value);
+      const rate = Number(item.tax_rate);
+
+      if (!Number.isFinite(quantity) || quantity <= 0) {
+        setError(`Item ${index + 1}: enter a valid quantity.`);
+        return false;
+      }
+
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        setError(`Item ${index + 1}: enter a valid unit price.`);
+        return false;
+      }
+
+      if (!Number.isFinite(taxable) || taxable < 0) {
+        setError(`Item ${index + 1}: enter a valid taxable value.`);
+        return false;
+      }
+
+      if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+        setError(`Item ${index + 1}: GST rate must be between 0 and 100.`);
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  const buildPayload = () => ({
+    vendor_id: vendorId,
+    vendor_bill_number: vendorBillNumber.trim(),
+    bill_date: billDate,
+    due_date: dueDate,
+    notes,
+    ...(modalMode === 'create' ? { status } : {}),
+    items: items.map((item) => ({
+      account_id: item.account_id,
+      description: item.description.trim(),
+      hsn_sac: item.hsn_sac.trim() || undefined,
+      quantity: Number(item.quantity),
+      unit_price: Number(item.unit_price),
+      taxable_value: Number(item.taxable_value),
+      tax_rate: Number(item.tax_rate),
+    })),
+  });
+
+  const handleSaveBill = async (
+    e: React.FormEvent<HTMLFormElement>,
+  ) => {
+    e.preventDefault();
+    setError('');
+
+    if (!validateForm()) return;
+
+    setSubmitting(true);
+
+    try {
+      const payload = buildPayload();
+
+      if (modalMode === 'edit' && editingBillId) {
+        await api.patch(
+          `/vendor-bills/${editingBillId}`,
+          payload,
+        );
+
+        window.alert('Draft vendor bill updated successfully.');
+      } else {
+        await api.post('/vendor-bills', payload);
+
+        window.alert(
+          status === 'POSTED'
+            ? 'Vendor purchase bill posted successfully!'
+            : 'Vendor purchase bill saved as draft.',
+        );
+      }
+
       setShowModal(false);
-      setVendorBillNumber('');
-      loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to record bill');
+      setEditingBillId(null);
+      await loadData();
+    } catch (err: unknown) {
+      setError(
+        getErrorMessage(
+          err,
+          modalMode === 'edit'
+            ? 'Failed to update vendor bill.'
+            : 'Failed to record vendor bill.',
+        ),
+      );
+    } finally {
+      setSubmitting(false);
     }
   };
+
+  const handleViewBill = async (billId: string) => {
+    setViewLoading(true);
+    setViewBill(null);
+    setShowViewModal(true);
+
+    try {
+      const response = await api.get(`/vendor-bills/${billId}`);
+      const data = getResponseData<VendorBill>(response);
+      setViewBill(data);
+    } catch (err: unknown) {
+      setShowViewModal(false);
+      setPageError(
+        getErrorMessage(err, 'Unable to load vendor bill details.'),
+      );
+    } finally {
+      setViewLoading(false);
+    }
+  };
+
+  const handleEditBill = async (billId: string) => {
+    setError('');
+    setPageError('');
+
+    try {
+      const response = await api.get(`/vendor-bills/${billId}`);
+      const bill = getResponseData<VendorBill>(response);
+
+      if (bill.status !== 'DRAFT') {
+        setPageError('Only DRAFT vendor bills can be edited.');
+        return;
+      }
+
+      if (
+        bill.journal_entry_id ||
+        Number(bill.amount_paid || 0) > 0
+      ) {
+        setPageError(
+          'This bill has accounting or payment records and cannot be edited.',
+        );
+        return;
+      }
+
+      setEditingBillId(bill.id);
+      setVendorId(bill.vendor_id || bill.vendor?.id || '');
+      setVendorBillNumber(bill.vendor_bill_number || '');
+      setBillDate(getDateInputValue(bill.bill_date));
+      setDueDate(getDateInputValue(bill.due_date));
+      setNotes(bill.notes || '');
+      setStatus('DRAFT');
+
+      const billItems = Array.isArray(bill.items)
+        ? bill.items
+        : [];
+
+      setItems(
+        billItems.length
+          ? billItems.map((item) => ({
+              account_id: item.account_id || '',
+              description: item.description || '',
+              hsn_sac: item.hsn_sac || '',
+              quantity: String(item.quantity ?? 1),
+              unit_price: String(item.unit_price ?? ''),
+              taxable_value: String(item.taxable_value ?? ''),
+              tax_rate: String(item.tax_rate ?? 0),
+            }))
+          : [createEmptyItem(accounts[0]?.id || '')],
+      );
+
+      setModalMode('edit');
+      setShowModal(true);
+    } catch (err: unknown) {
+      setPageError(
+        getErrorMessage(err, 'Unable to load bill for editing.'),
+      );
+    }
+  };
+
+  const handlePostBill = async (billId: string) => {
+    const confirmed = window.confirm(
+      'Are you sure you want to post this vendor bill? Once posted, it cannot be edited.',
+    );
+
+    if (!confirmed) return;
+
+    setPostingId(billId);
+    setPageError('');
+
+    try {
+      await api.post(`/vendor-bills/${billId}/post`);
+      window.alert('Vendor bill posted successfully!');
+      await loadData();
+    } catch (err: unknown) {
+      setPageError(
+        getErrorMessage(err, 'Failed to post vendor bill.'),
+      );
+    } finally {
+      setPostingId(null);
+    }
+  };
+
+  // DELETE DRAFT VENDOR BILL
+  const handleDeleteDraft = async (bill: VendorBill) => {
+    if (bill.status !== 'DRAFT') {
+      setPageError('Only draft vendor bills can be deleted.');
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Are you sure you want to permanently delete this draft?\n\n` +
+      `Bill: ${bill.bill_number}\n` +
+      `Supplier Invoice: ${bill.vendor_bill_number || '-'}\n` +
+      `Vendor: ${bill.vendor?.name || '-'}\n` +
+      `Amount: ${formatINR(bill.total_amount)}\n\n` +
+      `This action cannot be undone.`,
+    );
+
+    if (!confirmed) return;
+
+    setDeletingId(bill.id);
+    setPageError('');
+
+    try {
+      await api.delete(`/vendor-bills/${bill.id}`);
+
+      window.alert('Draft vendor bill deleted successfully.');
+
+      await loadData();
+    } catch (err: unknown) {
+      setPageError(
+        getErrorMessage(err, 'Failed to delete draft vendor bill.'),
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const inputClass =
+    'w-full px-3 py-2 rounded-lg border border-[#e8edf3] outline-none text-[#17223a] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20';
+
+  const labelClass =
+    'block font-bold text-[#17223a] mb-1';
+
+  const inputTaxTotal = (bill: VendorBill) =>
+    Number(bill.cgst_amount || 0) +
+    Number(bill.sgst_amount || 0) +
+    Number(bill.igst_amount || 0);
 
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
@@ -87,25 +611,44 @@ export default function VendorBillsPage() {
         <Header
           eyebrow="ACCOUNTS PAYABLE & ITC"
           title="Purchases & Vendor Bills"
-          subtitle="Record vendor invoices, classify input tax credits (ITC) & manage payables"
+          subtitle="Record vendor invoices, classify input tax credits (ITC) and manage payables"
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-[#17223a]">Purchase Bills Register</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-bold text-[#17223a]">
+                Purchase Bills Register
+              </h2>
+              <p className="text-xs text-[#8993a5] mt-1">
+                Manage supplier invoices and purchase records
+              </p>
+            </div>
+
             <button
-              onClick={() => setShowModal(true)}
-              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-xs"
+              onClick={openRecordModal}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-sm"
             >
               <PlusCircle className="h-4 w-4" />
-              <span>Record Purchase Bill</span>
+              Record Purchase Bill
             </button>
           </div>
 
-          {/* Bills Table */}
-          <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
+          {pageError && (
+            <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm flex justify-between gap-3">
+              <p>{pageError}</p>
+              <button
+                onClick={() => void loadData()}
+                className="font-bold underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[1200px] text-left text-xs">
                 <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase tracking-wider text-[11px] font-semibold border-b border-[#e8edf3]">
                   <tr>
                     <th className="py-3.5 px-4">Internal Bill #</th>
@@ -117,46 +660,129 @@ export default function VendorBillsPage() {
                     <th className="py-3.5 px-4 text-right">Bill Total</th>
                     <th className="py-3.5 px-4 text-right">Balance Due</th>
                     <th className="py-3.5 px-4 text-center">Status</th>
+                    <th className="py-3.5 px-4 text-center">Actions</th>
                   </tr>
                 </thead>
+
                 <tbody className="divide-y divide-[#e8edf3]">
-                  {bills.length === 0 ? (
+                  {loading ? (
                     <tr>
-                      <td colSpan={9} className="py-12 text-center text-[#758195]">
-                        No purchase bills recorded yet. Click "Record Purchase Bill" to add one.
+                      <td colSpan={10} className="py-12 text-center text-[#758195]">
+                        <RefreshCw className="h-5 w-5 animate-spin mx-auto mb-2" />
+                        Loading purchase bills...
+                      </td>
+                    </tr>
+                  ) : bills.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="py-12 text-center text-[#758195]">
+                        No purchase bills recorded yet. Click Record Purchase Bill to add one.
                       </td>
                     </tr>
                   ) : (
-                    bills.map((b) => (
-                      <tr key={b.id} className="hover:bg-[#edf6f4]/40 transition-colors">
+                    bills.map((bill) => (
+                      <tr
+                        key={bill.id}
+                        className="hover:bg-[#edf6f4]/40 transition-colors"
+                      >
                         <td className="py-3.5 px-4 font-mono font-bold text-[#173e48]">
-                          {b.bill_number}
+                          {bill.bill_number}
                         </td>
+
                         <td className="py-3.5 px-4 font-mono text-[#758195]">
-                          {b.vendor_bill_number || '-'}
+                          {bill.vendor_bill_number || '-'}
                         </td>
+
                         <td className="py-3.5 px-4 font-semibold text-[#17223a]">
-                          {b.vendor?.name}
+                          {bill.vendor?.name || '-'}
                         </td>
+
                         <td className="py-3.5 px-4 text-[#758195]">
-                          {formatDate(b.bill_date)}
+                          {formatDate(bill.bill_date)}
                         </td>
+
                         <td className="py-3.5 px-4 text-right font-medium text-[#17223a]">
-                          {formatINR(b.taxable_amount)}
+                          {formatINR(bill.taxable_amount)}
                         </td>
+
                         <td className="py-3.5 px-4 text-right text-[#758195]">
-                          {formatINR(Number(b.cgst_amount || 0) + Number(b.sgst_amount || 0) + Number(b.igst_amount || 0))}
+                          {formatINR(inputTaxTotal(bill))}
                         </td>
+
                         <td className="py-3.5 px-4 text-right font-bold text-[#17223a]">
-                          {formatINR(b.total_amount)}
+                          {formatINR(bill.total_amount)}
                         </td>
+
                         <td className="py-3.5 px-4 text-right font-bold text-[#d75a67]">
-                          {formatINR(b.balance_due)}
+                          {formatINR(bill.balance_due)}
                         </td>
+
                         <td className="py-3.5 px-4 text-center">
-                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#fff4df] text-[#c18a2a] border border-[#d49422]/20">
-                            {b.status}
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
+                              bill.status === 'POSTED'
+                                ? 'bg-green-50 text-green-700 border-green-200'
+                                : bill.status === 'CANCELLED'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-[#fff4df] text-[#c18a2a] border-[#d49422]/20'
+                            }`}
+                          >
+                            {bill.status}
                           </span>
+                        </td>
+
+                        <td className="py-3.5 px-4">
+                          <div className="flex items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              title="View bill"
+                              onClick={() => void handleViewBill(bill.id)}
+                              className="p-2 rounded-lg border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4]"
+                            >
+                              <Eye className="h-4 w-4" />
+                            </button>
+
+                            {bill.status === 'DRAFT' && (
+                              <>
+                                <button
+                                  type="button"
+                                  title="Edit draft"
+                                  onClick={() => void handleEditBill(bill.id)}
+                                  className="p-2 rounded-lg border border-[#e8edf3] text-blue-700 hover:bg-blue-50"
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={
+                                    postingId === bill.id ||
+                                    deletingId === bill.id
+                                  }
+                                  onClick={() => void handlePostBill(bill.id)}
+                                  className="px-2.5 py-2 rounded-lg bg-[#173e48] text-white text-[10px] font-bold disabled:opacity-50"
+                                >
+                                  {postingId === bill.id ? 'Posting...' : 'Post'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  title="Delete draft"
+                                  disabled={
+                                    deletingId === bill.id ||
+                                    postingId === bill.id
+                                  }
+                                  onClick={() => void handleDeleteDraft(bill)}
+                                  className="p-2 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 disabled:opacity-50"
+                                >
+                                  {deletingId === bill.id ? (
+                                    <RefreshCw className="h-4 w-4 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="h-4 w-4" />
+                                  )}
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -167,127 +793,582 @@ export default function VendorBillsPage() {
           </div>
         </div>
 
-        {/* Record Vendor Bill Modal */}
+        {/* CREATE / EDIT BILL MODAL */}
         {showModal && (
-          <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
+          <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl max-w-3xl w-full max-h-[94vh] overflow-y-auto p-6 space-y-5 shadow-2xl border border-[#e8edf3]">
               <div className="flex items-center justify-between pb-3 border-b border-[#e8edf3]">
-                <h3 className="text-sm font-bold text-[#17223a] flex items-center gap-2">
-                  <ShoppingCart className="h-5 w-5 text-[#173e48]" />
-                  Record Vendor Purchase Bill
-                </h3>
+                <div>
+                  <h3 className="text-sm font-bold text-[#17223a] flex items-center gap-2">
+                    <ShoppingCart className="h-5 w-5 text-[#173e48]" />
+                    {modalMode === 'edit'
+                      ? 'Edit Draft Vendor Bill'
+                      : 'Record Vendor Purchase Bill'}
+                  </h3>
+                  <p className="text-[11px] text-[#8993a5] mt-1">
+                    {modalMode === 'edit'
+                      ? 'Changes are allowed only before posting.'
+                      : 'Enter supplier invoice and purchase item details.'}
+                  </p>
+                </div>
+
                 <button
-                  onClick={() => setShowModal(false)}
-                  className="p-1 text-[#758195] hover:text-[#17223a] rounded-lg transition-colors"
+                  onClick={closeRecordModal}
+                  disabled={submitting}
+                  className="p-1 text-[#758195] hover:text-[#17223a] rounded-lg disabled:opacity-40"
                 >
                   <X className="h-5 w-5" />
                 </button>
               </div>
 
-              <form onSubmit={handleRecordBill} className="space-y-3.5 text-xs">
-                <div>
-                  <label className="block font-bold text-[#17223a] mb-1">Supplier / Vendor *</label>
-                  <select
-                    value={vendorId}
-                    onChange={(e) => setVendorId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
-                  >
-                    {vendors.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} ({v.state || 'Maharashtra'})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
+              <form onSubmit={handleSaveBill} className="space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block font-bold text-[#17223a] mb-1">
-                      Supplier Invoice / Bill #
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="e.g. INV-98765"
-                      value={vendorBillNumber}
-                      onChange={(e) => setVendorBillNumber(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden font-mono text-[#17223a]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-[#17223a] mb-1">
-                      Expense / Asset Account *
+                    <label className={labelClass}>
+                      Supplier / Vendor *
                     </label>
                     <select
-                      value={accountId}
-                      onChange={(e) => setAccountId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                      required
+                      value={vendorId}
+                      onChange={(e) => setVendorId(e.target.value)}
+                      className={inputClass}
                     >
-                      {accounts.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.code} - {a.name}
+                      <option value="">Select vendor</option>
+                      {vendors.map((vendor) => (
+                        <option key={vendor.id} value={vendor.id}>
+                          {vendor.name} ({vendor.state || '-'})
                         </option>
                       ))}
                     </select>
                   </div>
-                </div>
 
-                <div>
-                  <label className="block font-bold text-[#17223a] mb-1">Item Description *</label>
-                  <input
-                    type="text"
-                    required
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block font-bold text-[#17223a] mb-1">
-                      Taxable Value (₹) *
+                    <label className={labelClass}>
+                      Supplier Invoice / Bill # *
                     </label>
                     <input
-                      type="number"
+                      type="text"
                       required
-                      min="1"
-                      value={unitPrice}
-                      onChange={(e) => setUnitPrice(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden font-bold text-[#173e48]"
+                      placeholder="e.g. INV-98765"
+                      value={vendorBillNumber}
+                      onChange={(e) => setVendorBillNumber(e.target.value)}
+                      className={`${inputClass} font-mono`}
                     />
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block font-bold text-[#17223a] mb-1">GST Tax Rate *</label>
+                    <label className={labelClass}>Bill Date *</label>
+                    <input
+                      type="date"
+                      required
+                      value={billDate}
+                      onChange={(e) => setBillDate(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+
+                  <div>
+                    <label className={labelClass}>Due Date *</label>
+                    <input
+                      type="date"
+                      required
+                      min={billDate || undefined}
+                      value={dueDate}
+                      onChange={(e) => setDueDate(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+
+                  <div>
+                    <label className={labelClass}>Action</label>
                     <select
-                      value={taxRate}
-                      onChange={(e) => setTaxRate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                      disabled={modalMode === 'edit'}
+                      value={status}
+                      onChange={(e) =>
+                        setStatus(e.target.value as 'DRAFT' | 'POSTED')
+                      }
+                      className={`${inputClass} disabled:bg-gray-100`}
                     >
-                      <option value="18">18% (Eligible ITC)</option>
-                      <option value="12">12%</option>
-                      <option value="5">5%</option>
-                      <option value="28">28%</option>
-                      <option value="0">0% (Nil)</option>
+                      <option value="DRAFT">Save Draft</option>
+                      {modalMode === 'create' && (
+                        <option value="POSTED">Post Bill</option>
+                      )}
                     </select>
                   </div>
                 </div>
 
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between border-b border-[#e8edf3] pb-2">
+                    <h4 className="font-bold text-[#17223a]">
+                      Purchase Items
+                    </h4>
+
+                    <button
+                      type="button"
+                      onClick={addItem}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#edf6f4] text-[#173e48] font-bold hover:bg-[#dceeea]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add Item
+                    </button>
+                  </div>
+
+                  {items.map((item, index) => (
+                    <div
+                      key={index}
+                      className="rounded-xl border border-[#e8edf3] p-4 space-y-3"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-[#173e48]">
+                          Item {index + 1}
+                        </span>
+
+                        <button
+                          type="button"
+                          disabled={items.length <= 1}
+                          onClick={() => removeItem(index)}
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 disabled:opacity-30"
+                          title="Remove item"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      <div>
+                        <label className={labelClass}>
+                          Expense / Asset Account *
+                        </label>
+                        <select
+                          required
+                          value={item.account_id}
+                          onChange={(e) =>
+                            updateItem(index, 'account_id', e.target.value)
+                          }
+                          className={inputClass}
+                        >
+                          <option value="">Select account</option>
+                          {accounts.map((account) => (
+                            <option key={account.id} value={account.id}>
+                              {account.code} - {account.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className={labelClass}>
+                            Item Description *
+                          </label>
+                          <input
+                            required
+                            value={item.description}
+                            onChange={(e) =>
+                              updateItem(index, 'description', e.target.value)
+                            }
+                            placeholder="Purchase description"
+                            className={inputClass}
+                          />
+                        </div>
+
+                        <div>
+                          <label className={labelClass}>
+                            HSN / SAC
+                          </label>
+                          <input
+                            value={item.hsn_sac}
+                            onChange={(e) =>
+                              updateItem(index, 'hsn_sac', e.target.value)
+                            }
+                            placeholder="Optional"
+                            className={inputClass}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div>
+                          <label className={labelClass}>Quantity *</label>
+                          <input
+                            type="number"
+                            min="0.001"
+                            step="0.001"
+                            required
+                            value={item.quantity}
+                            onChange={(e) =>
+                              updateItem(index, 'quantity', e.target.value)
+                            }
+                            className={inputClass}
+                          />
+                        </div>
+
+                        <div>
+                          <label className={labelClass}>
+                            Unit Price (₹) *
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            required
+                            value={item.unit_price}
+                            onChange={(e) =>
+                              updateItem(index, 'unit_price', e.target.value)
+                            }
+                            className={inputClass}
+                          />
+                        </div>
+
+                        <div>
+                          <label className={labelClass}>
+                            Taxable Value (₹) *
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            required
+                            value={item.taxable_value}
+                            onChange={(e) =>
+                              updateItem(index, 'taxable_value', e.target.value)
+                            }
+                            className={inputClass}
+                          />
+                        </div>
+
+                        <div>
+                          <label className={labelClass}>GST Rate *</label>
+                          <select
+                            value={item.tax_rate}
+                            onChange={(e) =>
+                              updateItem(index, 'tax_rate', e.target.value)
+                            }
+                            className={inputClass}
+                          >
+                            <option value="18">18%</option>
+                            <option value="12">12%</option>
+                            <option value="5">5%</option>
+                            <option value="28">28%</option>
+                            <option value="0">0% (Nil)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="text-right text-[11px] text-[#758195]">
+                        Estimated item total:{' '}
+                        <strong className="text-[#173e48]">
+                          {formatINR(
+                            (Number(item.taxable_value) || 0) *
+                              (1 + (Number(item.tax_rate) || 0) / 100),
+                          )}
+                        </strong>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl bg-[#f6f8fb] border border-[#e8edf3] p-4 space-y-2">
+                  <div className="flex justify-between text-[#758195]">
+                    <span>Total Taxable Value</span>
+                    <strong className="text-[#17223a]">
+                      {formatINR(calculateTaxable())}
+                    </strong>
+                  </div>
+
+                  <div className="flex justify-between text-[#758195]">
+                    <span>Estimated GST</span>
+                    <strong className="text-[#17223a]">
+                      {formatINR(calculateTax())}
+                    </strong>
+                  </div>
+
+                  <div className="flex justify-between border-t border-[#dce3eb] pt-2 text-sm">
+                    <strong className="text-[#17223a]">
+                      Estimated Bill Total
+                    </strong>
+                    <strong className="text-[#173e48]">
+                      {formatINR(calculateTotal())}
+                    </strong>
+                  </div>
+
+                  <p className="text-[10px] text-[#8993a5]">
+                    Final CGST / SGST / IGST split is calculated by the backend
+                    using your company and vendor state codes.
+                  </p>
+                </div>
+
+                <div>
+                  <label className={labelClass}>Notes</label>
+                  <textarea
+                    rows={2}
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Optional notes"
+                    className={inputClass}
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-semibold">
+                    {error}
+                  </div>
+                )}
+
                 <div className="pt-3 border-t border-[#e8edf3] flex justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowModal(false)}
-                    className="px-3.5 py-2 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold hover:bg-[#edf6f4]/50 transition-colors"
+                    onClick={closeRecordModal}
+                    disabled={submitting}
+                    className="px-3.5 py-2 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold disabled:opacity-50"
                   >
                     Cancel
                   </button>
+
                   <button
                     type="submit"
-                    className="px-4 py-2 rounded-lg bg-[#173e48] hover:bg-[#214e58] text-white font-bold transition-colors shadow-xs"
+                    disabled={
+                      submitting ||
+                      vendors.length === 0 ||
+                      accounts.length === 0
+                    }
+                    className="px-4 py-2 rounded-lg bg-[#173e48] hover:bg-[#214e58] disabled:opacity-60 text-white font-bold transition-colors shadow-sm"
                   >
-                    Post Vendor Bill
+                    {submitting
+                      ? 'Saving...'
+                      : modalMode === 'edit'
+                        ? 'Update Draft'
+                        : status === 'POSTED'
+                          ? 'Post Vendor Bill'
+                          : 'Save Draft'}
                   </button>
                 </div>
+
+                {(vendors.length === 0 || accounts.length === 0) && (
+                  <p className="text-red-600 text-xs">
+                    {vendors.length === 0
+                      ? 'Add a vendor before recording a bill. '
+                      : ''}
+                    {accounts.length === 0
+                      ? 'No eligible expense or asset accounts found.'
+                      : ''}
+                  </p>
+                )}
               </form>
+            </div>
+          </div>
+        )}
+
+        {/* VIEW BILL MODAL */}
+        {showViewModal && (
+          <div className="fixed inset-0 z-[60] bg-[#0a2025]/50 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-6 space-y-5 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-[#e8edf3] pb-3">
+                <div>
+                  <h3 className="font-bold text-[#17223a] flex items-center gap-2">
+                    <Eye className="h-5 w-5 text-[#173e48]" />
+                    Vendor Bill Details
+                  </h3>
+                  <p className="text-[11px] text-[#8993a5] mt-1">
+                    Invoice and accounting information
+                  </p>
+                </div>
+
+                <button
+                  onClick={() => {
+                    setShowViewModal(false);
+                    setViewBill(null);
+                  }}
+                  className="p-1 text-[#758195] hover:text-[#17223a]"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              {viewLoading ? (
+                <div className="py-12 text-center text-[#758195]">
+                  <RefreshCw className="h-5 w-5 animate-spin mx-auto mb-2" />
+                  Loading bill details...
+                </div>
+              ) : viewBill ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div>
+                      <p className="text-[#8993a5]">Internal Bill Number</p>
+                      <p className="font-bold text-[#173e48] mt-1">
+                        {viewBill.bill_number}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-[#8993a5]">Supplier Invoice Number</p>
+                      <p className="font-bold text-[#17223a] mt-1">
+                        {viewBill.vendor_bill_number || '-'}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-[#8993a5]">Vendor</p>
+                      <p className="font-semibold text-[#17223a] mt-1">
+                        {viewBill.vendor?.name || '-'}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-[#8993a5]">Status</p>
+                      <p className="font-bold text-[#173e48] mt-1">
+                        {viewBill.status}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-[#8993a5]">Bill Date</p>
+                      <p className="font-semibold text-[#17223a] mt-1">
+                        {formatDate(viewBill.bill_date)}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-[#8993a5]">Due Date</p>
+                      <p className="font-semibold text-[#17223a] mt-1">
+                        {viewBill.due_date
+                          ? formatDate(viewBill.due_date)
+                          : '-'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border border-[#e8edf3] rounded-xl overflow-hidden">
+                    <div className="px-4 py-3 bg-[#f6f8fb] font-bold text-[#17223a] text-xs">
+                      Bill Items
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[550px] text-xs text-left">
+                        <thead className="text-[#8993a5] bg-white border-b border-[#e8edf3]">
+                          <tr>
+                            <th className="p-3">Description</th>
+                            <th className="p-3 text-right">Qty</th>
+                            <th className="p-3 text-right">Taxable</th>
+                            <th className="p-3 text-right">GST %</th>
+                            <th className="p-3 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#e8edf3]">
+                          {(viewBill.items || []).map((item, index) => (
+                            <tr key={item.id || index}>
+                              <td className="p-3">
+                                <p className="font-semibold text-[#17223a]">
+                                  {item.description}
+                                </p>
+                                {item.hsn_sac && (
+                                  <p className="text-[10px] text-[#8993a5]">
+                                    HSN/SAC: {item.hsn_sac}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="p-3 text-right">
+                                {item.quantity}
+                              </td>
+                              <td className="p-3 text-right">
+                                {formatINR(item.taxable_value)}
+                              </td>
+                              <td className="p-3 text-right">
+                                {item.tax_rate}%
+                              </td>
+                              <td className="p-3 text-right font-semibold">
+                                {formatINR(
+                                  item.total_amount ??
+                                    Number(item.taxable_value) *
+                                      (1 + Number(item.tax_rate) / 100),
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#f6f8fb] border border-[#e8edf3] p-4 space-y-2 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">Taxable Amount</span>
+                      <strong>{formatINR(viewBill.taxable_amount)}</strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">CGST</span>
+                      <strong>{formatINR(viewBill.cgst_amount)}</strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">SGST</span>
+                      <strong>{formatINR(viewBill.sgst_amount)}</strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">IGST</span>
+                      <strong>{formatINR(viewBill.igst_amount)}</strong>
+                    </div>
+                    <div className="flex justify-between border-t border-[#dce3eb] pt-2 text-sm">
+                      <strong>Bill Total</strong>
+                      <strong className="text-[#173e48]">
+                        {formatINR(viewBill.total_amount)}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">Amount Paid</span>
+                      <strong>
+                        {formatINR(viewBill.amount_paid || 0)}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#758195]">Balance Due</span>
+                      <strong className="text-[#d75a67]">
+                        {formatINR(viewBill.balance_due)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {viewBill.notes && (
+                    <div className="text-xs">
+                      <p className="font-bold text-[#17223a] mb-1">Notes</p>
+                      <p className="text-[#758195] whitespace-pre-wrap">
+                        {viewBill.notes}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    {viewBill.status === 'DRAFT' && (
+                      <button
+                        onClick={() => {
+                          const id = viewBill.id;
+                          setShowViewModal(false);
+                          setViewBill(null);
+                          void handleEditBill(id);
+                        }}
+                        className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#edf6f4] text-[#173e48] font-bold text-xs"
+                      >
+                        <Pencil className="h-4 w-4" />
+                        Edit Draft
+                      </button>
+                    )}
+
+                    <button
+                      onClick={() => {
+                        setShowViewModal(false);
+                        setViewBill(null);
+                      }}
+                      className="px-4 py-2 rounded-lg bg-[#173e48] text-white font-bold text-xs"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="text-center text-sm text-[#758195] py-8">
+                  Bill details could not be loaded.
+                </p>
+              )}
             </div>
           </div>
         )}

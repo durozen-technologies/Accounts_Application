@@ -1,200 +1,793 @@
 import {
+  BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
-  BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
-import { VendorPayment } from './entities/vendor-payment.entity';
-import { VendorPaymentAllocation } from './entities/vendor-payment-allocation.entity';
-import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
-import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
+import { DataSource, Repository } from 'typeorm';
+
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
-import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+
+import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
+import { Vendor } from '../vendors/entities/vendor.entity';
+import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+import { JournalEntry } from '../accounting/entities/journal-entry.entity';
+
 import { BillStatus } from '../../shared/enums/bill-status.enum';
+import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { PaymentMode } from '../../shared/enums/payment-mode.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { JournalStatus } from '../../shared/enums/journal-status.enum';
 
-export interface CreateVendorPaymentDto {
-  vendor_id: string;
-  payment_date: Date;
-  amount: number;
-  payment_mode: any;
-  paying_account_id: string;
-  reference_number?: string;
-  remarks?: string;
-  allocations: {
-    bill_id: string;
-    allocated_amount: number;
-  }[];
-}
-
+import { CreateVendorPaymentDto } from './dto/create-vendor-payment.dto';
+import { VendorPaymentAllocation } from './entities/vendor-payment-allocation.entity';
+import { VendorPayment } from './entities/vendor-payment.entity';
 @Injectable()
 export class PayablesService {
   constructor(
     @InjectRepository(VendorPayment)
     private readonly paymentRepository: Repository<VendorPayment>,
+
     @InjectRepository(VendorPaymentAllocation)
     private readonly allocationRepository: Repository<VendorPaymentAllocation>,
+
     @InjectRepository(VendorBill)
     private readonly billRepository: Repository<VendorBill>,
+
+    @InjectRepository(Vendor)
+    private readonly vendorRepository: Repository<Vendor>,
+
     @InjectRepository(CashBankAccount)
-    private readonly bankAccountRepository: Repository<CashBankAccount>,
-    private readonly accountingService: AccountingService,
-    private readonly companyService: CompanyService,
+    private readonly accountRepository: Repository<CashBankAccount>,
+
     private readonly dataSource: DataSource,
+    private readonly companyService: CompanyService,
+    private readonly accountingService: AccountingService,
   ) {}
 
-  async findAll(): Promise<VendorPayment[]> {
-    return this.paymentRepository.find({
-      relations: ['vendor', 'paying_account', 'allocations', 'allocations.bill'],
-      order: { payment_date: 'DESC' },
+  private round(value: number): number {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  private advanceApplicationKey(allocationId: string): string {
+    return `vendor-advance-application:${allocationId}`;
+  }
+
+  // ============================================
+  // CREATE VENDOR PAYMENT
+  // ============================================
+
+  async createPayment(dto: CreateVendorPaymentDto, userId: string) {
+    const amount = this.round(Number(dto.amount));
+
+    if (!(amount > 0)) {
+      throw new BadRequestException('Payment amount must be greater than zero');
+    }
+
+    const fy = await this.companyService.getActiveFinancialYear();
+
+    if (!fy) {
+      throw new BadRequestException('No active financial year found');
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      if (dto.idempotency_key) {
+        const existing = await manager.findOne(VendorPayment, {
+          where: { idempotency_key: dto.idempotency_key },
+        });
+
+        if (existing) return existing;
+      }
+
+      const paymentAccount = await manager.findOne(CashBankAccount, {
+        where: { id: dto.paying_account_id },
+        relations: ['ledger_account'],
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!paymentAccount) {
+        throw new BadRequestException('Valid cash/bank payment account is required');
+      }
+
+      if (!paymentAccount.ledger_account_id) {
+        throw new BadRequestException(
+          'Payment account must have a linked ledger account',
+        );
+      }
+
+      const vendor = await manager.findOne(Vendor, {
+        where: { id: dto.vendor_id },
+      });
+
+      if (!vendor) {
+        throw new NotFoundException(`Vendor with ID ${dto.vendor_id} not found`);
+      }
+
+      const paymentMode = dto.payment_mode || PaymentMode.BANK_TRANSFER;
+      if (
+        paymentMode === PaymentMode.BANK_TRANSFER &&
+        vendor.bank_verification_status !== 'VERIFIED'
+      ) {
+        throw new BadRequestException(
+          'Vendor bank details must be verified before creating a bank transfer payment',
+        );
+      }
+
+      const allocations = dto.allocations || [];
+      let allocatedTotal = 0;
+
+      const validated: Array<{ bill: VendorBill; amount: number }> = [];
+      const seen = new Set<string>();
+
+      for (const allocation of allocations) {
+        if (seen.has(allocation.bill_id)) {
+          throw new BadRequestException('Duplicate bill allocation is not allowed');
+        }
+
+        seen.add(allocation.bill_id);
+
+        const bill = await manager.findOne(VendorBill, {
+          where: { id: allocation.bill_id },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!bill) {
+          throw new NotFoundException(
+            `Vendor bill with ID ${allocation.bill_id} not found`,
+          );
+        }
+
+        if (bill.vendor_id !== dto.vendor_id) {
+          throw new BadRequestException('Bill belongs to another vendor');
+        }
+
+        if (
+          bill.status === BillStatus.DRAFT ||
+          bill.status === BillStatus.CANCELLED
+        ) {
+          throw new BadRequestException(
+            'Only posted vendor bills can receive payment',
+          );
+        }
+
+        const allocAmount = this.round(Number(allocation.allocated_amount));
+
+        if (!(allocAmount > 0)) {
+          throw new BadRequestException(
+            'Allocation amount must be greater than zero',
+          );
+        }
+
+        const outstanding = this.round(Number(bill.balance_due));
+
+        if (allocAmount > outstanding + 0.01) {
+          throw new BadRequestException(
+            `Allocation exceeds outstanding balance for bill ${bill.bill_number}`,
+          );
+        }
+
+        allocatedTotal = this.round(allocatedTotal + allocAmount);
+        validated.push({ bill, amount: allocAmount });
+      }
+
+      if (allocatedTotal > amount + 0.01) {
+        throw new BadRequestException(
+          'Allocated amount cannot exceed payment amount',
+        );
+      }
+
+      const count = await manager.count(VendorPayment);
+
+      const paymentNumber =
+        dto.payment_number ||
+        `VPAY/${fy.name}/${String(count + 1).padStart(5, '0')}`;
+
+      const duplicate = await manager.findOne(VendorPayment, {
+        where: { payment_number: paymentNumber },
+      });
+
+      if (duplicate) {
+        throw new ConflictException('Vendor payment number already exists');
+      }
+
+      const payment = manager.create(VendorPayment, {
+        vendor_id: dto.vendor_id,
+        payment_number: paymentNumber,
+        payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
+        amount,
+        payment_mode: paymentMode as VendorPayment['payment_mode'],
+        paying_account_id: paymentAccount.id,
+        reference_number: dto.reference_number,
+        idempotency_key: dto.idempotency_key || null,
+        remarks: dto.remarks,
+        status: PaymentStatus.POSTED,
+        financial_year_id: fy.id,
+        created_by_id: userId,
+      });
+
+      const saved = await manager.save(VendorPayment, payment);
+
+      for (const item of validated) {
+        const allocation = manager.create(VendorPaymentAllocation, {
+          payment_id: saved.id,
+          bill_id: item.bill.id,
+          allocated_amount: item.amount,
+        });
+
+        await manager.save(VendorPaymentAllocation, allocation);
+
+        item.bill.amount_paid = this.round(
+          Number(item.bill.amount_paid || 0) + item.amount,
+        );
+
+        item.bill.balance_due = this.round(
+          Number(item.bill.total_amount) - Number(item.bill.amount_paid),
+        );
+
+        item.bill.status =
+          item.bill.balance_due <= 0.01
+            ? BillStatus.PAID
+            : BillStatus.PARTIALLY_PAID;
+
+        await manager.save(VendorBill, item.bill);
+      }
+
+      const ap = await this.accountingService.getAccountByCode('2000');
+
+      if (!ap) {
+        throw new BadRequestException(
+          'Accounts Payable account is not configured',
+        );
+      }
+
+      const lines: {
+        account_id: string;
+        debit: number;
+        credit: number;
+      }[] = [];
+
+      if (allocatedTotal > 0) {
+        lines.push({
+          account_id: ap.id,
+          debit: allocatedTotal,
+          credit: 0,
+        });
+      }
+
+      const unallocated = this.round(amount - allocatedTotal);
+
+      if (unallocated > 0) {
+        const advance = await this.accountingService.getAccountByCode('1400');
+
+        if (!advance) {
+          throw new BadRequestException(
+            'Vendor advance account is not configured',
+          );
+        }
+
+        lines.push({
+          account_id: advance.id,
+          debit: unallocated,
+          credit: 0,
+        });
+      }
+
+      lines.push({
+        account_id: paymentAccount.ledger_account_id,
+        debit: 0,
+        credit: amount,
+      });
+
+      const journal = await this.accountingService.postJournalEntry(
+        {
+          narration: `Vendor Payment #${paymentNumber}`,
+          posting_date: saved.payment_date,
+          source_type: JournalSourceType.VENDOR_PAYMENT,
+          source_id: saved.id,
+          financial_year_id: fy.id,
+          created_by_id: userId,
+          idempotency_key:
+            dto.idempotency_key || `vendor-payment:${saved.id}`,
+          lines,
+        },
+        manager,
+      );
+
+      saved.journal_entry_id = journal.id;
+      await manager.save(VendorPayment, saved);
+
+      paymentAccount.current_balance = this.round(
+        Number(paymentAccount.current_balance) - amount,
+      );
+
+      await manager.save(CashBankAccount, paymentAccount);
+
+      return saved;
     });
   }
 
-  async findById(id: string): Promise<VendorPayment> {
+  // ============================================
+  // APPLY EXISTING VENDOR ADVANCE TO A BILL
+  // ============================================
+
+  async applyVendorAdvance(
+    paymentId: string,
+    billId: string,
+    requestedAmount: number,
+    userId: string,
+  ) {
+    const amount = this.round(Number(requestedAmount));
+
+    if (!(amount > 0)) {
+      throw new BadRequestException(
+        'Advance application amount must be greater than zero',
+      );
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      const payment = await manager.findOne(VendorPayment, {
+        where: { id: paymentId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!payment) {
+        throw new NotFoundException('Vendor payment not found');
+      }
+
+      if (payment.status !== PaymentStatus.POSTED) {
+        throw new BadRequestException(
+          'Only posted vendor payments can be used as advances',
+        );
+      }
+
+      const bill = await manager.findOne(VendorBill, {
+        where: { id: billId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!bill) {
+        throw new NotFoundException('Vendor bill not found');
+      }
+
+      if (bill.vendor_id !== payment.vendor_id) {
+        throw new BadRequestException(
+          'Advance and bill must belong to the same vendor',
+        );
+      }
+
+      if (
+        bill.status === BillStatus.DRAFT ||
+        bill.status === BillStatus.CANCELLED
+      ) {
+        throw new BadRequestException(
+          'Only posted vendor bills can receive an advance',
+        );
+      }
+
+      const outstanding = this.round(Number(bill.balance_due));
+
+      if (outstanding <= 0) {
+        throw new BadRequestException('Vendor bill has no outstanding balance');
+      }
+
+      if (amount > outstanding + 0.01) {
+        throw new BadRequestException(
+          'Application amount exceeds bill outstanding balance',
+        );
+      }
+
+      const existingAllocations = await manager.find(
+        VendorPaymentAllocation,
+        { where: { payment_id: payment.id } },
+      );
+
+      const alreadyAllocated = this.round(
+        existingAllocations.reduce(
+          (total, allocation) =>
+            total + Number(allocation.allocated_amount || 0),
+          0,
+        ),
+      );
+
+      const availableAdvance = this.round(
+        Number(payment.amount) - alreadyAllocated,
+      );
+
+      if (availableAdvance <= 0) {
+        throw new BadRequestException('No unallocated vendor advance available');
+      }
+
+      if (amount > availableAdvance + 0.01) {
+        throw new BadRequestException(
+          `Application amount exceeds available advance of ${availableAdvance}`,
+        );
+      }
+
+      const ap = await this.accountingService.getAccountByCode('2000');
+      const advance = await this.accountingService.getAccountByCode('1400');
+
+      if (!ap) {
+        throw new BadRequestException(
+          'Accounts Payable account is not configured',
+        );
+      }
+
+      if (!advance) {
+        throw new BadRequestException(
+          'Vendor advance account is not configured',
+        );
+      }
+
+      const allocation = manager.create(VendorPaymentAllocation, {
+        payment_id: payment.id,
+        bill_id: bill.id,
+        allocated_amount: amount,
+      });
+
+      const savedAllocation = await manager.save(
+        VendorPaymentAllocation,
+        allocation,
+      );
+
+      const applicationDate = new Date();
+
+      const journal = await this.accountingService.postJournalEntry(
+        {
+          narration: `Apply Vendor Advance from ${payment.payment_number} to Bill ${bill.bill_number}`,
+          posting_date: applicationDate,
+          source_type: JournalSourceType.VENDOR_PAYMENT,
+          source_id: payment.id,
+          financial_year_id: payment.financial_year_id,
+          created_by_id: userId,
+          idempotency_key: this.advanceApplicationKey(savedAllocation.id),
+          lines: [
+            {
+              account_id: ap.id,
+              debit: amount,
+              credit: 0,
+            },
+            {
+              account_id: advance.id,
+              debit: 0,
+              credit: amount,
+            },
+          ],
+        },
+        manager,
+      );
+
+      bill.amount_paid = this.round(
+        Number(bill.amount_paid || 0) + amount,
+      );
+
+      bill.balance_due = this.round(
+        Number(bill.total_amount) - Number(bill.amount_paid),
+      );
+
+      bill.status =
+        bill.balance_due <= 0.01
+          ? BillStatus.PAID
+          : BillStatus.PARTIALLY_PAID;
+
+      await manager.save(VendorBill, bill);
+
+      return {
+        success: true,
+        message: 'Vendor advance applied successfully',
+        allocation: savedAllocation,
+        journal_entry_id: journal.id,
+        available_advance: this.round(availableAdvance - amount),
+        bill_outstanding: bill.balance_due,
+      };
+    });
+  }
+
+  // ============================================
+  // LIST VENDOR PAYMENTS
+  // ============================================
+
+  async findAllPayments(query?: any) {
+    const qb = this.paymentRepository
+      .createQueryBuilder('payment')
+      .leftJoinAndSelect('payment.vendor', 'vendor')
+      .leftJoinAndSelect('payment.paying_account', 'paying_account')
+      .leftJoinAndSelect('payment.allocations', 'allocations')
+      .leftJoinAndSelect('allocations.bill', 'bill');
+
+    if (query?.vendor_id) {
+      qb.andWhere('payment.vendor_id = :vendorId', {
+        vendorId: query.vendor_id,
+      });
+    }
+
+    if (query?.status) {
+      qb.andWhere('payment.status = :status', {
+        status: query.status,
+      });
+    }
+
+    return qb.orderBy('payment.payment_date', 'DESC').getMany();
+  }
+
+  // ============================================
+  // GET SINGLE PAYMENT
+  // ============================================
+
+  async findOnePayment(id: string) {
     const payment = await this.paymentRepository.findOne({
       where: { id },
-      relations: ['vendor', 'paying_account', 'allocations', 'allocations.bill', 'journal_entry'],
+      relations: [
+        'vendor',
+        'paying_account',
+        'allocations',
+        'allocations.bill',
+      ],
     });
-    if (!payment) throw new NotFoundException('Vendor payment not found');
+
+    if (!payment) {
+      throw new NotFoundException(
+        `Vendor payment with ID ${id} not found`,
+      );
+    }
+
     return payment;
   }
 
-  async createPayment(dto: CreateVendorPaymentDto, userId: string): Promise<VendorPayment> {
-    const activeFy = await this.companyService.getActiveFinancialYear();
-    if (!activeFy) throw new BadRequestException('No active financial year found');
+  // ============================================
+  // REVERSE VENDOR PAYMENT
+  // ============================================
 
-    const payingAccount = await this.bankAccountRepository.findOne({
-      where: { id: dto.paying_account_id },
-      relations: ['ledger_account'],
-    });
-    if (!payingAccount) throw new BadRequestException('Paying cash/bank account not found');
+  async reversePayment(id: string, reason: string, userId: string) {
+    if (!reason?.trim()) {
+      throw new BadRequestException('Reversal reason is required');
+    }
 
-    const apAccount = await this.accountingService.getAccountByCode('2000'); // Accounts Payable
-    if (!apAccount) throw new BadRequestException('Accounts Payable account (2000) not found');
-
-    const totalAmount = Number(dto.amount);
-    if (totalAmount <= 0) throw new BadRequestException('Amount must be greater than zero');
-
-    const paymentId = await this.dataSource.transaction(async (manager) => {
-      const count = await manager.count(VendorPayment);
-      const paymentNumber = `DZT/VPAY/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
-
-      // 1. Create payment record
-      const payment = manager.create(VendorPayment, {
-        payment_number: paymentNumber,
-        vendor_id: dto.vendor_id,
-        payment_date: dto.payment_date || new Date(),
-        amount: totalAmount,
-        payment_mode: dto.payment_mode,
-        paying_account_id: payingAccount.id,
-        reference_number: dto.reference_number,
-        remarks: dto.remarks,
-        status: PaymentStatus.POSTED,
-        financial_year_id: activeFy.id,
-        created_by_id: userId,
+    return this.dataSource.transaction(async (manager) => {
+      // Lock payment without joining nullable relations.
+      const payment = await manager.findOne(VendorPayment, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
       });
-      const savedPayment = await manager.save(payment);
 
-      // 2. Process Allocations & update bills
-      for (const alloc of dto.allocations || []) {
-        const bill = await manager.findOne(VendorBill, { where: { id: alloc.bill_id } });
-        if (bill) {
-          const allocAmount = Number(alloc.allocated_amount);
-          const allocation = manager.create(VendorPaymentAllocation, {
-            payment_id: savedPayment.id,
-            bill_id: bill.id,
-            allocated_amount: allocAmount,
-          });
-          await manager.save(allocation);
+      if (!payment) {
+        throw new NotFoundException(
+          `Vendor payment with ID ${id} not found`,
+        );
+      }
 
-          bill.amount_paid = Number((Number(bill.amount_paid) + allocAmount).toFixed(2));
-          bill.balance_due = Number((Number(bill.balance_due) - allocAmount).toFixed(2));
-          if (bill.balance_due <= 0.01) {
-            bill.status = BillStatus.PAID;
-            bill.balance_due = 0;
-          } else {
-            bill.status = BillStatus.PARTIALLY_PAID;
-          }
-          await manager.save(bill);
+      if (payment.status === PaymentStatus.REVERSED) {
+        throw new BadRequestException('Payment is already reversed');
+      }
+
+      if (!payment.journal_entry_id) {
+        throw new BadRequestException(
+          'Cannot reverse payment without an accounting journal entry',
+        );
+      }
+
+      const allocations = await manager.find(
+        VendorPaymentAllocation,
+        { where: { payment_id: payment.id } },
+      );
+
+      // Reverse advance application journals first.
+      for (const allocation of allocations) {
+        const applicationJournal = await manager.findOne(JournalEntry, {
+          where: {
+            idempotency_key: this.advanceApplicationKey(allocation.id),
+          },
+        });
+
+        if (
+          applicationJournal &&
+          applicationJournal.status !== JournalStatus.REVERSED
+        ) {
+          await this.accountingService.reverseJournalEntry(
+            applicationJournal.id,
+            userId,
+            `Reversal of vendor payment ${payment.payment_number}: ${reason.trim()}`,
+            manager,
+          );
         }
       }
 
-      // 3. Post Double-entry Journal:
-      // Debit: Accounts Payable (2000) = totalAmount
-      // Credit: Paying Cash/Bank Account = totalAmount
-      const journalEntry = await this.accountingService.postJournalEntry({
-        narration: `Vendor Payment ${paymentNumber}`,
-        posting_date: dto.payment_date || new Date(),
-        source_type: JournalSourceType.VENDOR_PAYMENT,
-        source_id: savedPayment.id,
-        financial_year_id: activeFy.id,
-        created_by_id: userId,
-        lines: [
-          {
-            account_id: apAccount.id,
-            debit: totalAmount,
-            credit: 0,
-          },
-          {
-            account_id: payingAccount.ledger_account_id,
-            debit: 0,
-            credit: totalAmount,
-          },
-        ],
+      // Restore all allocated bill balances.
+      for (const allocation of allocations) {
+        const bill = await manager.findOne(VendorBill, {
+          where: { id: allocation.bill_id },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!bill) continue;
+
+        bill.amount_paid = this.round(
+          Math.max(
+            0,
+            Number(bill.amount_paid || 0) -
+              Number(allocation.allocated_amount),
+          ),
+        );
+
+        bill.balance_due = this.round(
+          Number(bill.total_amount) - Number(bill.amount_paid),
+        );
+
+        bill.status =
+          bill.amount_paid <= 0.01
+            ? BillStatus.POSTED
+            : BillStatus.PARTIALLY_PAID;
+
+        await manager.save(VendorBill, bill);
+      }
+
+      // Reverse original payment journal.
+      await this.accountingService.reverseJournalEntry(
+        payment.journal_entry_id,
+        userId,
+        reason,
+        manager,
+      );
+
+      // Restore cash/bank balance.
+      const account = await manager.findOne(CashBankAccount, {
+        where: { id: payment.paying_account_id },
+        lock: { mode: 'pessimistic_write' },
       });
 
-      savedPayment.journal_entry_id = journalEntry.id;
-      await manager.save(savedPayment);
+      if (account) {
+        account.current_balance = this.round(
+          Number(account.current_balance) + Number(payment.amount),
+        );
 
-      // 4. Update paying account balance (decreases by totalAmount)
-      payingAccount.current_balance = Number(
-        (Number(payingAccount.current_balance) - totalAmount).toFixed(2),
-      );
-      await manager.save(payingAccount);
+        await manager.save(CashBankAccount, account);
+      }
 
-      return savedPayment.id;
+      payment.status = PaymentStatus.REVERSED;
+      payment.remarks =
+        `${payment.remarks || ''} [Reversed: ${reason.trim()}]`.trim();
+
+      return manager.save(VendorPayment, payment);
     });
-
-    return this.findById(paymentId);
   }
 
-  // Payables Ageing Report
-  async getAgeingReport() {
-    const bills = await this.billRepository.find({
-      where: [{ status: BillStatus.POSTED }, { status: BillStatus.PARTIALLY_PAID }],
-      relations: ['vendor'],
+  // ============================================
+  // PAYABLES AGEING
+  // ============================================
+
+  async getPayablesAgeing() {
+    const bills = await this.billRepository
+      .createQueryBuilder('bill')
+      .leftJoinAndSelect('bill.vendor', 'vendor')
+      .where('bill.status IN (:...statuses)', {
+        statuses: [BillStatus.POSTED, BillStatus.PARTIALLY_PAID],
+      })
+      .getMany();
+
+    const today = new Date();
+
+    const result = {
+      total_outstanding: 0,
+      current: 0,
+      days_1_30: 0,
+      days_31_60: 0,
+      days_61_90: 0,
+      above_90: 0,
+      vendors_count: 0,
+      bills_count: 0,
+    };
+
+    const vendors = new Set<string>();
+
+    for (const bill of bills) {
+      const outstanding = this.round(Number(bill.balance_due));
+
+      if (outstanding <= 0) continue;
+
+      vendors.add(bill.vendor_id);
+      result.bills_count++;
+      result.total_outstanding += outstanding;
+
+      const diff = Math.floor(
+        (today.getTime() - new Date(bill.due_date).getTime()) / 86400000,
+      );
+
+      if (diff <= 0) {
+        result.current += outstanding;
+      } else if (diff <= 30) {
+        result.days_1_30 += outstanding;
+      } else if (diff <= 60) {
+        result.days_31_60 += outstanding;
+      } else if (diff <= 90) {
+        result.days_61_90 += outstanding;
+      } else {
+        result.above_90 += outstanding;
+      }
+    }
+
+    result.vendors_count = vendors.size;
+    result.total_outstanding = this.round(result.total_outstanding);
+    result.current = this.round(result.current);
+    result.days_1_30 = this.round(result.days_1_30);
+    result.days_31_60 = this.round(result.days_31_60);
+    result.days_61_90 = this.round(result.days_61_90);
+    result.above_90 = this.round(result.above_90);
+
+    return result;
+  }
+
+  // ============================================
+  // VENDOR ADVANCE BALANCES
+  // ============================================
+
+  async getVendorAdvanceBalances() {
+    const payments = await this.findAllPayments({
+      status: PaymentStatus.POSTED,
     });
 
-    const now = new Date().getTime();
-    let current = 0;
-    let days1_30 = 0;
-    let days31_60 = 0;
-    let days61_90 = 0;
-    let above90 = 0;
+    const balances = new Map<
+      string,
+      {
+        vendor_id: string;
+        vendor: any;
+        advance_balance: number;
+        payment_count: number;
+      }
+    >();
 
-    for (const b of bills) {
-      const due = new Date(b.due_date).getTime();
-      const bal = Number(b.balance_due) || 0;
-      if (due >= now) {
-        current += bal;
+    for (const payment of payments) {
+      const allocated = (payment.allocations || []).reduce(
+        (total, allocation) =>
+          total + Number(allocation.allocated_amount || 0),
+        0,
+      );
+
+      const unallocated = this.round(
+        Number(payment.amount) - allocated,
+      );
+
+      if (unallocated <= 0) continue;
+
+      const existing = balances.get(payment.vendor_id);
+
+      if (existing) {
+        existing.advance_balance = this.round(
+          existing.advance_balance + unallocated,
+        );
+        existing.payment_count++;
       } else {
-        const daysPast = Math.floor((now - due) / (1000 * 60 * 60 * 24));
-        if (daysPast <= 30) days1_30 += bal;
-        else if (daysPast <= 60) days31_60 += bal;
-        else if (daysPast <= 90) days61_90 += bal;
-        else above90 += bal;
+        balances.set(payment.vendor_id, {
+          vendor_id: payment.vendor_id,
+          vendor: payment.vendor,
+          advance_balance: unallocated,
+          payment_count: 1,
+        });
       }
     }
 
     return {
-      current,
-      days1_30,
-      days31_60,
-      days61_90,
-      above90,
-      total_payable: current + days1_30 + days31_60 + days61_90 + above90,
+      total_vendor_advances: this.round(
+        Array.from(balances.values()).reduce(
+          (total, item) => total + item.advance_balance,
+          0,
+        ),
+      ),
+      vendors_count: balances.size,
+      vendors: Array.from(balances.values()),
+    };
+  }
+
+  // ============================================
+  // AGEING REPORT
+  // ============================================
+
+  async getAgeingReport() {
+    const ageing = await this.getPayablesAgeing();
+
+    return {
+      ...ageing,
+      total_payable: ageing.total_outstanding,
     };
   }
 }

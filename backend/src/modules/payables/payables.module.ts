@@ -1,8 +1,10 @@
+
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { VendorPayment } from './entities/vendor-payment.entity';
 import { VendorPaymentAllocation } from './entities/vendor-payment-allocation.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+import { Vendor } from '../vendors/entities/vendor.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { PayablesService } from './payables.service';
 import { PayablesController } from './payables.controller';
@@ -15,6 +17,7 @@ import { CompanyModule } from '../company/company.module';
       VendorPayment,
       VendorPaymentAllocation,
       VendorBill,
+      Vendor,
       CashBankAccount,
     ]),
     AccountingModule,
