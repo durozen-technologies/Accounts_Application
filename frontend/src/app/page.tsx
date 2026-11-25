@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -15,6 +15,7 @@ import {
   Receipt,
   RefreshCw,
   Users,
+  Wallet,
 } from 'lucide-react';
 
 import Sidebar from '../components/Sidebar';
@@ -27,10 +28,24 @@ import { useFinancialYearStore } from '../store/financial-year.store';
 type DashboardSummary = Record<string, number | string>;
 type AgeingSummary = Record<string, number | string>;
 
-type DateFilter =
+type DashboardSection =
+  | 'summary'
+  | 'transactions'
+  | 'receivables'
+  | 'payables';
+
+type DateFilterPreset =
   | 'Today'
+  | 'This Week'
   | 'This Month'
-  | 'This Financial Year';
+  | 'Previous Month'
+  | 'This Financial Year'
+  | 'Custom Date Range';
+
+type DateRange = {
+  startDate: string;
+  endDate: string;
+};
 
 interface SelectedFinancialYear {
   id: string;
@@ -39,6 +54,29 @@ interface SelectedFinancialYear {
   end_date: string;
   status: 'ACTIVE' | 'CLOSED';
 }
+
+const allowedDashboardRoles = ['CEO', 'ACCOUNTANT'];
+
+const sectionErrorMessages: Record<DashboardSection, string> = {
+  summary: 'Financial summary could not be loaded. Please try again.',
+  transactions: 'Recent transactions could not be loaded. Please try again.',
+  receivables: 'Receivables ageing could not be loaded. Please try again.',
+  payables: 'Payables ageing could not be loaded. Please try again.',
+};
+
+const dateFilterOptions: DateFilterPreset[] = [
+  'Today',
+  'This Week',
+  'This Month',
+  'Previous Month',
+  'This Financial Year',
+  'Custom Date Range',
+];
+
+const INITIAL_FY_RANGE: DateRange = {
+  startDate: '2026-04-01',
+  endDate: '2027-03-31',
+};
 
 const initialSummary: DashboardSummary = {
   total_revenue: 0,
@@ -81,9 +119,7 @@ const ageingBuckets = [
   },
 ] as const;
 
-const allowedDashboardRoles = ['CEO', 'ACCOUNTANT'];
-
-function toLocalDateString(date: Date): string {
+function toISODate(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
@@ -91,51 +127,61 @@ function toLocalDateString(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-function getDateRange(
-  filter: DateFilter,
+function startOfLocalDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+function getFinancialYearRange(
   financialYear: SelectedFinancialYear,
-) {
-  const today = new Date();
-
-  const fyStart = financialYear.start_date.slice(0, 10);
-  const fyEnd = financialYear.end_date.slice(0, 10);
-
-  if (filter === 'Today') {
-    const todayString = toLocalDateString(today);
-
-    return {
-      startDate: todayString,
-      endDate: todayString,
-    };
-  }
-
-  if (filter === 'This Month') {
-    const monthStart = new Date(
-      today.getFullYear(),
-      today.getMonth(),
-      1,
-    );
-
-    const monthEnd = new Date(
-      today.getFullYear(),
-      today.getMonth() + 1,
-      0,
-    );
-
-    const monthStartString = toLocalDateString(monthStart);
-    const monthEndString = toLocalDateString(monthEnd);
-
-    return {
-      startDate:
-        monthStartString < fyStart ? fyStart : monthStartString,
-      endDate:
-        monthEndString > fyEnd ? fyEnd : monthEndString,
-    };
-  }
-
+): DateRange {
   return {
-    startDate: fyStart,
-    endDate: fyEnd,
+    startDate: financialYear.start_date.slice(0, 10),
+    endDate: financialYear.end_date.slice(0, 10),
+  };
+}
+
+function getPresetDateRange(
+  preset: Exclude<DateFilterPreset, 'Custom Date Range'>,
+  financialYear: SelectedFinancialYear,
+  date = new Date(),
+): DateRange {
+  const today = startOfLocalDay(date);
+  const fyRange = getFinancialYearRange(financialYear);
+
+  if (preset === 'This Financial Year') {
+    return fyRange;
+  }
+
+  let start: Date;
+  let end: Date;
+
+  if (preset === 'Today') {
+    start = today;
+    end = today;
+  } else if (preset === 'This Week') {
+    const day = today.getDay();
+    const mondayOffset = day === 0 ? -6 : 1 - day;
+
+    start = new Date(today);
+    start.setDate(today.getDate() + mondayOffset);
+
+    end = new Date(start);
+    end.setDate(start.getDate() + 6);
+  } else if (preset === 'This Month') {
+    start = new Date(today.getFullYear(), today.getMonth(), 1);
+    end = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+  } else {
+    start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+    end = new Date(today.getFullYear(), today.getMonth(), 0);
+  }
+
+  const startDate = toISODate(start);
+  const endDate = toISODate(end);
+
+  // Keep date filters within the selected financial year.
+  return {
+    startDate: startDate < fyRange.startDate ? fyRange.startDate : startDate,
+    endDate: endDate > fyRange.endDate ? fyRange.endDate : endDate,
   };
 }
 
@@ -151,9 +197,23 @@ export default function DashboardPage() {
   // Financial year state
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
-  );
+  ) as SelectedFinancialYear | null;
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<Record<DashboardSection, boolean>>({
+    summary: true,
+    transactions: true,
+    receivables: true,
+    payables: true,
+  });
+
+  const [errors, setErrors] = useState<
+    Record<DashboardSection, string | null>
+  >({
+    summary: null,
+    transactions: null,
+    receivables: null,
+    payables: null,
+  });
 
   const [summary, setSummary] =
     useState<DashboardSummary>(initialSummary);
@@ -162,8 +222,29 @@ export default function DashboardPage() {
   const [recAgeing, setRecAgeing] = useState<AgeingSummary>({});
   const [payAgeing, setPayAgeing] = useState<AgeingSummary>({});
 
-  const [dateFilter, setDateFilter] =
-    useState<DateFilter>('This Financial Year');
+  const [selectedFilter, setSelectedFilter] =
+    useState<DateFilterPreset>('This Financial Year');
+
+  const [customStartDate, setCustomStartDate] =
+    useState(INITIAL_FY_RANGE.startDate);
+
+  const [customEndDate, setCustomEndDate] =
+    useState(INITIAL_FY_RANGE.endDate);
+
+  const [customRangeError, setCustomRangeError] =
+    useState<string | null>(null);
+
+  const [appliedSummaryRange, setAppliedSummaryRange] =
+    useState<DateRange>(INITIAL_FY_RANGE);
+
+  const [appliedSummaryLabel, setAppliedSummaryLabel] =
+    useState('This Financial Year');
+
+  const appliedSummaryRangeRef = useRef<DateRange>(INITIAL_FY_RANGE);
+
+  useEffect(() => {
+    appliedSummaryRangeRef.current = appliedSummaryRange;
+  }, [appliedSummaryRange]);
 
   // Verify authentication whenever the dashboard loads.
   useEffect(() => {
@@ -176,129 +257,263 @@ export default function DashboardPage() {
       return;
     }
 
-    if (!user) {
-      router.replace('/login');
-      return;
-    }
-
-    if (!allowedDashboardRoles.includes(user.role)) {
+    if (!user || !allowedDashboardRoles.includes(user.role)) {
       router.replace('/login');
     }
   }, [user, isAuthChecked, isAuthLoading, router]);
 
-  // Load dashboard data for the selected financial year.
-  const loadData = useCallback(
-    async (
-      financialYear: SelectedFinancialYear,
-      filter: DateFilter,
+  // Common API request handler for individual dashboard sections.
+  const fetchSection = useCallback(
+    async <T,>(
+      section: DashboardSection,
+      request: () => Promise<{ data: { data: T } }>,
+      onSuccess: (data: T) => void,
     ) => {
-      setLoading(true);
+      setLoading((current) => ({
+        ...current,
+        [section]: true,
+      }));
 
-      const dateRange = getDateRange(filter, financialYear);
-
-      const financialYearParams = {
-        financialYearId: financialYear.id,
-      };
-
-      const summaryParams = {
-        ...financialYearParams,
-        ...dateRange,
-      };
+      setErrors((current) => ({
+        ...current,
+        [section]: null,
+      }));
 
       try {
-        const [sumRes, txRes, recRes, payRes] =
-          await Promise.allSettled([
-            api.get('/dashboard/summary', {
-              params: summaryParams,
-            }),
-
-            api.get('/dashboard/recent-transactions', {
-              params: financialYearParams,
-            }),
-
-            api.get('/dashboard/receivables-ageing', {
-              params: financialYearParams,
-            }),
-
-            api.get('/dashboard/payables-ageing', {
-              params: financialYearParams,
-            }),
-          ]);
-
-        if (sumRes.status === 'fulfilled') {
-          setSummary({
-            ...initialSummary,
-            ...(sumRes.value.data.data || {}),
-          });
-        } else {
-          console.error(
-            'Dashboard summary loading failed:',
-            sumRes.reason,
-          );
-        }
-
-        if (txRes.status === 'fulfilled') {
-          setRecentTx(txRes.value.data.data || []);
-        } else {
-          console.error(
-            'Recent transactions loading failed:',
-            txRes.reason,
-          );
-        }
-
-        if (recRes.status === 'fulfilled') {
-          setRecAgeing(recRes.value.data.data || {});
-        } else {
-          console.error(
-            'Receivables ageing loading failed:',
-            recRes.reason,
-          );
-        }
-
-        if (payRes.status === 'fulfilled') {
-          setPayAgeing(payRes.value.data.data || {});
-        } else {
-          console.error(
-            'Payables ageing loading failed:',
-            payRes.reason,
-          );
-        }
+        const response = await request();
+        onSuccess(response.data.data);
       } catch (error) {
-        console.error('Dashboard loading error:', error);
+        console.error(`${section} loading failed:`, error);
+
+        setErrors((current) => ({
+          ...current,
+          [section]: sectionErrorMessages[section],
+        }));
       } finally {
-        setLoading(false);
+        setLoading((current) => ({
+          ...current,
+          [section]: false,
+        }));
       }
     },
     [],
   );
 
-  // Load dashboard for both CEO and Accountant.
+  // Load financial summary for the selected date range and FY.
+  const loadSummary = useCallback(
+    (range = appliedSummaryRangeRef.current) => {
+      if (!selectedFinancialYear) return;
+
+      return fetchSection<DashboardSummary>(
+        'summary',
+        () =>
+          api.get('/dashboard/summary', {
+            params: {
+              financialYearId: selectedFinancialYear.id,
+              startDate: range.startDate,
+              endDate: range.endDate,
+            },
+          }),
+        (data) => {
+          setSummary({
+            ...initialSummary,
+            ...(data || {}),
+          });
+        },
+      );
+    },
+    [fetchSection, selectedFinancialYear],
+  );
+
+  // Load recent transactions for the selected FY.
+  const loadRecentTransactions = useCallback(() => {
+    if (!selectedFinancialYear) return;
+
+    return fetchSection<any[]>(
+      'transactions',
+      () =>
+        api.get('/dashboard/recent-transactions', {
+          params: {
+            financialYearId: selectedFinancialYear.id,
+          },
+        }),
+      (data) => setRecentTx(data || []),
+    );
+  }, [fetchSection, selectedFinancialYear]);
+
+  // Load customer receivables ageing for the selected FY.
+  const loadReceivablesAgeing = useCallback(() => {
+    if (!selectedFinancialYear) return;
+
+    return fetchSection<AgeingSummary>(
+      'receivables',
+      () =>
+        api.get('/dashboard/receivables-ageing', {
+          params: {
+            financialYearId: selectedFinancialYear.id,
+          },
+        }),
+      (data) => setRecAgeing(data || {}),
+    );
+  }, [fetchSection, selectedFinancialYear]);
+
+  // Load vendor payables ageing for the selected FY.
+  const loadPayablesAgeing = useCallback(() => {
+    if (!selectedFinancialYear) return;
+
+    return fetchSection<AgeingSummary>(
+      'payables',
+      () =>
+        api.get('/dashboard/payables-ageing', {
+          params: {
+            financialYearId: selectedFinancialYear.id,
+          },
+        }),
+      (data) => setPayAgeing(data || {}),
+    );
+  }, [fetchSection, selectedFinancialYear]);
+
+  // Refresh all dashboard sections.
+  const loadData = useCallback(() => {
+    if (!selectedFinancialYear) return;
+
+    void loadSummary();
+    void loadRecentTransactions();
+    void loadReceivablesAgeing();
+    void loadPayablesAgeing();
+  }, [
+    selectedFinancialYear,
+    loadSummary,
+    loadRecentTransactions,
+    loadReceivablesAgeing,
+    loadPayablesAgeing,
+  ]);
+
+  // Update summary date filter.
+  const applySummaryFilter = useCallback(
+    (preset: DateFilterPreset, range: DateRange, label = preset) => {
+      appliedSummaryRangeRef.current = range;
+
+      setAppliedSummaryRange(range);
+      setAppliedSummaryLabel(label);
+      setSelectedFilter(preset);
+      setCustomRangeError(null);
+
+      if (preset !== 'Custom Date Range') {
+        setCustomStartDate(range.startDate);
+        setCustomEndDate(range.endDate);
+      }
+
+      void loadSummary(range);
+    },
+    [loadSummary],
+  );
+
+  const handlePresetFilterSelect = useCallback(
+    (preset: Exclude<DateFilterPreset, 'Custom Date Range'>) => {
+      if (!selectedFinancialYear) return;
+
+      const range = getPresetDateRange(
+        preset,
+        selectedFinancialYear,
+      );
+
+      applySummaryFilter(preset, range);
+    },
+    [applySummaryFilter, selectedFinancialYear],
+  );
+
+  const handleApplyCustomRange = useCallback(() => {
+    if (!customStartDate || !customEndDate) {
+      setCustomRangeError('Please select both start and end dates.');
+      return;
+    }
+
+    if (customStartDate > customEndDate) {
+      setCustomRangeError('Start date cannot be after end date.');
+      return;
+    }
+
+    if (selectedFinancialYear) {
+      const fyRange = getFinancialYearRange(selectedFinancialYear);
+
+      if (
+        customStartDate < fyRange.startDate ||
+        customEndDate > fyRange.endDate
+      ) {
+        setCustomRangeError(
+          'Please select dates within the selected financial year.',
+        );
+        return;
+      }
+    }
+
+    applySummaryFilter(
+      'Custom Date Range',
+      {
+        startDate: customStartDate,
+        endDate: customEndDate,
+      },
+      'Custom Date Range',
+    );
+  }, [
+    applySummaryFilter,
+    customEndDate,
+    customStartDate,
+    selectedFinancialYear,
+  ]);
+
+  // Load data when authentication and financial year are ready.
   useEffect(() => {
     if (
       !isAuthChecked ||
       isAuthLoading ||
       !user ||
-      !allowedDashboardRoles.includes(user.role)
+      !allowedDashboardRoles.includes(user.role) ||
+      !selectedFinancialYear
     ) {
       return;
     }
 
-    if (!selectedFinancialYear) {
-      setLoading(true);
-      return;
-    }
+    const fyRange = getFinancialYearRange(selectedFinancialYear);
 
-    void loadData(
-      selectedFinancialYear as SelectedFinancialYear,
-      dateFilter,
+    appliedSummaryRangeRef.current = fyRange;
+    setAppliedSummaryRange(fyRange);
+    setAppliedSummaryLabel('This Financial Year');
+    setSelectedFilter('This Financial Year');
+    setCustomStartDate(fyRange.startDate);
+    setCustomEndDate(fyRange.endDate);
+
+    void fetchSection<DashboardSummary>(
+      'summary',
+      () =>
+        api.get('/dashboard/summary', {
+          params: {
+            financialYearId: selectedFinancialYear.id,
+            startDate: fyRange.startDate,
+            endDate: fyRange.endDate,
+          },
+        }),
+      (data) => {
+        setSummary({
+          ...initialSummary,
+          ...(data || {}),
+        });
+      },
     );
+
+    void loadRecentTransactions();
+    void loadReceivablesAgeing();
+    void loadPayablesAgeing();
   }, [
-    user,
     isAuthChecked,
     isAuthLoading,
+    user,
     selectedFinancialYear,
-    dateFilter,
-    loadData,
+    fetchSection,
+    loadRecentTransactions,
+    loadReceivablesAgeing,
+    loadPayablesAgeing,
   ]);
 
   const secondaryMetrics = [
@@ -326,6 +541,18 @@ export default function DashboardPage() {
       icon: CreditCard,
       color: 'text-[#2769d7] bg-[#e9f1ff]',
     },
+    {
+      label: 'Salary Payable',
+      value: summary.salary_payable,
+      icon: Wallet,
+      color: 'text-[#94600f] bg-[#fff4df]',
+    },
+    {
+      label: 'Net GST Position',
+      value: summary.net_gst_payable,
+      icon: Receipt,
+      color: 'text-[#28606a] bg-[#edf6f4]',
+    },
   ];
 
   const ageingCards = [
@@ -333,15 +560,23 @@ export default function DashboardPage() {
       title: 'Customer Receivables Ageing',
       href: '/receivables',
       values: recAgeing,
+      loading: loading.receivables,
+      error: errors.receivables,
+      retry: loadReceivablesAgeing,
     },
     {
       title: 'Vendor Payables Ageing',
       href: '/payables',
       values: payAgeing,
+      loading: loading.payables,
+      error: errors.payables,
+      retry: loadPayablesAgeing,
     },
   ];
 
-  // Never render the dashboard before authentication succeeds.
+  const isLoading = Object.values(loading).some(Boolean);
+
+  // Do not render the dashboard before authentication succeeds.
   if (
     !isAuthChecked ||
     isAuthLoading ||
@@ -369,67 +604,128 @@ export default function DashboardPage() {
         />
 
         <div className="mx-auto w-full max-w-7xl space-y-6 p-6">
-
           {/* Controls Bar */}
-          <section className="flex flex-col justify-between gap-4 rounded-xl border border-[#e8edf3] bg-white p-4 shadow-[0_1px_2px_rgba(220,225,232,0.35)] sm:flex-row sm:items-center">
-            <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                Reporting Entity
+          <section className="rounded-xl border border-[#e8edf3] bg-white p-4 shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                  Reporting Entity
+                </div>
+
+                <div className="text-sm font-bold text-[#17223a]">
+                  Durozen Technologies Pvt. Ltd.
+                </div>
+
+                <div className="mt-2 text-xs text-[#758195]">
+                  Financial summary date range:{' '}
+                  <span className="font-semibold text-[#17223a]">
+                    {appliedSummaryLabel} (
+                    {formatDate(appliedSummaryRange.startDate)} -{' '}
+                    {formatDate(appliedSummaryRange.endDate)})
+                  </span>
+                </div>
+
+                <div className="mt-2 text-xs text-[#758195]">
+                  Financial Year:{' '}
+                  <span className="font-semibold text-[#173e48]">
+                    {selectedFinancialYear?.name || 'Loading...'}
+                  </span>
+                </div>
               </div>
 
-              <div className="text-sm font-bold text-[#17223a]">
-                Durozen Technologies Pvt. Ltd.
+              <div className="flex flex-col gap-3 lg:items-end">
+                <div className="flex flex-wrap items-center gap-2">
+                  {dateFilterOptions.map((period) => (
+                    <button
+                      key={period}
+                      type="button"
+                      onClick={() => {
+                        if (period === 'Custom Date Range') {
+                          setSelectedFilter('Custom Date Range');
+                          setCustomRangeError(null);
+                          return;
+                        }
+
+                        handlePresetFilterSelect(period);
+                      }}
+                      disabled={!selectedFinancialYear}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                        selectedFilter === period
+                          ? 'bg-[#173e48] text-white shadow-xs'
+                          : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
+                      }`}
+                    >
+                      {period}
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    onClick={loadData}
+                    title="Refresh metrics"
+                    disabled={isLoading || !selectedFinancialYear}
+                    className="rounded-lg border border-[#e8edf3] p-1.5 text-[#758195] transition-colors hover:bg-[#f6f8fb] hover:text-[#17223a] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${
+                        isLoading ? 'animate-spin' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {selectedFilter === 'Custom Date Range' && (
+                  <div className="flex w-full flex-col gap-2 rounded-lg border border-[#e8edf3] bg-[#f6f8fb] p-3 lg:min-w-[420px]">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1 text-xs font-semibold text-[#758195]">
+                        Start date
+                        <input
+                          type="date"
+                          value={customStartDate}
+                          onChange={(event) => {
+                            setCustomStartDate(event.target.value);
+                            setCustomRangeError(null);
+                          }}
+                          className="rounded-md border border-[#e8edf3] bg-white px-3 py-2 text-sm font-normal text-[#17223a]"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-1 text-xs font-semibold text-[#758195]">
+                        End date
+                        <input
+                          type="date"
+                          value={customEndDate}
+                          onChange={(event) => {
+                            setCustomEndDate(event.target.value);
+                            setCustomRangeError(null);
+                          }}
+                          className="rounded-md border border-[#e8edf3] bg-white px-3 py-2 text-sm font-normal text-[#17223a]"
+                        />
+                      </label>
+                    </div>
+
+                    {customRangeError && (
+                      <p
+                        className="text-xs font-medium text-[#d75a67]"
+                        role="alert"
+                      >
+                        {customRangeError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={handleApplyCustomRange}
+                        disabled={loading.summary}
+                        className="rounded-md bg-[#173e48] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#214e58] disabled:opacity-60"
+                      >
+                        Apply custom range
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
-
-              <div className="mt-1 text-xs text-[#758195]">
-                Financial Year:{' '}
-                <span className="font-semibold text-[#173e48]">
-                  {selectedFinancialYear?.name || 'Loading...'}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {(
-                [
-                  'Today',
-                  'This Month',
-                  'This Financial Year',
-                ] as DateFilter[]
-              ).map((period) => (
-                <button
-                  key={period}
-                  onClick={() => setDateFilter(period)}
-                  disabled={!selectedFinancialYear}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                    dateFilter === period
-                      ? 'bg-[#173e48] text-white shadow-xs'
-                      : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
-                  }`}
-                >
-                  {period}
-                </button>
-              ))}
-
-              <button
-                onClick={() => {
-                  if (selectedFinancialYear) {
-                    void loadData(
-                      selectedFinancialYear as SelectedFinancialYear,
-                      dateFilter,
-                    );
-                  }
-                }}
-                disabled={loading || !selectedFinancialYear}
-                title="Refresh metrics"
-                className="rounded-lg border border-[#e8edf3] p-1.5 text-[#758195] transition-colors hover:bg-[#f6f8fb] hover:text-[#17223a] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-4 w-4 ${
-                    loading ? 'animate-spin' : ''
-                  }`}
-                />
-              </button>
             </div>
           </section>
 
@@ -438,6 +734,30 @@ export default function DashboardPage() {
             aria-label="Financial summary"
             className="grid grid-cols-1 overflow-hidden rounded-xl border border-[#42636b] bg-[#173e48] text-white shadow-sm sm:grid-cols-2 lg:grid-cols-4"
           >
+            {loading.summary && (
+              <div
+                className="col-span-full flex items-center gap-2 px-4 py-3 text-xs text-[#bfd1d1]"
+                role="status"
+              >
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Loading financial summary...
+              </div>
+            )}
+
+            {errors.summary && (
+              <div className="col-span-full flex flex-col gap-2 border-b border-[#42636b] px-4 py-3 text-xs text-[#feecef] sm:flex-row sm:items-center sm:justify-between">
+                <p role="alert">{errors.summary}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadSummary()}
+                  disabled={loading.summary}
+                  className="self-start rounded-md border border-[#bfd1d1]/40 px-3 py-1.5 font-semibold hover:bg-white/10 disabled:opacity-60 sm:self-auto"
+                >
+                  Retry summary
+                </button>
+              </div>
+            )}
+
             <div className="border-b border-[#42636b] p-4 sm:border-r sm:border-b-0 sm:p-5">
               <span className="block text-[11px] font-medium text-[#bfd1d1]">
                 Total Revenue
@@ -502,7 +822,7 @@ export default function DashboardPage() {
           </section>
 
           {/* Secondary KPI Cards */}
-          <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {secondaryMetrics.map(
               ({ label, value, icon: Icon, color }) => (
                 <div
@@ -574,43 +894,77 @@ export default function DashboardPage() {
 
           {/* Ageing Summary Cards */}
           <section className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {ageingCards.map(({ title, href, values }) => (
-              <div
-                key={title}
-                className="rounded-xl border border-[#e8edf3] bg-white p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)]"
-              >
-                <div className="mb-4 flex items-center justify-between border-b border-[#e8edf3] pb-3">
-                  <h2 className="text-sm font-bold text-[#17223a]">
-                    {title}
-                  </h2>
+            {ageingCards.map(
+              ({
+                title,
+                href,
+                values,
+                loading: isSectionLoading,
+                error,
+                retry,
+              }) => (
+                <div
+                  key={title}
+                  className="rounded-xl border border-[#e8edf3] bg-white p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)]"
+                >
+                  <div className="mb-4 flex items-center justify-between border-b border-[#e8edf3] pb-3">
+                    <h2 className="text-sm font-bold text-[#17223a]">
+                      {title}
+                    </h2>
 
-                  <Link
-                    href={href}
-                    className="flex items-center gap-1 text-xs font-semibold text-[#2769d7] hover:text-[#1d4ed8]"
-                  >
-                    View all
-                    <ExternalLink className="h-3 w-3" />
-                  </Link>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-                  {ageingBuckets.map(({ key, label, color }) => (
-                    <div
-                      key={key}
-                      className={`rounded-lg p-2.5 text-center ${color}`}
+                    <Link
+                      href={href}
+                      className="flex items-center gap-1 text-xs font-semibold text-[#2769d7] hover:text-[#1d4ed8]"
                     >
-                      <div className="text-[10px] font-bold">
-                        {label}
-                      </div>
+                      View all
+                      <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </div>
 
-                      <div className="mt-1 text-xs font-bold">
-                        {formatINR(values[key] || 0)}
-                      </div>
+                  {isSectionLoading && (
+                    <div
+                      className="mb-3 flex items-center gap-2 text-xs text-[#758195]"
+                      role="status"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      Loading ageing summary...
                     </div>
-                  ))}
+                  )}
+
+                  {error && (
+                    <div className="mb-3 flex flex-col gap-2 rounded-lg border border-[#d75a67]/20 bg-[#feecef] p-3 text-xs text-[#a63b48] sm:flex-row sm:items-center sm:justify-between">
+                      <p role="alert">{error}</p>
+
+                      <button
+                        type="button"
+                        onClick={() => void retry()}
+                        disabled={isSectionLoading}
+                        className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-white/60 disabled:opacity-60 sm:self-auto"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    {ageingBuckets.map(({ key, label, color }) => (
+                      <div
+                        key={key}
+                        className={`rounded-lg p-2.5 text-center ${color}`}
+                      >
+                        <div className="text-[10px] font-bold">
+                          {label}
+                        </div>
+
+                        <div className="mt-1 text-xs font-bold">
+                          {formatINR(values[key] || 0)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ),
+            )}
           </section>
 
           {/* Recent Journal Transactions */}
@@ -637,85 +991,123 @@ export default function DashboardPage() {
 
             {recentTx.length === 0 ? (
               <div className="p-8 text-center text-sm text-[#758195]">
-                {loading
-                  ? 'Loading transactions...'
-                  : 'No transactions recorded for this financial year.'}
+                {loading.transactions ? (
+                  <div
+                    className="flex items-center justify-center gap-2"
+                    role="status"
+                  >
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                    Loading transactions...
+                  </div>
+                ) : errors.transactions ? (
+                  <div className="flex flex-col items-center gap-3">
+                    <p role="alert">{errors.transactions}</p>
+
+                    <button
+                      type="button"
+                      onClick={() => void loadRecentTransactions()}
+                      disabled={loading.transactions}
+                      className="rounded-md border border-[#e8edf3] px-3 py-1.5 font-semibold text-[#2769d7] hover:bg-[#f6f8fb] disabled:opacity-60"
+                    >
+                      Retry transactions
+                    </button>
+                  </div>
+                ) : (
+                  'No transactions recorded for this financial year.'
+                )}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-[#e8edf3] bg-[#f6f8fb] text-[11px] font-semibold uppercase tracking-wider text-[#8993a5]">
-                    <tr>
-                      <th className="px-4 py-3">Date</th>
-                      <th className="px-4 py-3">Entry #</th>
-                      <th className="px-4 py-3">Type</th>
-                      <th className="px-4 py-3">Narration</th>
-                      <th className="px-4 py-3 text-right">Debits</th>
-                      <th className="px-4 py-3 text-right">Credits</th>
-                      <th className="px-4 py-3 text-center">Status</th>
-                    </tr>
-                  </thead>
+              <>
+                {errors.transactions && (
+                  <div className="flex flex-col gap-2 border-b border-[#e8edf3] bg-[#feecef] p-4 text-xs text-[#a63b48] sm:flex-row sm:items-center sm:justify-between">
+                    <p role="alert">{errors.transactions}</p>
 
-                  <tbody className="divide-y divide-[#e8edf3]">
-                    {recentTx.map((tx) => {
-                      const totalDebit = (tx.lines || []).reduce(
-                        (sum: number, line: any) =>
-                          sum + Number(line.debit || 0),
-                        0,
-                      );
+                    <button
+                      type="button"
+                      onClick={() => void loadRecentTransactions()}
+                      disabled={loading.transactions}
+                      className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-white/60 disabled:opacity-60 sm:self-auto"
+                    >
+                      Retry transactions
+                    </button>
+                  </div>
+                )}
 
-                      const totalCredit = (tx.lines || []).reduce(
-                        (sum: number, line: any) =>
-                          sum + Number(line.credit || 0),
-                        0,
-                      );
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[#e8edf3] bg-[#f6f8fb] text-[11px] font-semibold uppercase tracking-wider text-[#8993a5]">
+                      <tr>
+                        <th className="px-4 py-3">Date</th>
+                        <th className="px-4 py-3">Entry #</th>
+                        <th className="px-4 py-3">Type</th>
+                        <th className="px-4 py-3">Narration</th>
+                        <th className="px-4 py-3 text-right">Debits</th>
+                        <th className="px-4 py-3 text-right">Credits</th>
+                        <th className="px-4 py-3 text-center">Status</th>
+                      </tr>
+                    </thead>
 
-                      return (
-                        <tr
-                          key={tx.id}
-                          className="transition-colors hover:bg-[#edf6f4]/40"
-                        >
-                          <td className="whitespace-nowrap px-4 py-3 text-[#758195]">
-                            {formatDate(tx.posting_date)}
-                          </td>
+                    <tbody className="divide-y divide-[#e8edf3]">
+                      {recentTx.map((tx) => {
+                        const totalDebit = (tx.lines || []).reduce(
+                          (sum: number, line: any) =>
+                            sum + Number(line.debit || 0),
+                          0,
+                        );
 
-                          <td className="px-4 py-3 font-mono font-bold text-[#173e48]">
-                            {tx.entry_number}
-                          </td>
+                        const totalCredit = (tx.lines || []).reduce(
+                          (sum: number, line: any) =>
+                            sum + Number(line.credit || 0),
+                          0,
+                        );
 
-                          <td className="px-4 py-3 font-medium text-[#17223a]">
-                            {tx.source_type}
-                          </td>
+                        return (
+                          <tr
+                            key={tx.id}
+                            className="transition-colors hover:bg-[#edf6f4]/40"
+                          >
+                            <td className="whitespace-nowrap px-4 py-3 text-[#758195]">
+                              {formatDate(tx.posting_date)}
+                            </td>
 
-                          <td className="max-w-xs truncate px-4 py-3 text-[#17223a]">
-                            {tx.narration || '-'}
-                          </td>
+                            <td className="px-4 py-3 font-mono font-bold text-[#173e48]">
+                              {tx.entry_number}
+                            </td>
 
-                          <td className="px-4 py-3 text-right font-medium text-[#17223a]">
-                            {formatINR(totalDebit)}
-                          </td>
+                            <td className="px-4 py-3 font-medium text-[#17223a]">
+                              {tx.source_type}
+                            </td>
 
-                          <td className="px-4 py-3 text-right font-medium text-[#17223a]">
-                            {formatINR(totalCredit)}
-                          </td>
+                            <td className="max-w-xs truncate px-4 py-3 text-[#17223a]">
+                              {tx.narration || '-'}
+                            </td>
 
-                          <td className="px-4 py-3 text-center">
-                            <span
-                              className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${
-                                tx.status === 'POSTED'
-                                  ? 'border border-[#1b9e76]/20 bg-[#edf6f4] text-[#1b9e76]'
-                                  : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195]'
-                              }`}
-                            >
-                              {tx.status}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            <td className="px-4 py-3 text-right font-medium text-[#17223a]">
+                              {formatINR(totalDebit)}
+                            </td>
+
+                            <td className="px-4 py-3 text-right font-medium text-[#17223a]">
+                              {formatINR(totalCredit)}
+                            </td>
+
+                            <td className="px-4 py-3 text-center">
+                              <span
+                                className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                                  tx.status === 'POSTED'
+                                    ? 'border border-[#1b9e76]/20 bg-[#edf6f4] text-[#1b9e76]'
+                                    : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195]'
+                                }`}
+                              >
+                                {tx.status}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
         </div>

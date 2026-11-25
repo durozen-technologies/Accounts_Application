@@ -1,8 +1,15 @@
-import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import { Employee } from './entities/employee.entity';
 import { EmployeeStatus } from '../../shared/enums/employee-status.enum';
+import { EmployeeListResponse } from './dto/employee-list-response.dto';
+import { EmployeeDetailsResponse } from './dto/employee-details-response.dto';
 
 @Injectable()
 export class EmployeesService {
@@ -11,10 +18,22 @@ export class EmployeesService {
     private readonly employeeRepository: Repository<Employee>,
   ) {}
 
-  async findAll(): Promise<Employee[]> {
-    return this.employeeRepository.find({
+  async findAll(): Promise<EmployeeListResponse[]> {
+    const employees = await this.employeeRepository.find({
       order: { name: 'ASC' },
     });
+    return employees.map((employee) => ({
+      id: employee.id,
+      employee_code: employee.employee_code,
+      name: employee.name,
+      department: employee.department,
+      designation: employee.designation,
+      joining_date: employee.joining_date,
+      status: employee.status,
+      basic_salary: employee.basic_salary,
+      hra: employee.hra,
+      allowances: employee.allowances,
+    }));
   }
 
   async findActive(): Promise<Employee[]> {
@@ -30,6 +49,22 @@ export class EmployeesService {
     return employee;
   }
 
+  async findDetailsById(id: string): Promise<EmployeeDetailsResponse> {
+    const employee = await this.findById(id);
+    return {
+      id: employee.id,
+      employee_code: employee.employee_code,
+      name: employee.name,
+      department: employee.department,
+      designation: employee.designation,
+      joining_date: employee.joining_date,
+      status: employee.status,
+      basic_salary: employee.basic_salary,
+      hra: employee.hra,
+      allowances: employee.allowances,
+    };
+  }
+
   async create(data: Partial<Employee>): Promise<Employee> {
     if (!data.employee_code) {
       const count = await this.employeeRepository.count();
@@ -41,12 +76,56 @@ export class EmployeesService {
     if (existing) throw new ConflictException('Employee code already exists');
 
     const emp = this.employeeRepository.create(data);
-    return this.employeeRepository.save(emp);
+    try {
+      return await this.employeeRepository.save(emp);
+    } catch (error) {
+      if (
+        error instanceof QueryFailedError &&
+        'code' in error.driverError &&
+        error.driverError.code === '23505'
+      ) {
+        throw new ConflictException('Employee code already exists');
+      }
+      throw error;
+    }
   }
 
   async update(id: string, data: Partial<Employee>): Promise<Employee> {
     const emp = await this.findById(id);
-    Object.assign(emp, data);
-    return this.employeeRepository.save(emp);
+    const updatePatch: Partial<Employee> = Object.fromEntries(
+      Object.entries(data).filter(([, value]) => value !== undefined),
+    );
+
+    if (Object.keys(updatePatch).length === 0) {
+      throw new BadRequestException(
+        'At least one employee field must be provided',
+      );
+    }
+
+    if (
+      updatePatch.employee_code !== undefined &&
+      updatePatch.employee_code !== emp.employee_code
+    ) {
+      const existing = await this.employeeRepository.findOne({
+        where: { employee_code: updatePatch.employee_code },
+      });
+      if (existing && existing.id !== emp.id) {
+        throw new ConflictException('Employee code already exists');
+      }
+    }
+
+    Object.assign(emp, updatePatch);
+    try {
+      return await this.employeeRepository.save(emp);
+    } catch (error) {
+      if (
+        error instanceof QueryFailedError &&
+        'code' in error.driverError &&
+        error.driverError.code === '23505'
+      ) {
+        throw new ConflictException('Employee code already exists');
+      }
+      throw error;
+    }
   }
 }

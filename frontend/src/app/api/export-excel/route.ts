@@ -1,0 +1,537 @@
+/**
+ * POST /api/export-excel
+ * Server-side route: accepts JSON report data and streams back a .xlsx file.
+ * ExcelJS runs here (Node.js environment) — no browser polyfill required.
+ */
+import { NextRequest, NextResponse } from 'next/server';
+import ExcelJS from 'exceljs';
+
+// ---------------------------------------------------------------------------
+// Colour palette (matches the UI theme)
+// ---------------------------------------------------------------------------
+const C = {
+  headerBg: '173E48',
+  headerFg: 'FFFFFF',
+  accentGreen: 'EDF6F4',
+  accentGreenFg: '1B9E76',
+  accentRed: 'FEECEF',
+  accentRedFg: 'D75A67',
+  neutralBg: 'F6F8FB',
+  netResultBg: '173E48',
+  netResultFg: '85E3C8',
+  titleText: '17223A',
+  subtitleText: '758195',
+  sectionBg: '173E48',
+  rowFg: '17223A',
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function solidFill(hex: string): ExcelJS.Fill {
+  return { type: 'pattern', pattern: 'solid', fgColor: { argb: `FF${hex}` } };
+}
+
+function fontStyle(
+  opts: { bold?: boolean; size?: number; color?: string; italic?: boolean } = {},
+): Partial<ExcelJS.Font> {
+  return {
+    name: 'Calibri',
+    bold: opts.bold ?? false,
+    italic: opts.italic ?? false,
+    size: opts.size ?? 10,
+    color: { argb: `FF${opts.color ?? C.rowFg}` },
+  };
+}
+
+function addBlankRow(ws: ExcelJS.Worksheet, height = 6) {
+  ws.addRow([]).height = height;
+}
+
+function addTitle(ws: ExcelJS.Worksheet, company: string, report: string, period: string, cols: number) {
+  const safeCols = Math.max(1, cols);
+  const centerMergedRow = (
+    row: ExcelJS.Row,
+    font: Partial<ExcelJS.Font>,
+    height: number,
+  ) => {
+    row.height = height;
+    if (safeCols > 1) {
+      try {
+        ws.unMergeCells(row.number, 1, row.number, safeCols);
+      } catch {
+        // ignore if not merged
+      }
+      ws.mergeCells(row.number, 1, row.number, safeCols);
+    }
+
+    const master = row.getCell(1);
+    master.font = font;
+    master.alignment = { horizontal: 'center', vertical: 'middle' };
+    (row as any).alignment = { horizontal: 'center', vertical: 'middle' };
+
+    for (let col = 1; col <= safeCols; col++) {
+      const cell = row.getCell(col);
+      if (col === 1) cell.font = font;
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    }
+  };
+
+  const r1 = ws.addRow([company]);
+  centerMergedRow(r1, fontStyle({ bold: true, size: 14, color: C.titleText }), 24);
+
+  const r2 = ws.addRow([report]);
+  centerMergedRow(r2, fontStyle({ bold: true, size: 11, color: C.sectionBg }), 20);
+
+  const r3 = ws.addRow([period]);
+  centerMergedRow(r3, fontStyle({ italic: true, size: 9, color: C.subtitleText }), 18);
+
+  addBlankRow(ws, 8);
+}
+
+function addSectionBar(ws: ExcelJS.Worksheet, label: string, cols: number) {
+  const row = ws.addRow([label]);
+  row.height = 18;
+  ws.mergeCells(row.number, 1, row.number, cols);
+  const cell = row.getCell(1);
+  cell.fill = solidFill(C.sectionBg);
+  cell.font = fontStyle({ bold: true, color: C.headerFg });
+  cell.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+}
+
+function addColHeaders(ws: ExcelJS.Worksheet, labels: string[]) {
+  const row = ws.addRow(labels);
+  row.height = 22;
+  row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+    const label = String(labels[colNumber - 1] ?? '');
+    const isMoney = /₹|amount|debit|credit|tax|balance|total/i.test(label);
+    cell.fill = solidFill(C.headerBg);
+    cell.font = fontStyle({ bold: true, color: C.headerFg });
+    cell.alignment = { horizontal: isMoney ? 'right' : 'left', vertical: 'middle', wrapText: true };
+  });
+}
+
+function moneyFmt(cell: ExcelJS.Cell, val: unknown) {
+  cell.value = Number.isFinite(Number(val)) ? Number(val) : 0;
+  cell.numFmt = '???#,##0.00;[Red]-???#,##0.00';
+  cell.alignment = { horizontal: 'right', vertical: 'middle' };
+}
+
+function addDataRow(
+  ws: ExcelJS.Worksheet,
+  cols: unknown[],
+  moneyCols: number[],  // 1-based
+  style?: { bold?: boolean; bgHex?: string; fgHex?: string; size?: number },
+) {
+  const row = ws.addRow(cols);
+  row.height = 18;
+  moneyCols.forEach((c) => moneyFmt(row.getCell(c), row.getCell(c).value));
+  if (style) {
+    row.eachCell({ includeEmpty: false }, (cell, cn) => {
+      if (style.bgHex) cell.fill = solidFill(style.bgHex);
+      cell.font = fontStyle({ bold: style.bold, size: style.size, color: style.fgHex });
+      if (!moneyCols.includes(cn)) {
+        cell.alignment = { horizontal: 'left', vertical: 'middle' };
+      }
+    });
+  }
+  return row;
+}
+
+function addNetRow(ws: ExcelJS.Worksheet, label: string, value: unknown, cols: number, moneyCol: number) {
+  const row = ws.addRow([label, ...Array(cols - 1).fill(null)]);
+  row.height = 22;
+  for (let c = 1; c <= cols; c++) {
+    const cell = row.getCell(c);
+    cell.fill = solidFill(C.netResultBg);
+    cell.font = fontStyle({ bold: true, size: 11, color: C.netResultFg });
+    cell.alignment = { horizontal: c === moneyCol ? 'right' : 'left', vertical: 'middle' };
+  }
+  moneyFmt(row.getCell(moneyCol), value);
+  row.getCell(moneyCol).font = fontStyle({ bold: true, size: 12, color: C.netResultFg });
+}
+
+function addFooter(ws: ExcelJS.Worksheet) {
+  addBlankRow(ws, 8);
+  const row = ws.addRow(['Generated at (UTC):', new Date().toISOString()]);
+  row.eachCell((c) => { c.font = fontStyle({ size: 8, color: C.subtitleText }); });
+}
+
+// ---------------------------------------------------------------------------
+// Sheet builders
+// ---------------------------------------------------------------------------
+
+function buildPnl(wb: ExcelJS.Workbook, pnl: any, startDate: string, endDate: string) {
+  const ws = wb.addWorksheet('Profit & Loss');
+  ws.columns = [{ width: 12 }, { width: 52 }, { width: 22 }];
+
+  const sd = pnl.period?.startDate ?? startDate;
+  const ed = pnl.period?.endDate ?? endDate;
+  const period = sd && ed
+    ? `For the period: ${sd} to ${ed}  |  Amounts in INR (₹)`
+    : 'All available dates  |  Amounts in INR (₹)';
+
+  addTitle(ws, 'Durozen Technologies Pvt. Ltd.', 'Statement of Profit and Loss', period, 3);
+
+  // Income
+  addSectionBar(ws, 'REVENUE / OPERATING INCOME', 3);
+  addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
+  for (const acc of (pnl.income?.accounts ?? []) as any[]) {
+    addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
+  }
+  addDataRow(ws, ['', 'Total Income  (A)', pnl.income?.total_income], [3], {
+    bold: true, bgHex: C.accentGreen, fgHex: C.accentGreenFg,
+  });
+
+  addBlankRow(ws);
+
+  // Expenses
+  addSectionBar(ws, 'OPERATING EXPENSES', 3);
+  addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
+  for (const acc of (pnl.expenses?.accounts ?? []) as any[]) {
+    addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
+  }
+  addDataRow(ws, ['', 'Total Expenses  (B)', pnl.expenses?.total_expense], [3], {
+    bold: true, bgHex: C.accentRed, fgHex: C.accentRedFg,
+  });
+
+  addBlankRow(ws);
+
+  addNetRow(ws, 'Net Profit / (Loss) for the Period  (A − B)', pnl.net_profit, 3, 3);
+  ws.getColumn(3).alignment = { horizontal: 'right', vertical: 'middle' };
+  addFooter(ws);
+}
+
+function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
+  const ws = wb.addWorksheet('Balance Sheet');
+  ws.columns = [{ width: 12 }, { width: 52 }, { width: 22 }];
+
+  const period = bs.as_of_date
+    ? `As of ${bs.as_of_date}  |  Double-entry reconciled  |  Amounts in INR (₹)`
+    : 'As of latest available date  |  Amounts in INR (₹)';
+
+  addTitle(ws, 'Durozen Technologies Pvt. Ltd.', 'Balance Sheet', period, 3);
+
+  // Assets
+  addSectionBar(ws, 'I. ASSETS', 3);
+  addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
+  for (const acc of (bs.assets?.accounts ?? []) as any[]) {
+    addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
+  }
+  addDataRow(ws, ['', 'Total Assets', bs.assets?.total_assets], [3], {
+    bold: true, bgHex: C.accentGreen, fgHex: C.accentGreenFg,
+  });
+
+  addBlankRow(ws);
+
+  // Liabilities
+  addSectionBar(ws, 'II. LIABILITIES', 3);
+  addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
+  for (const acc of (bs.liabilities?.accounts ?? []) as any[]) {
+    addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
+  }
+
+  addBlankRow(ws);
+
+  // Equity
+  addSectionBar(ws, 'III. EQUITY', 3);
+  addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
+  for (const acc of (bs.equity?.accounts ?? []) as any[]) {
+    addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
+  }
+  addDataRow(ws, ['', 'Current Year Earnings (P&L)', bs.equity?.current_year_earnings], [3], {
+    bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg,
+  });
+
+  addBlankRow(ws);
+
+  addNetRow(ws, 'Total Liabilities & Equity', bs.total_liabilities_and_equity, 3, 3);
+
+  addBlankRow(ws, 8);
+
+  // Accounting equation
+  const isBalanced = bs.is_balanced === true;
+  const banner = ws.addRow([
+    isBalanced
+      ? '✔  Accounting Equation Verified: Assets = Liabilities + Equity'
+      : '✘  Warning: Balance Sheet is NOT balanced',
+  ]);
+  ws.mergeCells(banner.number, 1, banner.number, 3);
+  banner.height = 18;
+  banner.getCell(1).font = fontStyle({
+    bold: true,
+    size: 10,
+    color: isBalanced ? C.accentGreenFg : C.accentRedFg,
+  });
+
+  ws.getColumn(3).alignment = { horizontal: 'right', vertical: 'middle' };
+  addFooter(ws);
+}
+
+function buildCashFlow(wb: ExcelJS.Workbook, cf: any, startDate: string, endDate: string) {
+  const ws = wb.addWorksheet('Cash Flow');
+  ws.columns = [{ width: 65 }, { width: 22 }];
+
+  const period = startDate && endDate
+    ? `For the period: ${startDate} to ${endDate}  |  Amounts in INR (₹)`
+    : 'All available dates  |  Amounts in INR (₹)';
+
+  addTitle(ws, 'Durozen Technologies Pvt. Ltd.', 'Cash Flow Statement', period, 2);
+
+  const addCfSection = (sectionLabel: string, lineLabel: string, value: unknown) => {
+    addSectionBar(ws, sectionLabel, 2);
+    addDataRow(ws, [lineLabel, value], [2], {
+      bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg,
+    });
+    addBlankRow(ws);
+  };
+
+  addCfSection('OPERATING ACTIVITIES', 'Net Cash from Operating Activities', cf.operating_activities?.net_cash_from_operations);
+  addCfSection('INVESTING ACTIVITIES', 'Net Cash from Investing Activities', cf.investing_activities?.net_cash_from_investing);
+  addCfSection('FINANCING ACTIVITIES', 'Net Cash from Financing Activities', cf.financing_activities?.net_cash_from_financing);
+  addNetRow(ws, 'Net Change in Cash & Cash Equivalents', cf.net_change_in_cash, 2, 2);
+  ws.getColumn(2).alignment = { horizontal: 'right', vertical: 'middle' };
+  addFooter(ws);
+}
+
+const asText = (v: unknown) => (v == null ? '' : String(v));
+const asDateText = (v: unknown) => {
+  const s = asText(v);
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : s;
+};
+const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+function buildSimpleTable(
+  wb: ExcelJS.Workbook,
+  sheetName: string,
+  title: string,
+  period: string,
+  headers: string[],
+  widths: number[],
+  rows: unknown[][],
+  moneyCols: number[],
+  totalsRow?: unknown[],
+) {
+  const ws = wb.addWorksheet(sheetName);
+  ws.columns = widths.map((w) => ({ width: w }));
+  addTitle(ws, 'Durozen Technologies Pvt. Ltd.', title, period, headers.length);
+  addColHeaders(ws, headers);
+  for (const row of rows) addDataRow(ws, row, moneyCols);
+  if (totalsRow) addDataRow(ws, totalsRow, moneyCols, { bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg });
+  addFooter(ws);
+}
+
+function buildTrialBalance(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const period = filters.asOfDate ? `As of ${filters.asOfDate}  |  Amounts in INR (₹)` : `As of ${data.as_of_date || 'latest'}  |  Amounts in INR (₹)`;
+  const rows = (data.accounts || []).map((a: any) => [a.code, a.name, a.account_type, num(a.debit), num(a.credit)]);
+  buildSimpleTable(wb, 'Trial Balance', 'Trial Balance', period, ['Code', 'Account Name', 'Type', 'Debit (₹)', 'Credit (₹)'], [12, 40, 18, 18, 18], rows, [4, 5], ['TOTAL', '', '', num(data.total_debit), num(data.total_credit)]);
+  const ws = wb.getWorksheet('Trial Balance');
+  if (ws) {
+    const r = ws.addRow([`Balanced: ${data.is_balanced ? 'Yes' : 'No'}`]);
+    ws.mergeCells(r.number, 1, r.number, 5);
+  }
+}
+
+function buildCustomerLedger(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const customer = data.customer || {};
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const rows = (data.ledger || []).map((r: any) => [asDateText(r.date), asText(r.type), asText(r.ref_number), asText(r.description), num(r.debit), num(r.credit), num(r.running_balance), asText(r.status)]);
+  buildSimpleTable(wb, 'Customer Ledger', `Customer Ledger - ${asText(customer.name)}`, period, ['Date', 'Type', 'Reference', 'Description', 'Debit (₹)', 'Credit (₹)', 'Running Balance (₹)', 'Status'], [14, 12, 18, 36, 16, 16, 18, 14], rows, [5, 6, 7]);
+  const ws = wb.getWorksheet('Customer Ledger');
+  if (ws) {
+    addBlankRow(ws, 6);
+    addSectionBar(ws, 'SUMMARY', 8);
+    addDataRow(ws, ['Opening Balance', num(data.summary?.opening_balance), '', '', '', '', '', ''], [2]);
+    addDataRow(ws, ['Total Invoiced', num(data.summary?.total_invoiced), '', '', '', '', '', ''], [2]);
+    addDataRow(ws, ['Total Paid', num(data.summary?.total_paid), '', '', '', '', '', ''], [2]);
+    addDataRow(ws, ['Outstanding Balance', num(data.summary?.outstanding_balance), '', '', '', '', '', ''], [2], { bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg });
+  }
+}
+
+function buildAgeing(wb: ExcelJS.Workbook, data: any, title: string, totalKey: string) {
+  const rows = [
+    ['Current', num(data.current)],
+    ['1-30 Days', num(data.days1_30)],
+    ['31-60 Days', num(data.days31_60)],
+    ['61-90 Days', num(data.days61_90)],
+    ['Above 90 Days', num(data.above90)],
+  ];
+  buildSimpleTable(wb, title.slice(0, 31), title, 'As of current API snapshot  |  Amounts in INR (₹)', ['Bucket', 'Amount (₹)'], [30, 22], rows, [2], ['Total', num(data[totalKey])]);
+}
+
+function buildExpenseReport(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const rows = (data.rows || []).map((r: any) => [asText(r.expense_number), asDateText(r.expense_date), asText(r.category?.name), asText(r.vendor?.name), asText(r.description), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), asText(r.payment_mode), asText(r.status)]);
+  const totals = [
+    'TOTAL', '', '', '', '',
+    rows.reduce((s: number, r: unknown[]) => s + num(r[5]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[6]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[7]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[8]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[9]), 0),
+    '', '',
+  ];
+  buildSimpleTable(wb, 'Expense Report', 'Expense Report', period, ['Expense No', 'Date', 'Category', 'Vendor', 'Description', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)', 'Mode', 'Status'], [16, 14, 18, 18, 30, 14, 12, 12, 12, 14, 12, 12], rows, [6, 7, 8, 9, 10], totals);
+}
+
+function buildGstReport(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const g1 = data.gstr1 || {};
+  const g3 = data.gstr3b || {};
+  const invRows = [...(g1.b2b_invoices || []).map((i: any) => ['B2B', ...invoiceGstRow(i)]), ...(g1.b2c_invoices || []).map((i: any) => ['B2C', ...invoiceGstRow(i)])];
+  buildSimpleTable(wb, 'GST Report', 'GST Report (GSTR-1 / GSTR-3B)', period, ['Type', 'Invoice No', 'Date', 'Customer', 'GSTIN', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)'], [8, 18, 14, 22, 18, 14, 12, 12, 12, 14], invRows, [6, 7, 8, 9, 10]);
+  const ws = wb.getWorksheet('GST Report');
+  if (ws) {
+    addBlankRow(ws);
+    addSectionBar(ws, 'GSTR-3B SUMMARY', 10);
+    addColHeaders(ws, ['Section', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)', '', '', '', '']);
+    addDataRow(ws, ['Output Tax', num(g3.output_tax?.taxable_value), num(g3.output_tax?.cgst), num(g3.output_tax?.sgst), num(g3.output_tax?.igst), num(g3.output_tax?.total_output_tax), '', '', '', ''], [2,3,4,5,6]);
+    addDataRow(ws, ['Eligible ITC', num(g3.eligible_itc?.taxable_value), num(g3.eligible_itc?.cgst), num(g3.eligible_itc?.sgst), num(g3.eligible_itc?.igst), num(g3.eligible_itc?.total_itc), '', '', '', ''], [2,3,4,5,6]);
+    addDataRow(ws, ['Net Payable', '', num(g3.net_tax_position?.cgst_payable), num(g3.net_tax_position?.sgst_payable), num(g3.net_tax_position?.igst_payable), num(g3.net_tax_position?.total_net_payable), '', '', '', ''], [3,4,5,6], { bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg });
+  }
+}
+
+function invoiceGstRow(i: any) {
+  return [asText(i.invoice_number), asDateText(i.invoice_date), asText(i.customer_name), asText(i.customer_gstin), num(i.taxable_value), num(i.cgst), num(i.sgst), num(i.igst), num(i.total_value)];
+}
+
+function buildCashBankBook(wb: ExcelJS.Workbook, data: any, filters: any, title: string) {
+  const account = data.account || {};
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const rows = (data.transactions || []).map((t: any) => [asDateText(t.transaction_date), asText(t.transaction_type), asText(t.reference_type), asText(t.reference_id), asText(t.description), num(t.amount), num(t.running_balance)]);
+  buildSimpleTable(wb, title.slice(0, 31), `${title} - ${asText(account.account_name)}`, period, ['Date', 'Type', 'Reference Type', 'Reference ID', 'Description', 'Amount (₹)', 'Running Balance (₹)'], [14, 16, 16, 20, 34, 16, 18], rows, [6, 7]);
+}
+
+function buildSalesRegister(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const rows = (data.rows || []).map((r: any) => [asText(r.invoice_number), asDateText(r.invoice_date), asText(r.customer?.name), asText(r.customer?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
+  const totals = [
+    'TOTAL', '', '', '', '',
+    rows.reduce((s: number, r: unknown[]) => s + num(r[5]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[6]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[7]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[8]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[9]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[10]), 0),
+  ];
+  buildSimpleTable(wb, 'Sales Register', 'Sales Register', period, ['Invoice No', 'Date', 'Customer', 'GSTIN', 'Status', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)', 'Balance (₹)'], [18, 14, 22, 18, 14, 14, 12, 12, 12, 14, 14], rows, [6,7,8,9,10,11], totals);
+}
+
+function buildPurchaseRegister(wb: ExcelJS.Workbook, data: any, filters: any) {
+  const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
+  const rows = (data.rows || []).map((r: any) => [asText(r.bill_number), asText(r.vendor_bill_number), asDateText(r.bill_date), asText(r.vendor?.name), asText(r.vendor?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount)+num(r.sgst_amount)+num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
+  const totals = [
+    'TOTAL', '', '', '', '', '',
+    rows.reduce((s: number, r: unknown[]) => s + num(r[6]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[7]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[8]), 0),
+    rows.reduce((s: number, r: unknown[]) => s + num(r[9]), 0),
+  ];
+  buildSimpleTable(wb, 'Purchase Register', 'Purchase Register', period, ['Bill No', 'Vendor Bill No', 'Date', 'Vendor', 'GSTIN', 'Status', 'Taxable (₹)', 'Input GST (₹)', 'Total (₹)', 'Balance (₹)'], [18, 18, 14, 22, 18, 14, 14, 14, 14, 14], rows, [7,8,9,10], totals);
+}
+
+// ---------------------------------------------------------------------------
+// Safe filename helper
+// ---------------------------------------------------------------------------
+function safe(s: string) {
+  return s.replace(/[/\\?%*:|"<>]/g, '-').replace(/\s+/g, '_');
+}
+
+// ---------------------------------------------------------------------------
+// Route handler
+// ---------------------------------------------------------------------------
+export async function POST(req: NextRequest) {
+  let body: { report: string; data: any; filters: Record<string, any> };
+
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+
+  const { report, data, filters = {} } = body;
+  if (!data || typeof data !== 'object') {
+    return NextResponse.json({ error: 'No report data provided.' }, { status: 400 });
+  }
+
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Durozen Technologies – Accounts Software';
+  wb.created = new Date();
+  wb.modified = new Date();
+
+  const today = new Date().toISOString().slice(0, 10);
+  let periodSlug = 'report';
+  const nameMap: Record<string, string> = {
+    PNL: 'Profit-and-Loss',
+    BALANCE_SHEET: 'Balance-Sheet',
+    CASH_FLOW: 'Cash-Flow',
+    TRIAL_BALANCE: 'Trial-Balance',
+    CUSTOMER_LEDGER: 'Customer-Ledger',
+    RECEIVABLES_AGEING: 'Receivables-Ageing',
+    PAYABLES_AGEING: 'Payables-Ageing',
+    EXPENSE_REPORT: 'Expense-Report',
+    GST_REPORT: 'GST-Report',
+    CASH_BOOK: 'Cash-Book',
+    BANK_BOOK: 'Bank-Book',
+    SALES_REGISTER: 'Sales-Register',
+    PURCHASE_REGISTER: 'Purchase-Register',
+  };
+
+  if (report === 'PNL') {
+    buildPnl(wb, data, asText(filters.startDate), asText(filters.endDate));
+    const sd = data.period?.startDate ?? asText(filters.startDate);
+    const ed = data.period?.endDate ?? asText(filters.endDate);
+    periodSlug = sd && ed ? `${sd}_to_${ed}` : 'all-dates';
+  } else if (report === 'BALANCE_SHEET') {
+    buildBalanceSheet(wb, data);
+    periodSlug = data.as_of_date ?? asText(filters.asOfDate) ?? 'latest';
+  } else if (report === 'CASH_FLOW') {
+    buildCashFlow(wb, data, asText(filters.startDate), asText(filters.endDate));
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
+  } else if (report === 'TRIAL_BALANCE') {
+    buildTrialBalance(wb, data, filters);
+    periodSlug = asText(filters.asOfDate || data.as_of_date || 'latest');
+  } else if (report === 'CUSTOMER_LEDGER') {
+    buildCustomerLedger(wb, data, filters);
+    periodSlug = asText(filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today);
+  } else if (report === 'RECEIVABLES_AGEING') {
+    buildAgeing(wb, data, 'Receivables Ageing', 'total_outstanding');
+    periodSlug = today;
+  } else if (report === 'PAYABLES_AGEING') {
+    buildAgeing(wb, data, 'Payables Ageing', 'total_payable');
+    periodSlug = today;
+  } else if (report === 'EXPENSE_REPORT') {
+    buildExpenseReport(wb, data, filters);
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
+  } else if (report === 'GST_REPORT') {
+    buildGstReport(wb, data, filters);
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
+  } else if (report === 'CASH_BOOK') {
+    buildCashBankBook(wb, data, filters, 'Cash Book');
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today;
+  } else if (report === 'BANK_BOOK') {
+    buildCashBankBook(wb, data, filters, 'Bank Book');
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today;
+  } else if (report === 'SALES_REGISTER') {
+    buildSalesRegister(wb, data, filters);
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
+  } else if (report === 'PURCHASE_REGISTER') {
+    buildPurchaseRegister(wb, data, filters);
+    periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
+  } else {
+    return NextResponse.json({ error: 'Unknown report type.' }, { status: 400 });
+  }
+
+  const filename = safe(`${nameMap[report] || 'Report'}_${periodSlug}_${today}.xlsx`);
+  const buffer = await wb.xlsx.writeBuffer();
+
+  return new NextResponse(buffer, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Length': String(buffer.byteLength),
+    },
+  });
+}
