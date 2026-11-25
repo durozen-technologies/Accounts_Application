@@ -5,11 +5,15 @@ import {
   Calendar,
   Clock,
   ClipboardList,
+  ChevronDown,
 } from 'lucide-react';
 
 import Link from 'next/link';
+import { useEffect } from 'react';
 
 import { useAuthStore } from '../store/auth.store';
+import { useFinancialYearStore } from '../store/financial-year.store';
+
 import NotificationBell from './notifications/NotificationBell';
 
 export default function Header({
@@ -22,6 +26,21 @@ export default function Header({
   subtitle?: string;
 }) {
   const { user } = useAuthStore();
+
+  const {
+    financialYears,
+    selectedFinancialYear,
+    isLoading,
+    fetchFinancialYears,
+    selectFinancialYear,
+  } = useFinancialYearStore();
+
+  // Load financial years when the header mounts
+  useEffect(() => {
+    if (financialYears.length === 0) {
+      fetchFinancialYears();
+    }
+  }, [financialYears.length, fetchFinancialYears]);
 
   return (
     <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/90 pl-14 pr-3 py-2 backdrop-blur-md sm:gap-3 sm:pl-14 sm:pr-4 md:px-6">
@@ -48,15 +67,31 @@ export default function Header({
       {/* Header Actions */}
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
 
-        {/* Financial Year Badge */}
-        <div className="hidden items-center gap-1.5 rounded-full border border-[#c8ddfb] bg-[#edf6f4] px-2 py-1 text-[10px] font-semibold text-[#173e48] sm:flex sm:px-3 sm:text-xs">
-          <Calendar className="h-3.5 w-3.5 shrink-0 text-[#173e48]" />
+        {/* Financial Year Selector */}
+        <div className="relative hidden items-center sm:flex">
+          <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#173e48]" />
 
-          <span className="whitespace-nowrap">
-            FY 2026-27
-          </span>
+          <select
+            value={selectedFinancialYear?.id || ''}
+            onChange={(e) => selectFinancialYear(e.target.value)}
+            disabled={isLoading || financialYears.length === 0}
+            aria-label="Select financial year"
+            className="h-8 max-w-[150px] appearance-none rounded-full border border-[#c8ddfb] bg-[#edf6f4] py-1 pl-8 pr-7 text-[10px] font-semibold text-[#173e48] outline-none transition hover:border-[#173e48] focus:ring-2 focus:ring-[#c8ddfb] disabled:cursor-not-allowed disabled:opacity-60 sm:max-w-[165px] sm:text-xs"
+          >
+            {financialYears.length === 0 && (
+              <option value="">
+                {isLoading ? 'Loading...' : 'No financial year'}
+              </option>
+            )}
 
-          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#1b9e76]" />
+            {financialYears.map((year) => (
+              <option key={year.id} value={year.id}>
+                {year.name} ({year.status})
+              </option>
+            ))}
+          </select>
+
+          <ChevronDown className="pointer-events-none absolute right-2 h-3 w-3 text-[#173e48]" />
         </div>
 
         {/* Currency & Timezone */}
@@ -68,8 +103,8 @@ export default function Header({
           </span>
         </div>
 
-        {/* Audit Logs */}
-        {user?.role === 'CEO' && (
+        {/* Audit Logs - CEO and Accountant */}
+        {(user?.role === 'CEO' || user?.role === 'ACCOUNTANT') && (
           <Link
             href="/audit"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-[10px] font-semibold text-[#526078] transition hover:border-[#c8ddfb] hover:bg-[#edf6f4] hover:text-[#173e48] sm:px-3 sm:text-xs"

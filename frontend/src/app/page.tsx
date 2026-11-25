@@ -81,7 +81,8 @@ const ageingBuckets = [
   },
 ] as const;
 
-// Format a date using the browser's local calendar date.
+const allowedDashboardRoles = ['CEO', 'ACCOUNTANT'];
+
 function toLocalDateString(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -90,8 +91,6 @@ function toLocalDateString(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-// Get the date range for the selected Dashboard filter.
-// The financial year ID is also sent separately to the backend.
 function getDateRange(
   filter: DateFilter,
   financialYear: SelectedFinancialYear,
@@ -127,8 +126,10 @@ function getDateRange(
     const monthEndString = toLocalDateString(monthEnd);
 
     return {
-      startDate: monthStartString < fyStart ? fyStart : monthStartString,
-      endDate: monthEndString > fyEnd ? fyEnd : monthEndString,
+      startDate:
+        monthStartString < fyStart ? fyStart : monthStartString,
+      endDate:
+        monthEndString > fyEnd ? fyEnd : monthEndString,
     };
   }
 
@@ -141,11 +142,13 @@ function getDateRange(
 export default function DashboardPage() {
   const router = useRouter();
 
+  // Authentication state
   const user = useAuthStore((state) => state.user);
   const isAuthLoading = useAuthStore((state) => state.isLoading);
+  const isAuthChecked = useAuthStore((state) => state.isChecked);
   const checkAuth = useAuthStore((state) => state.checkAuth);
 
-  // Read the globally selected financial year from Zustand.
+  // Financial year state
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
   );
@@ -162,7 +165,28 @@ export default function DashboardPage() {
   const [dateFilter, setDateFilter] =
     useState<DateFilter>('This Financial Year');
 
-  // Load Dashboard data for the selected financial year.
+  // Verify authentication whenever the dashboard loads.
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  // Allow CEO and Accountant to access the same dashboard.
+  useEffect(() => {
+    if (!isAuthChecked || isAuthLoading) {
+      return;
+    }
+
+    if (!user) {
+      router.replace('/login');
+      return;
+    }
+
+    if (!allowedDashboardRoles.includes(user.role)) {
+      router.replace('/login');
+    }
+  }, [user, isAuthChecked, isAuthLoading, router]);
+
+  // Load dashboard data for the selected financial year.
   const loadData = useCallback(
     async (
       financialYear: SelectedFinancialYear,
@@ -248,33 +272,16 @@ export default function DashboardPage() {
     [],
   );
 
-  // Check authentication when the page opens or refreshes.
+  // Load dashboard for both CEO and Accountant.
   useEffect(() => {
-    void checkAuth();
-  }, [checkAuth]);
-
-  // Redirect users according to their role.
-  useEffect(() => {
-    if (isAuthLoading) return;
-
-    if (!user) {
-      router.replace('/login');
+    if (
+      !isAuthChecked ||
+      isAuthLoading ||
+      !user ||
+      !allowedDashboardRoles.includes(user.role)
+    ) {
       return;
     }
-
-    if (user.role === 'ACCOUNTANT') {
-      router.replace('/accountant');
-      return;
-    }
-
-    if (user.role !== 'CEO') {
-      router.replace('/login');
-    }
-  }, [user, isAuthLoading, router]);
-
-  // Reload Dashboard whenever the selected FY or date filter changes.
-  useEffect(() => {
-    if (isAuthLoading || user?.role !== 'CEO') return;
 
     if (!selectedFinancialYear) {
       setLoading(true);
@@ -287,6 +294,7 @@ export default function DashboardPage() {
     );
   }, [
     user,
+    isAuthChecked,
     isAuthLoading,
     selectedFinancialYear,
     dateFilter,
@@ -333,16 +341,17 @@ export default function DashboardPage() {
     },
   ];
 
-  // Do not display CEO Dashboard to accountants or logged-out users.
+  // Never render the dashboard before authentication succeeds.
   if (
+    !isAuthChecked ||
     isAuthLoading ||
     !user ||
-    user.role !== 'CEO'
+    !allowedDashboardRoles.includes(user.role)
   ) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb]">
         <p className="text-sm text-[#758195]">
-          Loading your dashboard...
+          Verifying your session...
         </p>
       </div>
     );
@@ -355,7 +364,7 @@ export default function DashboardPage() {
       <main className="flex min-w-0 flex-1 flex-col">
         <Header
           eyebrow="FINANCIAL CONTROL CENTER"
-          title="CEO & Financial Overview"
+          title="Financial Overview"
           subtitle="Real-time double-entry bookkeeping ledgers and GST metrics"
         />
 

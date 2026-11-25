@@ -1,10 +1,21 @@
 
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+
 import { DashboardService } from './dashboard.service';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
+
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('dashboard')
 export class DashboardController {
   constructor(
@@ -33,20 +44,26 @@ export class DashboardController {
   getReceivablesAgeing(
     @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.dashboardService.getReceivablesAgeing(financialYearId);
+    return this.dashboardService.getReceivablesAgeing(
+      financialYearId,
+    );
   }
 
   @Get('payables-ageing')
   getPayablesAgeing(
     @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.dashboardService.getPayablesAgeing(financialYearId);
+    return this.dashboardService.getPayablesAgeing(
+      financialYearId,
+    );
   }
 
   @Get('recent-transactions')
   getRecentTransactions(
     @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.dashboardService.getRecentTransactions(financialYearId);
+    return this.dashboardService.getRecentTransactions(
+      financialYearId,
+    );
   }
 }

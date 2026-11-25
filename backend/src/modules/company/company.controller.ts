@@ -24,12 +24,18 @@ export class CompanyController {
     private readonly companyService: CompanyService,
   ) {}
 
-  // Company Settings
+  // ==============================
+  // COMPANY SETTINGS
+  // ==============================
+
+  // CEO and Accountant can view settings
   @Get('settings')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   getSettings() {
     return this.companyService.getSettings();
   }
 
+  // Only CEO can update company settings
   @Put('settings')
   @Roles(Role.CEO)
   updateSettings(
@@ -43,17 +49,25 @@ export class CompanyController {
     );
   }
 
-  // Financial Years
+  // ==============================
+  // FINANCIAL YEARS
+  // ==============================
+
+  // CEO and Accountant can view financial years
   @Get('financial-years')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   getFinancialYears() {
     return this.companyService.getFinancialYears();
   }
 
+  // CEO and Accountant can view active financial year
   @Get('financial-years/active')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   getActiveFinancialYear() {
     return this.companyService.getActiveFinancialYear();
   }
 
+  // Only CEO can create financial years
   @Post('financial-years')
   @Roles(Role.CEO)
   createFinancialYear(

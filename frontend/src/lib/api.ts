@@ -16,7 +16,7 @@ const api = axios.create({
   },
 });
 
-// Read a cookie from the browser
+// Read a browser cookie
 function getCookie(name: string): string | null {
   if (typeof document === 'undefined') {
     return null;
@@ -87,11 +87,7 @@ api.interceptors.request.use(async (config) => {
     return config;
   }
 
-  console.log('API request:', method, config.url);
-
   const csrfToken = await ensureCsrfToken();
-
-  console.log('CSRF token obtained:', !!csrfToken);
 
   config.headers = AxiosHeaders.from(config.headers);
   config.headers.set('X-CSRF-Token', csrfToken);
@@ -99,10 +95,9 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Prevent multiple redirects when several requests return 401
+// Handle expired authentication sessions
 let isHandlingUnauthorized = false;
 
-// Handle expired or invalid authentication sessions
 api.interceptors.response.use(
   (response) => response,
 
@@ -129,11 +124,9 @@ api.interceptors.response.use(
     ) {
       isHandlingUnauthorized = true;
 
-      // Clear the authenticated user from Zustand
       useAuthStore.getState().setUser(null);
 
-      // Redirect to login with an expiration indicator
-      window.location.replace('/login?session=expired');
+      window.location.replace('/login');
     }
 
     return Promise.reject(error);

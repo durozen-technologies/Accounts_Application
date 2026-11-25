@@ -24,6 +24,7 @@ import { UserSession } from './entities/user-session.entity';
 
 @Module({
   imports: [
+    ConfigModule,
     UsersModule,
     AuditModule,
     NotificationsModule,

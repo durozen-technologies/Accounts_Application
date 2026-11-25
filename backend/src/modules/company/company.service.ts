@@ -1,7 +1,6 @@
 
 import {
   Injectable,
-  NotFoundException,
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
@@ -10,9 +9,10 @@ import { Repository } from 'typeorm';
 import { CompanySettings } from './entities/company-settings.entity';
 import { FinancialYear } from './entities/financial-year.entity';
 
-import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
-
 import { AuditService } from '../audit/audit.service';
+import { FinancialYearsService } from '../financial-years/financial-years.service';
+
+import { CreateFinancialYearDto } from '../financial-years/dto/create-financial-year.dto';
 
 @Injectable()
 export class CompanyService {
@@ -20,10 +20,9 @@ export class CompanyService {
     @InjectRepository(CompanySettings)
     private readonly companyRepository: Repository<CompanySettings>,
 
-    @InjectRepository(FinancialYear)
-    private readonly fyRepository: Repository<FinancialYear>,
-
     private readonly auditService: AuditService,
+
+    private readonly financialYearsService: FinancialYearsService,
   ) {}
 
   // ==========================================
@@ -98,43 +97,26 @@ export class CompanyService {
 
   // ==========================================
   // FINANCIAL YEARS
+  // CENTRALIZED FINANCIAL YEAR SERVICE
   // ==========================================
 
   async getFinancialYears(): Promise<FinancialYear[]> {
-    return this.fyRepository.find({
-      order: {
-        start_date: 'DESC',
-      },
-    });
+    return this.financialYearsService.getFinancialYears();
   }
 
   async getActiveFinancialYear(): Promise<FinancialYear | null> {
-    return this.fyRepository.findOne({
-      where: {
-        status: FinancialYearStatus.ACTIVE,
-      },
-    });
+    return this.financialYearsService.getActiveFinancialYear();
   }
 
   async createFinancialYear(
-    data: Partial<FinancialYear>,
+    data: CreateFinancialYearDto,
     userId?: string,
     ipAddress?: string,
   ): Promise<FinancialYear> {
-    const fy = this.fyRepository.create(data);
-
-    const saved = await this.fyRepository.save(fy);
-
-    await this.auditService.log({
-      user_id: userId ?? null,
-      action: 'FINANCIAL_YEAR_CREATED',
-      entity_type: 'FINANCIAL_YEAR',
-      entity_id: saved.id,
-      old_values: null,
-      new_values: this.safeSnapshot(saved),
-      ip_address: ipAddress ?? null,
-    });
-
-    return saved;
+    return this.financialYearsService.createFinancialYear(
+      data,
+      userId,
+      ipAddress,
+    );
   }
 }

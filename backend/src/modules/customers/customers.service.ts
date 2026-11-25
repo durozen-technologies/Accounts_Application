@@ -13,14 +13,38 @@ import { CustomerQueryDto } from './dto/customer-query.dto';
 import { validateStateAndCode } from './constants/indian-states.constant';
 import { CustomerStatus } from '../../shared/enums/customer-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { AuditService } from '../audit/audit.service';
 
+interface AuditActor {
+  user_id?: string;
+  ip_address?: string | null;
+}
 @Injectable()
 export class CustomersService {
   constructor(
     @InjectRepository(Customer)
     private readonly customerRepository: Repository<Customer>,
+    private readonly auditService: AuditService,
   ) {}
 
+  private getAuditSnapshot(customer: Customer) {
+    return {
+      customer_code: customer.customer_code,
+      name: customer.name,
+      business_name: customer.business_name,
+      contact_person: customer.contact_person,
+      mobile: customer.mobile,
+      email: customer.email,
+      gstin: customer.gstin,
+      billing_address: customer.billing_address,
+      city: customer.city,
+      state: customer.state,
+      state_code: customer.state_code,
+      pincode: customer.pincode,
+      opening_balance: customer.opening_balance,
+      status: customer.status,
+    };
+  }
   /**
    * Find all customers with search, status & state filtering, sorting, and pagination.
    * Calculates actual derived financial values: total_invoiced, total_received,
@@ -32,19 +56,16 @@ export class CustomersService {
       .leftJoinAndSelect('customer.invoices', 'invoices')
       .leftJoinAndSelect('customer.customer_payments', 'customer_payments')
       .leftJoinAndSelect('customer.credit_notes', 'credit_notes');
-
     // Filter by status if provided (otherwise exclude inactive unless explicitly queried)
     if (query?.status) {
       qb.andWhere('customer.status = :status', { status: query.status });
     }
-
     // Filter by state if provided
     if (query?.state && query.state.trim() && query.state !== 'ALL') {
       qb.andWhere('LOWER(customer.state) = LOWER(:state)', {
         state: query.state.trim(),
       });
     }
-
     // Server-side search across name, code, mobile, email, gstin, city, business_name
     if (query?.search && query.search.trim()) {
       const term = `%${query.search.trim().toLowerCase()}%`;
@@ -53,7 +74,6 @@ export class CustomersService {
         { term },
       );
     }
-
     // Sorting
     const sortField = query?.sort_by || 'customer.name';
     const sortOrder = query?.sort_order === 'DESC' ? 'DESC' : 'ASC';
@@ -62,15 +82,12 @@ export class CustomersService {
     } else {
       qb.orderBy('customer.name', 'ASC');
     }
-
     if (query?.page && query?.limit) {
       qb.skip((query.page - 1) * query.limit).take(query.limit);
     } else if (query?.limit) {
       qb.take(query.limit);
     }
-
     const customers = await qb.getMany();
-
     // Attach derived financial calculations to each customer record
     return customers.map((c) => {
       const postedInvoices = (c.invoices || []).filter(
@@ -80,7 +97,6 @@ export class CustomersService {
         (sum, inv) => sum + Number(inv.total_amount || 0),
         0,
       );
-
       const postedPayments = (c.customer_payments || []).filter(
         (p) => p.status === PaymentStatus.POSTED,
       );
@@ -88,7 +104,6 @@ export class CustomersService {
         (sum, p) => sum + Number(p.amount || 0),
         0,
       );
-
       const postedCreditNotes = (c.credit_notes || []).filter(
         (cn) => cn.status !== 'CANCELLED',
       );
@@ -96,12 +111,10 @@ export class CustomersService {
         (sum, cn) => sum + Number(cn.total_amount || 0),
         0,
       );
-
       const openingBalance = Number(c.opening_balance || 0);
       const outstandingBalance = Number(
         (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
       );
-
       return Object.assign(c, {
         total_invoiced: Number(totalInvoiced.toFixed(2)),
         total_received: Number(totalReceived.toFixed(2)),
@@ -110,7 +123,6 @@ export class CustomersService {
       });
     });
   }
-
   /**
    * Find single customer by UUID with all relations.
    */
@@ -128,7 +140,6 @@ export class CustomersService {
     if (!customer) {
       throw new NotFoundException('Customer not found');
     }
-
     // Attach derived financial values
     const postedInvoices = (customer.invoices || []).filter(
       (inv) => inv.status !== 'DRAFT' && inv.status !== 'CANCELLED',
@@ -137,7 +148,6 @@ export class CustomersService {
       (sum, inv) => sum + Number(inv.total_amount || 0),
       0,
     );
-
     const postedPayments = (customer.customer_payments || []).filter(
       (p) => p.status === PaymentStatus.POSTED,
     );
@@ -145,7 +155,6 @@ export class CustomersService {
       (sum, p) => sum + Number(p.amount || 0),
       0,
     );
-
     const postedCreditNotes = (customer.credit_notes || []).filter(
       (cn) => cn.status !== 'CANCELLED',
     );
@@ -153,12 +162,10 @@ export class CustomersService {
       (sum, cn) => sum + Number(cn.total_amount || 0),
       0,
     );
-
     const openingBalance = Number(customer.opening_balance || 0);
     const outstandingBalance = Number(
       (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
     );
-
     return Object.assign(customer, {
       total_invoiced: Number(totalInvoiced.toFixed(2)),
       total_received: Number(totalReceived.toFixed(2)),
@@ -166,17 +173,15 @@ export class CustomersService {
       outstanding_balance: outstandingBalance,
     });
   }
-
   /**
    * Create a new customer master entity.
    */
-  async create(dto: CreateCustomerDto): Promise<Customer> {
+  async create(dto: CreateCustomerDto, actor?: AuditActor): Promise<Customer> {
     // 1. Mandatory Customer Name validation
     if (!dto.name || !dto.name.trim()) {
       throw new BadRequestException('Customer Name is mandatory.');
     }
     const cleanName = dto.name.trim();
-
     // 2. Mandatory Mobile Number format validation (exactly 10 digits starting with 6-9)
     if (!dto.mobile || !dto.mobile.trim()) {
       throw new BadRequestException('Mobile Number is mandatory.');
@@ -187,55 +192,51 @@ export class CustomersService {
         'Mobile Number must be exactly 10 digits starting with 6, 7, 8, or 9 (cannot exceed 10 digits).',
       );
     }
-
     // 3. Optional Email format validation — strict rules:
     //    • Exactly ONE @ symbol (not @@, not @@ anywhere)
     //    • At least one character before @ (local part like "sowmi")
     //    • Domain after @ must exist and contain a dot (like "gmail.com")
     //    • Must end with a valid extension (.com, .in, .co, etc. min 2 letters)
-    //    Reject: @@, @gmail.com, sowmi@, sowmi@@gmail.com, sowmi@gmail, sowmi@.com
+    //    Reject: @@, @gmail.com, sowmi@, sowmi@@gmail.com, sowmi\@gmail, sowmi\@.com
     let cleanEmail: string | undefined = undefined;
     if (dto.email && dto.email.trim()) {
       cleanEmail = dto.email.trim().toLowerCase();
       const atMatches = cleanEmail.match(/@/g);
-
       if (!atMatches || atMatches.length === 0) {
         throw new BadRequestException(
-          'Email must contain exactly one @ symbol (e.g. sowmi@gmail.com).',
+          'Email must contain exactly one @ symbol (e.g. sowmi\@gmail.com).',
         );
       } else if (atMatches.length > 1) {
         throw new BadRequestException(
-          'Email cannot have more than one @ symbol. Remove extra @ (e.g. sowmi@gmail.com).',
+          'Email cannot have more than one @ symbol. Remove extra @ (e.g. sowmi\@gmail.com).',
         );
       } else {
         const atIndex = cleanEmail.indexOf('@');
         const localPart = cleanEmail.slice(0, atIndex);
         const domainPart = cleanEmail.slice(atIndex + 1);
-
         if (localPart.length === 0) {
           throw new BadRequestException(
-            'Email must have a name before @ (e.g. sowmi@gmail.com). Format: name@domain.com',
+            'Email must have a name before @ (e.g. sowmi\@gmail.com). Format: name\@domain.com',
           );
         } else if (domainPart.length === 0) {
           throw new BadRequestException(
-            'Email must have a domain after @ (e.g. sowmi@gmail.com).',
+            'Email must have a domain after @ (e.g. sowmi\@gmail.com).',
           );
         } else if (!domainPart.includes('.')) {
           throw new BadRequestException(
-            'Email domain must include a dot and extension (e.g. sowmi@gmail.com not sowmi@gmail).',
+            'Email domain must include a dot and extension (e.g. sowmi\@gmail.com not sowmi\@gmail).',
           );
         } else if (domainPart.startsWith('.')) {
           throw new BadRequestException(
-            'Email domain cannot start with a dot (e.g. sowmi@gmail.com not sowmi@.com).',
+            'Email domain cannot start with a dot (e.g. sowmi\@gmail.com not sowmi\@.com).',
           );
-        } else if (!/^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
+        } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
           throw new BadRequestException(
-            'Invalid email format. Use format: sowmi@gmail.com',
+            'Invalid email format. Use format: sowmi\@gmail.com',
           );
         }
       }
     }
-
     // 4. Optional GSTIN format validation (strictly 15 characters)
     let cleanGstin: string | undefined = undefined;
     if (dto.gstin && dto.gstin.trim()) {
@@ -255,12 +256,10 @@ export class CustomersService {
         );
       }
     }
-
     // 5. Mandatory Billing Address validation
     if (!dto.billing_address || !dto.billing_address.trim()) {
       throw new BadRequestException('Billing Address is mandatory.');
     }
-
     // 6. Mandatory State and State Code validation with GST treatment rules
     const stateValidation = validateStateAndCode(
       dto.state,
@@ -270,13 +269,11 @@ export class CustomersService {
     if (!stateValidation.valid) {
       throw new BadRequestException(stateValidation.error);
     }
-
     // 7. Opening Balance cannot be negative
     const openingBalance = Number(dto.opening_balance) || 0;
     if (openingBalance < 0) {
       throw new BadRequestException('Opening balance cannot be negative.');
     }
-
     // 8. Duplicate Checks (considering Mobile Number & GSTIN)
     const existingMobile = await this.customerRepository.findOne({
       where: { mobile: cleanMobile },
@@ -286,7 +283,6 @@ export class CustomersService {
         `A customer with mobile number "${cleanMobile}" already exists (${existingMobile.name} - ${existingMobile.customer_code}).`,
       );
     }
-
     if (cleanGstin) {
       const existingGstin = await this.customerRepository.findOne({
         where: { gstin: cleanGstin },
@@ -297,7 +293,6 @@ export class CustomersService {
         );
       }
     }
-
     // 9. Auto-generate unique Customer Code if not supplied
     let customerCode = dto.customer_code?.trim();
     if (!customerCode) {
@@ -311,7 +306,6 @@ export class CustomersService {
         throw new ConflictException(`Customer code "${customerCode}" already exists.`);
       }
     }
-
     const customer = this.customerRepository.create({
       customer_code: customerCode,
       name: cleanName,
@@ -328,9 +322,19 @@ export class CustomersService {
       opening_balance: openingBalance,
       status: dto.status || CustomerStatus.ACTIVE,
     });
-
     try {
-      return await this.customerRepository.save(customer);
+      const savedCustomer = await this.customerRepository.save(customer);
+
+      await this.auditService.log({
+        user_id: actor?.user_id,
+        action: 'CREATE',
+        entity_type: 'CUSTOMER',
+        entity_id: savedCustomer.id,
+        ip_address: actor?.ip_address,
+        new_values: this.getAuditSnapshot(savedCustomer),
+      });
+
+      return savedCustomer;
     } catch (error: any) {
       if (error?.code === '23505') {
         throw new ConflictException('A customer with this code, mobile, or GSTIN already exists.');
@@ -338,13 +342,12 @@ export class CustomersService {
       throw error;
     }
   }
-
   /**
    * Update an existing customer record safely.
    */
-  async update(id: string, dto: UpdateCustomerDto): Promise<Customer> {
+  async update(id: string, dto: UpdateCustomerDto, actor?: AuditActor): Promise<Customer> {
     const customer = await this.findById(id);
-
+    const oldValues = this.getAuditSnapshot(customer);
     // Mobile Number validation and duplicate check
     let cleanMobile = customer.mobile;
     if (dto.mobile !== undefined && dto.mobile.trim() !== customer.mobile) {
@@ -364,7 +367,6 @@ export class CustomersService {
       }
       customer.mobile = cleanMobile;
     }
-
     // Email validation — same strict rules as create
     if (dto.email !== undefined) {
       const trimmedEmail = dto.email?.trim().toLowerCase() || '';
@@ -373,10 +375,9 @@ export class CustomersService {
         const atIndex = trimmedEmail.indexOf('@');
         const localPart = atIndex >= 0 ? trimmedEmail.slice(0, atIndex) : '';
         const domainPart = atIndex >= 0 ? trimmedEmail.slice(atIndex + 1) : '';
-
         if (!atMatches || atMatches.length === 0) {
           throw new BadRequestException(
-            'Email must contain exactly one @ symbol (e.g. sowmi@gmail.com).',
+            'Email must contain exactly one @ symbol (e.g. sowmi\@gmail.com).',
           );
         } else if (atMatches.length > 1) {
           throw new BadRequestException(
@@ -384,23 +385,23 @@ export class CustomersService {
           );
         } else if (localPart.length === 0) {
           throw new BadRequestException(
-            'Email must have a name before @ (e.g. sowmi@gmail.com).',
+            'Email must have a name before @ (e.g. sowmi\@gmail.com).',
           );
         } else if (domainPart.length === 0) {
           throw new BadRequestException(
-            'Email must have a domain after @ (e.g. sowmi@gmail.com).',
+            'Email must have a domain after @ (e.g. sowmi\@gmail.com).',
           );
         } else if (!domainPart.includes('.')) {
           throw new BadRequestException(
-            'Email domain must include a dot and extension (e.g. sowmi@gmail.com not sowmi@gmail).',
+            'Email domain must include a dot and extension (e.g. sowmi\@gmail.com not sowmi\@gmail).',
           );
         } else if (domainPart.startsWith('.')) {
           throw new BadRequestException(
-            'Email domain cannot start with a dot (e.g. sowmi@gmail.com not sowmi@.com).',
+            'Email domain cannot start with a dot (e.g. sowmi\@gmail.com not sowmi\@.com).',
           );
-        } else if (!/^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/.test(trimmedEmail)) {
+        } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(trimmedEmail)) {
           throw new BadRequestException(
-            'Invalid email format. Use format: sowmi@gmail.com',
+            'Invalid email format. Use format: sowmi\@gmail.com',
           );
         }
         customer.email = trimmedEmail;
@@ -408,7 +409,6 @@ export class CustomersService {
         customer.email = null;
       }
     }
-
     // GSTIN validation and duplicate check (strictly 15 characters)
     let cleanGstin = customer.gstin;
     if (dto.gstin !== undefined) {
@@ -445,12 +445,10 @@ export class CustomersService {
       }
       customer.gstin = cleanGstin;
     }
-
     // State & State Code validation if either is changed
     const targetState = dto.state !== undefined ? dto.state.trim() : customer.state;
     const targetStateCode =
       dto.state_code !== undefined ? dto.state_code.trim() : customer.state_code;
-
     if (
       dto.state !== undefined ||
       dto.state_code !== undefined ||
@@ -467,7 +465,6 @@ export class CustomersService {
       customer.state = targetState;
       customer.state_code = targetStateCode;
     }
-
     // Email validation
     if (dto.email !== undefined) {
       const trimmedEmail = dto.email?.trim() || '';
@@ -481,7 +478,6 @@ export class CustomersService {
         customer.email = null;
       }
     }
-
     // Opening Balance - Protected from arbitrary changes
     if (dto.opening_balance !== undefined) {
       const openingBalance = Number(dto.opening_balance);
@@ -490,7 +486,6 @@ export class CustomersService {
       }
       customer.opening_balance = openingBalance;
     }
-
     // Customer Name
     if (dto.name !== undefined) {
       if (!dto.name.trim()) {
@@ -498,7 +493,6 @@ export class CustomersService {
       }
       customer.name = dto.name.trim();
     }
-
     // Optional fields update
     if (dto.business_name !== undefined) {
       customer.business_name = dto.business_name?.trim() || null;
@@ -521,9 +515,20 @@ export class CustomersService {
     if (dto.status !== undefined) {
       customer.status = dto.status;
     }
-
     try {
-      return await this.customerRepository.save(customer);
+      const updatedCustomer = await this.customerRepository.save(customer);
+
+      await this.auditService.log({
+        user_id: actor?.user_id,
+        action: 'UPDATE',
+        entity_type: 'CUSTOMER',
+        entity_id: updatedCustomer.id,
+        ip_address: actor?.ip_address,
+        old_values: oldValues,
+        new_values: this.getAuditSnapshot(updatedCustomer),
+      });
+
+      return updatedCustomer;
     } catch (error: any) {
       if (error?.code === '23505') {
         throw new ConflictException('A customer with this mobile or GSTIN already exists.');
@@ -531,7 +536,6 @@ export class CustomersService {
       throw error;
     }
   }
-
   /**
    * Customer Profile, Derived Ledger & Receivables Ageing.
    * Integrates invoices, credit notes, receipts, and allocations according to SRS Section 4.2.
@@ -551,22 +555,18 @@ export class CustomersService {
     if (!customer) {
       throw new NotFoundException('Customer not found');
     }
-
     const invoices = (customer.invoices || []).sort(
       (a, b) =>
         new Date(b.invoice_date).getTime() - new Date(a.invoice_date).getTime(),
     );
-
     const payments = (customer.customer_payments || []).sort(
       (a, b) =>
         new Date(b.payment_date).getTime() - new Date(a.payment_date).getTime(),
     );
-
     const creditNotes = (customer.credit_notes || []).sort(
       (a, b) =>
         new Date(b.credit_note_date).getTime() - new Date(a.credit_note_date).getTime(),
     );
-
     // Filter posted invoices for accounting ledger calculations
     const postedInvoices = invoices.filter(
       (inv) => inv.status !== 'DRAFT' && inv.status !== 'CANCELLED',
@@ -575,21 +575,18 @@ export class CustomersService {
       (sum, inv) => sum + Number(inv.total_amount || 0),
       0,
     );
-
     // Filter active credit notes
     const postedCreditNotes = creditNotes.filter((cn) => cn.status !== 'CANCELLED');
     const totalCreditNotes = postedCreditNotes.reduce(
       (sum, cn) => sum + Number(cn.total_amount || 0),
       0,
     );
-
     // Total receipts received from customer (POSTED status)
     const postedPayments = payments.filter((p) => p.status === PaymentStatus.POSTED);
     const totalPaid = postedPayments.reduce(
       (sum, p) => sum + Number(p.amount || 0),
       0,
     );
-
     // Calculate payment allocations and unallocated advances
     let totalAllocatedPayments = 0;
     const formattedPayments = postedPayments.map((p) => {
@@ -599,7 +596,6 @@ export class CustomersService {
       );
       totalAllocatedPayments += allocated;
       const unallocated = Math.max(0, Number(p.amount || 0) - allocated);
-
       return {
         ...p,
         allocated_amount: Number(allocated.toFixed(2)),
@@ -607,19 +603,15 @@ export class CustomersService {
         receiving_account_name: p.receiving_account?.account_name || 'Bank Account',
       };
     });
-
     const unallocatedAdvances = Math.max(
       0,
       Number((totalPaid - totalAllocatedPayments).toFixed(2)),
     );
-
     const openingBalance = Number(customer.opening_balance || 0);
-
     // Derived net outstanding balance
     const outstandingBalance = Number(
       (openingBalance + totalInvoiced - totalCreditNotes - totalPaid).toFixed(2),
     );
-
     // Format invoices with calculated GST amount and payment info
     const formattedInvoices = invoices.map((inv) => {
       const gstAmount = Number(
@@ -637,7 +629,6 @@ export class CustomersService {
         remaining_amount: Number(inv.balance_due || 0),
       };
     });
-
     // Format credit notes with invoice reference
     const formattedCreditNotes = creditNotes.map((cn) => {
       const gstAmount = Number(
@@ -655,7 +646,6 @@ export class CustomersService {
         total_credit_amount: Number(cn.total_amount || 0),
       };
     });
-
     // Customer Ageing breakdown based on overdue posted invoices
     const now = new Date().getTime();
     let current = 0;
@@ -663,15 +653,12 @@ export class CustomersService {
     let days31_60 = 0;
     let days61_90 = 0;
     let above90 = 0;
-
     const invoiceAgeingList: any[] = [];
-
     for (const inv of postedInvoices) {
       const bal = Number(inv.balance_due) || 0;
       if (bal <= 0) continue;
       const due = new Date(inv.due_date).getTime();
       let bucket = 'CURRENT';
-
       if (due >= now) {
         current += bal;
         bucket = 'CURRENT';
@@ -691,7 +678,6 @@ export class CustomersService {
           bucket = 'ABOVE_90_DAYS';
         }
       }
-
       invoiceAgeingList.push({
         id: inv.id,
         invoice_number: inv.invoice_number,
@@ -703,17 +689,14 @@ export class CustomersService {
         days_overdue: due < now ? Math.floor((now - due) / (1000 * 60 * 60 * 24)) : 0,
       });
     }
-
     // Determine last transaction date
     const allDates: number[] = [
       ...postedInvoices.map((inv) => new Date(inv.invoice_date).getTime()),
       ...postedPayments.map((p) => new Date(p.payment_date).getTime()),
       ...postedCreditNotes.map((cn) => new Date(cn.credit_note_date).getTime()),
     ].filter((d) => !isNaN(d));
-
     const lastTransactionDate =
       allDates.length > 0 ? new Date(Math.max(...allDates)) : null;
-
     // Chronological statement ledger with credit-note effects
     const statementEntries = [
       ...postedInvoices.map((inv) => ({
@@ -746,7 +729,6 @@ export class CustomersService {
     ].sort(
       (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
     );
-
     let running = openingBalance;
     const ledger = statementEntries.map((entry) => {
       running += entry.debit - entry.credit;
@@ -755,7 +737,6 @@ export class CustomersService {
         running_balance: Number(running.toFixed(2)),
       };
     });
-
     return {
       customer: Object.assign(customer, {
         total_invoiced: Number(totalInvoiced.toFixed(2)),

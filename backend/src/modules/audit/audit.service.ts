@@ -1,6 +1,8 @@
 
 import { Injectable } from '@nestjs/common';
+
 import { InjectRepository } from '@nestjs/typeorm';
+
 import {
   Repository,
   SelectQueryBuilder,
@@ -35,8 +37,7 @@ export class AuditService {
     private readonly auditRepository: Repository<AuditLog>,
   ) {}
 
-  // Exact sensitive field names after normalization.
-  // This prevents password_reset from being redacted.
+  // Sensitive field names after normalization.
   private readonly sensitiveKeys = new Set([
     'password',
     'passwordhash',
@@ -130,6 +131,7 @@ export class AuditService {
   }
 
   // Retrieve audit logs with filters and pagination.
+  // The controller supplies the authenticated Accountant's ID.
   async findAll(
     filters: AuditFilterOptions,
   ) {
@@ -143,7 +145,10 @@ export class AuditService {
       limit,
     } = filters;
 
-    const safePage = Math.max(1, Math.floor(page));
+    const safePage = Math.max(
+      1,
+      Math.floor(page),
+    );
 
     const safeLimit = Math.min(
       Math.max(1, Math.floor(limit)),
@@ -199,17 +204,22 @@ export class AuditService {
         total,
         page: safePage,
         limit: safeLimit,
-        totalPages: Math.ceil(total / safeLimit),
+        totalPages: Math.ceil(
+          total / safeLimit,
+        ),
       },
     };
   }
 
-  // Retrieve audit history for a specific entity.
+  // Retrieve history for a specific entity.
+  // CEO: complete entity history.
+  // Accountant: only their own activity for that entity.
   async findByEntity(
     entityType: string,
     entityId: string,
+    userId?: string,
   ): Promise<AuditLog[]> {
-    return this.createSafeQuery()
+    const query = this.createSafeQuery()
       .where(
         'audit.entity_type = :entityType',
         { entityType },
@@ -217,7 +227,16 @@ export class AuditService {
       .andWhere(
         'audit.entity_id = :entityId',
         { entityId },
-      )
+      );
+
+    if (userId) {
+      query.andWhere(
+        'audit.user_id = :userId',
+        { userId },
+      );
+    }
+
+    return query
       .orderBy('audit.created_at', 'ASC')
       .take(500)
       .getMany();

@@ -13,6 +13,7 @@ export interface User {
 interface AuthState {
   user: User | null;
   isLoading: boolean;
+  isChecked: boolean;
 
   login: (
     email: string,
@@ -24,15 +25,27 @@ interface AuthState {
   setUser: (user: User | null) => void;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+// Prevent duplicate /auth/me requests during simultaneous calls.
+let authCheckPromise: Promise<void> | null = null;
+
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   isLoading: true,
+  isChecked: false,
 
-  setUser: (user) => set({ user }),
+  setUser: (user) => {
+    set({
+      user,
+      isLoading: false,
+      isChecked: true,
+    });
+  },
 
-  // Login
   login: async (email, password) => {
-    set({ isLoading: true });
+    set({
+      isLoading: true,
+      isChecked: false,
+    });
 
     try {
       const res = await api.post('/auth/login', {
@@ -40,11 +53,16 @@ export const useAuthStore = create<AuthState>((set) => ({
         password,
       });
 
-      const user: User = res.data.data.user;
+      const user: User | undefined = res.data?.data?.user;
+
+      if (!user || !user.id || !user.role) {
+        throw new Error('Invalid login response from server.');
+      }
 
       set({
         user,
         isLoading: false,
+        isChecked: true,
       });
 
       return { success: true };
@@ -52,6 +70,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({
         user: null,
         isLoading: false,
+        isChecked: true,
       });
 
       let message = 'Invalid email or password';
@@ -61,6 +80,8 @@ export const useAuthStore = create<AuthState>((set) => ({
           error.response?.data?.error?.message ||
           error.response?.data?.message ||
           message;
+      } else if (error instanceof Error) {
+        message = error.message;
       }
 
       return {
@@ -70,40 +91,70 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  // Logout
   logout: async () => {
     try {
       await api.post('/auth/logout');
     } catch (error) {
       console.error('Logout API error:', error);
     } finally {
+      authCheckPromise = null;
+
       set({
         user: null,
         isLoading: false,
+        isChecked: true,
       });
     }
   },
 
-  // Verify existing session
   checkAuth: async () => {
-    set({ isLoading: true });
-
-    try {
-      const res = await api.get('/auth/me');
-
-      const user: User = res.data.data.user;
-
-      set({
-        user,
-        isLoading: false,
-      });
-    } catch (error) {
-      console.error('Authentication check failed:', error);
-
-      set({
-        user: null,
-        isLoading: false,
-      });
+    // Authentication has already been checked.
+    if (get().isChecked) {
+      return;
     }
+
+    // Reuse an existing request if one is already running.
+    if (authCheckPromise) {
+      return authCheckPromise;
+    }
+
+    authCheckPromise = (async () => {
+      set({
+        isLoading: true,
+      });
+
+      try {
+        const res = await api.get('/auth/me', {
+          headers: {
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+          },
+        });
+
+        const user: User | undefined = res.data?.data?.user;
+
+        if (!user || !user.id || !user.role) {
+          throw new Error('Invalid authentication response from server.');
+        }
+
+        set({
+          user,
+          isLoading: false,
+          isChecked: true,
+        });
+      } catch (error) {
+        console.error('Authentication check failed:', error);
+
+        set({
+          user: null,
+          isLoading: false,
+          isChecked: true,
+        });
+      } finally {
+        authCheckPromise = null;
+      }
+    })();
+
+    return authCheckPromise;
   },
 }));

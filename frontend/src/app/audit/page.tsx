@@ -2,7 +2,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import {
   Activity,
   CalendarDays,
@@ -62,7 +61,6 @@ const initialPagination: Pagination = {
 };
 
 export default function AuditPage() {
-  const router = useRouter();
   const { user, isLoading: authLoading, checkAuth } = useAuthStore();
 
   const [records, setRecords] = useState<AuditRecord[]>([]);
@@ -81,53 +79,72 @@ export default function AuditPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  const isAuthorized =
+    user?.role === 'CEO' || user?.role === 'ACCOUNTANT';
+
+  // Restore authenticated user.
   useEffect(() => {
     if (!authLoading && !user) {
       void checkAuth();
     }
   }, [authLoading, user, checkAuth]);
 
+  // Fetch audit records.
+  // The backend automatically restricts Accountants to their own records.
+  const fetchAuditLogs = useCallback(
+    async (page = 1) => {
+      setLoading(true);
+      setError('');
+
+      try {
+        const params: Record<string, string | number> = {
+          page,
+          limit: pagination.limit,
+        };
+
+        if (action) params.action = action;
+        if (entityType) params.entityType = entityType;
+
+        // Only CEO can select another user.
+        if (user?.role === 'CEO' && userId) {
+          params.userId = userId;
+        }
+
+        if (startDate) params.startDate = startDate;
+        if (endDate) params.endDate = endDate;
+
+        const response = await api.get('/audit', { params });
+
+        const result: AuditResponse = response.data.data;
+
+        setRecords(result.data || []);
+        setPagination(result.pagination || initialPagination);
+      } catch (err: unknown) {
+        console.error('Failed to load audit logs:', err);
+        setError('Unable to load audit logs. Please try again.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      action,
+      entityType,
+      userId,
+      startDate,
+      endDate,
+      pagination.limit,
+      user?.role,
+    ],
+  );
+
+  // Load records after authentication.
   useEffect(() => {
-    if (!authLoading && user && user.role !== 'CEO') {
-      router.replace('/');
+    if (authLoading || !user || !isAuthorized) {
+      return;
     }
-  }, [authLoading, user, router]);
-
-  const fetchAuditLogs = useCallback(async (page = 1) => {
-    setLoading(true);
-    setError('');
-
-    try {
-      const params: Record<string, string | number> = {
-        page,
-        limit: pagination.limit,
-      };
-
-      if (action) params.action = action;
-      if (entityType) params.entityType = entityType;
-      if (userId) params.userId = userId;
-      if (startDate) params.startDate = startDate;
-      if (endDate) params.endDate = endDate;
-
-      const response = await api.get('/audit', { params });
-
-      const result: AuditResponse = response.data.data;
-
-      setRecords(result.data || []);
-      setPagination(result.pagination || initialPagination);
-    } catch (err: unknown) {
-      console.error('Failed to load audit logs:', err);
-      setError('Unable to load audit logs. Please try again.');
-    } finally {
-      setLoading(false);
-    }
-  }, [action, entityType, userId, startDate, endDate, pagination.limit]);
-
-  useEffect(() => {
-    if (authLoading || !user || user.role !== 'CEO') return;
 
     void fetchAuditLogs(1);
-  }, [authLoading, user, fetchAuditLogs]);
+  }, [authLoading, user, isAuthorized, fetchAuditLogs]);
 
   const filteredRecords = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -144,7 +161,9 @@ export default function AuditPage() {
         record.user?.email,
       ]
         .filter(Boolean)
-        .some((value) => String(value).toLowerCase().includes(term)),
+        .some((value) =>
+          String(value).toLowerCase().includes(term),
+        ),
     );
   }, [records, search]);
 
@@ -183,12 +202,28 @@ export default function AuditPage() {
     return 'bg-blue-50 text-blue-700 border-blue-100';
   };
 
-  if (authLoading || !user || user.role !== 'CEO') {
+  if (authLoading || !user) {
     return (
       <div className="flex min-h-screen items-center justify-center">
         <div className="flex items-center gap-2 text-xs font-medium text-[#758195]">
           <RefreshCw className="h-4 w-4 animate-spin" />
-          Verifying administrator access...
+          Verifying access...
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthorized) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="text-center">
+          <ShieldCheck className="mx-auto mb-3 h-8 w-8 text-red-500" />
+          <h2 className="text-sm font-bold text-[#17223a]">
+            Access Restricted
+          </h2>
+          <p className="mt-1 text-xs text-[#758195]">
+            You do not have permission to view Audit Logs.
+          </p>
         </div>
       </div>
     );
@@ -202,7 +237,11 @@ export default function AuditPage() {
         <Header
           eyebrow="Security & Administration"
           title="Audit Logs"
-          subtitle="Monitor user activities and system events"
+          subtitle={
+            user.role === 'CEO'
+              ? 'Monitor all user activities and system events'
+              : 'Monitor your own activities and system events'
+          }
         />
 
         <div className="mx-auto max-w-[1600px] space-y-5 p-3 sm:p-5 lg:p-7">
@@ -216,8 +255,11 @@ export default function AuditPage() {
                   System Activity
                 </h2>
               </div>
+
               <p className="mt-1 text-xs text-[#758195]">
-                Review authentication, account and administrative events.
+                {user.role === 'CEO'
+                  ? 'Review authentication, account and administrative events.'
+                  : 'Review your authentication, account and activity history.'}
               </p>
             </div>
 
@@ -244,7 +286,9 @@ export default function AuditPage() {
                 {pagination.total.toLocaleString('en-IN')}
               </p>
               <p className="mt-1 text-[10px] text-[#8993a5]">
-                Matching audit records
+                {user.role === 'CEO'
+                  ? 'Matching audit records'
+                  : 'Your matching activity records'}
               </p>
             </div>
 
@@ -273,6 +317,7 @@ export default function AuditPage() {
                 </p>
                 <Clock className="h-4 w-4 text-[#d5ad78]" />
               </div>
+
               <select
                 value={pagination.limit}
                 onChange={(event) => {
@@ -290,6 +335,7 @@ export default function AuditPage() {
                 <option value={50}>50</option>
                 <option value={100}>100</option>
               </select>
+
               <p className="mt-1 text-[10px] text-[#8993a5]">
                 Entries displayed per page
               </p>
@@ -354,17 +400,19 @@ export default function AuditPage() {
                 </select>
               </div>
 
-              <div>
-                <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
-                  User ID
-                </label>
-                <input
-                  value={userId}
-                  onChange={(event) => setUserId(event.target.value)}
-                  placeholder="Enter user UUID"
-                  className="w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
-                />
-              </div>
+              {user.role === 'CEO' && (
+                <div>
+                  <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
+                    User ID
+                  </label>
+                  <input
+                    value={userId}
+                    onChange={(event) => setUserId(event.target.value)}
+                    placeholder="Enter user UUID"
+                    className="w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs outline-none focus:border-[#2769d7]"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
@@ -399,7 +447,7 @@ export default function AuditPage() {
                 <input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search current page by user, action, entity or IP..."
+                  placeholder="Search current page by action, entity or IP..."
                   className="w-full rounded-lg border border-[#e8edf3] py-2 pl-9 pr-3 text-xs outline-none focus:border-[#2769d7]"
                 />
               </div>
@@ -425,6 +473,7 @@ export default function AuditPage() {
                   Latest system events first
                 </p>
               </div>
+
               <span className="rounded-full bg-[#edf6f4] px-2.5 py-1 text-[10px] font-semibold text-[#173e48]">
                 {filteredRecords.length} records shown
               </span>

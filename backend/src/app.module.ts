@@ -5,32 +5,36 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 
-// CSRF security guard
-import { CsrfGuard } from './shared/guards/csrf.guard';
-
-// Application modules
 import { UsersModule } from './modules/users/users.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { CompanyModule } from './modules/company/company.module';
 import { FinancialYearsModule } from './modules/financial-years/financial-years.module';
+
 import { CustomersModule } from './modules/customers/customers.module';
 import { VendorsModule } from './modules/vendors/vendors.module';
 import { AccountingModule } from './modules/accounting/accounting.module';
+
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { VendorBillsModule } from './modules/vendor-bills/vendor-bills.module';
 import { PayablesModule } from './modules/payables/payables.module';
+
 import { ExpensesModule } from './modules/expenses/expenses.module';
 import { EmployeesModule } from './modules/employees/employees.module';
 import { PayrollModule } from './modules/payroll/payroll.module';
+
 import { CashBankModule } from './modules/cash-bank/cash-bank.module';
 import { GstModule } from './modules/gst/gst.module';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { ReportsModule } from './modules/reports/reports.module';
+
 import { AttachmentsModule } from './modules/attachments/attachments.module';
 import { AuditModule } from './modules/audit/audit.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
+
+import { CsrfGuard } from './shared/guards/csrf.guard';
 
 @Module({
   imports: [
@@ -40,6 +44,9 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
       envFilePath: '.env',
     }),
 
+    // Financial Year scheduler
+    ScheduleModule.forRoot(),
+
     // API rate limiting
     ThrottlerModule.forRoot([
       {
@@ -48,75 +55,53 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
       },
     ]),
 
-    // PostgreSQL database configuration
+    // PostgreSQL database connection
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
-
-      useFactory: (configService: ConfigService) => {
-        return {
-          type: 'postgres' as const,
-
-          host: configService.get<string>(
-            'DB_HOST',
-            'localhost',
-          ),
-
-          port: Number(
-            configService.get<string>('DB_PORT', '5432'),
-          ),
-
-          username: configService.get<string>(
-            'DB_USER',
-            'postgres',
-          ),
-
-          password: configService.get<string>(
-            'DB_PASSWORD',
-            'postgres',
-          ),
-
-          database: configService.get<string>(
-            'DB_NAME',
-            'Account_db',
-          ),
-
-          autoLoadEntities: true,
-
-          // Keep automatic schema synchronization disabled
-          synchronize: false,
-
-          logging: false,
-        };
-      },
-
       inject: [ConfigService],
+      useFactory: (configService: ConfigService) => ({
+        type: 'postgres' as const,
+        host: configService.get<string>('DB_HOST', 'localhost'),
+        port: Number(configService.get<string>('DB_PORT', '5432')),
+        username: configService.get<string>('DB_USER', 'postgres'),
+        password: configService.get<string>('DB_PASSWORD', ''),
+        database: configService.get<string>('DB_NAME', 'Account_db'),
+        autoLoadEntities: true,
+        synchronize: false,
+        retryAttempts: 5,
+        retryDelay: 3000,
+      }),
     }),
 
-    // Feature modules
+    // Application modules
     UsersModule,
     AuthModule,
     CompanyModule,
     FinancialYearsModule,
+
     CustomersModule,
     VendorsModule,
     AccountingModule,
+
     InvoicesModule,
     ReceivablesModule,
     VendorBillsModule,
     PayablesModule,
+
     ExpensesModule,
     EmployeesModule,
     PayrollModule,
+
     CashBankModule,
     GstModule,
     DashboardModule,
     ReportsModule,
+
     AttachmentsModule,
     AuditModule,
     NotificationsModule,
   ],
 
-  // Global security guards
   providers: [
     {
       provide: APP_GUARD,
