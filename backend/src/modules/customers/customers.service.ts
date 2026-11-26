@@ -5,20 +5,29 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, SelectQueryBuilder } from 'typeorm';
+import { DataSource, EntityManager, Repository, SelectQueryBuilder } from 'typeorm';
 import { Customer } from './entities/customer.entity';
 import { CreateCustomerDto } from './dto/create-customer.dto';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
 import { CustomerQueryDto } from './dto/customer-query.dto';
-import { validateStateAndCode } from './constants/indian-states.constant';
+import {
+  validateGSTINFormat,
+  validateStateAndCode,
+} from './constants/indian-states.constant';
 import { CustomerStatus } from '../../shared/enums/customer-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { AccountingService } from '../accounting/accounting.service';
+import { CompanyService } from '../company/company.service';
+import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 @Injectable()
 export class CustomersService {
   constructor(
     @InjectRepository(Customer)
     private readonly customerRepository: Repository<Customer>,
+    private readonly accountingService: AccountingService,
+    private readonly companyService: CompanyService,
+    private readonly dataSource: DataSource,
   ) {}
 
   /**
@@ -31,6 +40,7 @@ export class CustomersService {
       .createQueryBuilder('customer')
       .leftJoinAndSelect('customer.invoices', 'invoices')
       .leftJoinAndSelect('customer.customer_payments', 'customer_payments')
+      .leftJoinAndSelect('customer_payments.allocations', 'payment_allocations')
       .leftJoinAndSelect('customer.credit_notes', 'credit_notes');
 
     // Filter by status if provided (otherwise exclude inactive unless explicitly queried)
@@ -88,6 +98,16 @@ export class CustomersService {
         (sum, p) => sum + Number(p.amount || 0),
         0,
       );
+      const totalAllocatedPayments = postedPayments.reduce(
+        (sum, payment) =>
+          sum +
+          (payment.allocations || []).reduce(
+            (allocated, allocation) =>
+              allocated + Number(allocation.allocated_amount || 0),
+            0,
+          ),
+        0,
+      );
 
       const postedCreditNotes = (c.credit_notes || []).filter(
         (cn) => cn.status !== 'CANCELLED',
@@ -99,7 +119,7 @@ export class CustomersService {
 
       const openingBalance = Number(c.opening_balance || 0);
       const outstandingBalance = Number(
-        (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
+        (openingBalance + totalInvoiced - totalCreditNotes - totalAllocatedPayments).toFixed(2),
       );
 
       return Object.assign(c, {
@@ -145,6 +165,16 @@ export class CustomersService {
       (sum, p) => sum + Number(p.amount || 0),
       0,
     );
+    const totalAllocatedPayments = postedPayments.reduce(
+      (sum, payment) =>
+        sum +
+        (payment.allocations || []).reduce(
+          (allocated, allocation) =>
+            allocated + Number(allocation.allocated_amount || 0),
+          0,
+        ),
+      0,
+    );
 
     const postedCreditNotes = (customer.credit_notes || []).filter(
       (cn) => cn.status !== 'CANCELLED',
@@ -156,7 +186,7 @@ export class CustomersService {
 
     const openingBalance = Number(customer.opening_balance || 0);
     const outstandingBalance = Number(
-      (openingBalance + totalInvoiced - totalCreditNotes - totalReceived).toFixed(2),
+      (openingBalance + totalInvoiced - totalCreditNotes - totalAllocatedPayments).toFixed(2),
     );
 
     return Object.assign(customer, {
@@ -170,7 +200,7 @@ export class CustomersService {
   /**
    * Create a new customer master entity.
    */
-  async create(dto: CreateCustomerDto): Promise<Customer> {
+  async create(dto: CreateCustomerDto, userId: string): Promise<Customer> {
     // 1. Mandatory Customer Name validation
     if (!dto.name || !dto.name.trim()) {
       throw new BadRequestException('Customer Name is mandatory.');
@@ -236,23 +266,13 @@ export class CustomersService {
       }
     }
 
-    // 4. Optional GSTIN format validation (strictly 15 characters)
+    // 4. Optional GSTIN format validation
     let cleanGstin: string | undefined = undefined;
     if (dto.gstin && dto.gstin.trim()) {
       cleanGstin = dto.gstin.trim().toUpperCase();
-      if (cleanGstin.length !== 15) {
-        throw new BadRequestException(
-          `GSTIN must be exactly 15 characters. Currently entered ${cleanGstin.length} characters.`,
-        );
-      }
-      if (
-        !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
-          cleanGstin,
-        )
-      ) {
-        throw new BadRequestException(
-          'Invalid Indian GSTIN format. Expected 15 characters (e.g., 33AABCD1234E1Z5).',
-        );
+      const gstinValidation = validateGSTINFormat(cleanGstin);
+      if (!gstinValidation.valid) {
+        throw new BadRequestException(gstinValidation.error);
       }
     }
 
@@ -262,19 +282,24 @@ export class CustomersService {
     }
 
     // 6. Mandatory State and State Code validation with GST treatment rules
-    const stateValidation = validateStateAndCode(
-      dto.state,
-      dto.state_code,
-      cleanGstin,
-    );
+    const stateValidation = validateStateAndCode(dto.state, dto.state_code);
     if (!stateValidation.valid) {
       throw new BadRequestException(stateValidation.error);
     }
+    const canonicalState = stateValidation.canonicalName || dto.state.trim();
+    const canonicalStateCode = stateValidation.code || dto.state_code.trim().padStart(2, '0');
+
+    // If GSTIN is entered, strictly verify that the first 2 digits match the State Code
+    if (cleanGstin && cleanGstin.slice(0, 2) !== canonicalStateCode) {
+      throw new BadRequestException(
+        `GSTIN state code "${cleanGstin.slice(0, 2)}" must match the customer state code "${canonicalStateCode}" (${canonicalState}).`,
+      );
+    }
 
     // 7. Opening Balance cannot be negative
-    const openingBalance = Number(dto.opening_balance) || 0;
-    if (openingBalance < 0) {
-      throw new BadRequestException('Opening balance cannot be negative.');
+    const openingBalance = dto.opening_balance === undefined ? 0 : Number(dto.opening_balance);
+    if (!Number.isFinite(openingBalance) || openingBalance < 0) {
+      throw new BadRequestException('Opening balance must be a valid non-negative amount.');
     }
 
     // 8. Duplicate Checks (considering Mobile Number & GSTIN)
@@ -322,15 +347,31 @@ export class CustomersService {
       gstin: cleanGstin || null,
       billing_address: dto.billing_address.trim(),
       city: dto.city?.trim() || 'Chennai',
-      state: dto.state.trim(),
-      state_code: dto.state_code.trim(),
+      state: canonicalState,
+      state_code: canonicalStateCode,
       pincode: dto.pincode?.trim() || null,
       opening_balance: openingBalance,
       status: dto.status || CustomerStatus.ACTIVE,
     });
 
     try {
-      return await this.customerRepository.save(customer);
+      return await this.dataSource.transaction(async (manager) => {
+        const savedCustomer = await manager.save(customer);
+        if (openingBalance > 0) {
+          const activeFy = await this.companyService.getActiveFinancialYear();
+          if (!activeFy) {
+            throw new BadRequestException('No active financial year found for opening balance posting.');
+          }
+          await this.postOpeningBalanceAdjustment(
+            manager,
+            savedCustomer.id,
+            openingBalance,
+            userId,
+            activeFy.id,
+          );
+        }
+        return savedCustomer;
+      });
     } catch (error: any) {
       if (error?.code === '23505') {
         throw new ConflictException('A customer with this code, mobile, or GSTIN already exists.');
@@ -342,8 +383,9 @@ export class CustomersService {
   /**
    * Update an existing customer record safely.
    */
-  async update(id: string, dto: UpdateCustomerDto): Promise<Customer> {
+  async update(id: string, dto: UpdateCustomerDto, userId: string): Promise<Customer> {
     const customer = await this.findById(id);
+    const previousOpeningBalance = Number(customer.opening_balance) || 0;
 
     // Mobile Number validation and duplicate check
     let cleanMobile = customer.mobile;
@@ -409,25 +451,15 @@ export class CustomersService {
       }
     }
 
-    // GSTIN validation and duplicate check (strictly 15 characters)
+    // GSTIN format and duplicate check
     let cleanGstin = customer.gstin;
     if (dto.gstin !== undefined) {
       const trimmed = dto.gstin?.trim() || '';
       if (trimmed) {
         const uppercaseGstin = trimmed.toUpperCase();
-        if (uppercaseGstin.length !== 15) {
-          throw new BadRequestException(
-            `GSTIN must be exactly 15 characters. Currently entered ${uppercaseGstin.length} characters.`,
-          );
-        }
-        if (
-          !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
-            uppercaseGstin,
-          )
-        ) {
-          throw new BadRequestException(
-            'Invalid Indian GSTIN format. Expected 15 characters (e.g., 33AABCD1234E1Z5).',
-          );
+        const gstinValidation = validateGSTINFormat(uppercaseGstin);
+        if (!gstinValidation.valid) {
+          throw new BadRequestException(gstinValidation.error);
         }
         if (uppercaseGstin !== customer.gstin) {
           const existingGstin = await this.customerRepository.findOne({
@@ -459,13 +491,20 @@ export class CustomersService {
       const stateValidation = validateStateAndCode(
         targetState,
         targetStateCode,
-        cleanGstin || undefined,
       );
       if (!stateValidation.valid) {
         throw new BadRequestException(stateValidation.error);
       }
-      customer.state = targetState;
-      customer.state_code = targetStateCode;
+      const canonicalState = stateValidation.canonicalName || targetState;
+      const canonicalStateCode = stateValidation.code || targetStateCode.padStart(2, '0');
+
+      if (cleanGstin && cleanGstin.slice(0, 2) !== canonicalStateCode) {
+        throw new BadRequestException(
+          `GSTIN state code "${cleanGstin.slice(0, 2)}" must match the customer state code "${canonicalStateCode}" (${canonicalState}).`,
+        );
+      }
+      customer.state = canonicalState;
+      customer.state_code = canonicalStateCode;
     }
 
     // Email validation
@@ -485,8 +524,8 @@ export class CustomersService {
     // Opening Balance - Protected from arbitrary changes
     if (dto.opening_balance !== undefined) {
       const openingBalance = Number(dto.opening_balance);
-      if (openingBalance < 0) {
-        throw new BadRequestException('Opening balance cannot be negative.');
+      if (!Number.isFinite(openingBalance) || openingBalance < 0) {
+        throw new BadRequestException('Opening balance must be a valid non-negative amount.');
       }
       customer.opening_balance = openingBalance;
     }
@@ -523,13 +562,68 @@ export class CustomersService {
     }
 
     try {
-      return await this.customerRepository.save(customer);
+      return await this.dataSource.transaction(async (manager) => {
+        const savedCustomer = await manager.save(customer);
+        const openingBalanceDelta = Number(savedCustomer.opening_balance) - previousOpeningBalance;
+        if (openingBalanceDelta !== 0) {
+          const activeFy = await this.companyService.getActiveFinancialYear();
+          if (!activeFy) {
+            throw new BadRequestException('No active financial year found for opening balance posting.');
+          }
+          await this.postOpeningBalanceAdjustment(
+            manager,
+            savedCustomer.id,
+            openingBalanceDelta,
+            userId,
+            activeFy.id,
+          );
+        }
+        return savedCustomer;
+      });
     } catch (error: any) {
       if (error?.code === '23505') {
         throw new ConflictException('A customer with this mobile or GSTIN already exists.');
       }
       throw error;
     }
+  }
+
+  private async postOpeningBalanceAdjustment(
+    manager: EntityManager,
+    customerId: string,
+    adjustment: number,
+    userId: string,
+    financialYearId: string,
+  ): Promise<void> {
+    const arAccount = await this.accountingService.getAccountByCode('1100');
+    const openingEquityAccount = await this.accountingService.getAccountByCode('3200');
+    if (!arAccount || !openingEquityAccount) {
+      throw new BadRequestException(
+        'Opening balance accounts (1100 Accounts Receivable and 3200 Opening Balance Equity) must be configured.',
+      );
+    }
+
+    const amount = Math.abs(Number(adjustment.toFixed(2)));
+    await this.accountingService.postJournalEntry(
+      {
+        narration: `Customer opening balance adjustment ${customerId}`,
+        posting_date: new Date(),
+        source_type: JournalSourceType.OPENING,
+        source_id: customerId,
+        financial_year_id: financialYearId,
+        created_by_id: userId,
+        lines: adjustment > 0
+          ? [
+              { account_id: arAccount.id, debit: amount, credit: 0 },
+              { account_id: openingEquityAccount.id, debit: 0, credit: amount },
+            ]
+          : [
+              { account_id: openingEquityAccount.id, debit: amount, credit: 0 },
+              { account_id: arAccount.id, debit: 0, credit: amount },
+            ],
+      },
+      manager,
+    );
   }
 
   /**
@@ -577,7 +671,7 @@ export class CustomersService {
     );
 
     // Filter active credit notes
-    const postedCreditNotes = creditNotes.filter((cn) => cn.status !== 'CANCELLED');
+    const postedCreditNotes = creditNotes.filter((cn) => cn.status === 'POSTED');
     const totalCreditNotes = postedCreditNotes.reduce(
       (sum, cn) => sum + Number(cn.total_amount || 0),
       0,
@@ -617,7 +711,7 @@ export class CustomersService {
 
     // Derived net outstanding balance
     const outstandingBalance = Number(
-      (openingBalance + totalInvoiced - totalCreditNotes - totalPaid).toFixed(2),
+      (openingBalance + totalInvoiced - totalCreditNotes - totalAllocatedPayments).toFixed(2),
     );
 
     // Format invoices with calculated GST amount and payment info
@@ -657,7 +751,9 @@ export class CustomersService {
     });
 
     // Customer Ageing breakdown based on overdue posted invoices
-    const now = new Date().getTime();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const now = today.getTime();
     let current = 0;
     let days1_30 = 0;
     let days31_60 = 0;
@@ -669,7 +765,9 @@ export class CustomersService {
     for (const inv of postedInvoices) {
       const bal = Number(inv.balance_due) || 0;
       if (bal <= 0) continue;
-      const due = new Date(inv.due_date).getTime();
+      const dueDate = new Date(inv.due_date);
+      dueDate.setHours(0, 0, 0, 0);
+      const due = dueDate.getTime();
       let bucket = 'CURRENT';
 
       if (due >= now) {
@@ -740,7 +838,12 @@ export class CustomersService {
         ref_number: p.receipt_number,
         description: `Payment Receipt #${p.receipt_number} via ${p.payment_mode}`,
         debit: 0,
-        credit: Number(p.amount),
+        credit: Number(
+          (p.allocations || []).reduce(
+            (allocated, allocation) => allocated + Number(allocation.allocated_amount || 0),
+            0,
+          ).toFixed(2),
+        ),
         status: p.status,
       })),
     ].sort(
@@ -779,7 +882,10 @@ export class CustomersService {
         days31_60: Number(days31_60.toFixed(2)),
         days61_90: Number(days61_90.toFixed(2)),
         above90: Number(above90.toFixed(2)),
-        total_outstanding: outstandingBalance,
+        opening_balance: openingBalance,
+        total_outstanding: Number(
+          (current + days1_30 + days31_60 + days61_90 + above90).toFixed(2),
+        ),
         invoices: invoiceAgeingList,
       },
       invoices: formattedInvoices,

@@ -5,7 +5,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, EntityManager } from 'typeorm';
 import { ChartOfAccounts } from './entities/chart-of-accounts.entity';
 import { JournalEntry } from './entities/journal-entry.entity';
 import { JournalEntryLine } from './entities/journal-entry-line.entity';
@@ -69,7 +69,10 @@ export class AccountingService {
   }
 
   // Journal Entries Engine
-  async postJournalEntry(dto: PostJournalDto): Promise<JournalEntry> {
+  async postJournalEntry(
+    dto: PostJournalDto,
+    transactionManager?: EntityManager,
+  ): Promise<JournalEntry> {
     // 1. Validate at least two lines
     if (!dto.lines || dto.lines.length < 2) {
       throw new BadRequestException('A journal entry must contain at least two lines');
@@ -101,7 +104,9 @@ export class AccountingService {
 
     // 3. Check idempotency
     if (dto.idempotency_key) {
-      const existing = await this.journalRepository.findOne({
+      const existing = await (transactionManager
+        ? transactionManager.getRepository(JournalEntry)
+        : this.journalRepository).findOne({
         where: { idempotency_key: dto.idempotency_key },
         relations: ['lines'],
       });
@@ -110,12 +115,15 @@ export class AccountingService {
 
     let fyId = dto.financial_year_id;
     if (!fyId) {
-      const activeFy = await this.dataSource.getRepository(FinancialYear).findOne({ where: { status: FinancialYearStatus.ACTIVE } });
+      const activeFy = await (transactionManager
+        ? transactionManager.getRepository(FinancialYear)
+        : this.dataSource.getRepository(FinancialYear)).findOne({
+        where: { status: FinancialYearStatus.ACTIVE },
+      });
       fyId = activeFy?.id;
     }
 
-    // 4. Generate sequential entry number in atomic transaction
-    return this.dataSource.transaction(async (manager) => {
+    const createEntry = async (manager: EntityManager) => {
       const count = await manager.count(JournalEntry);
       const entry_number = `JRN/${new Date().getFullYear()}/${String(count + 1).padStart(5, '0')}`;
 
@@ -146,7 +154,11 @@ export class AccountingService {
         where: { id: savedEntry.id },
         relations: ['lines', 'lines.account'],
       });
-    });
+    };
+
+    return transactionManager
+      ? createEntry(transactionManager)
+      : this.dataSource.transaction(createEntry);
   }
 
   // Reverse Journal Entry
@@ -154,8 +166,12 @@ export class AccountingService {
     id: string,
     userId: string,
     reason: string,
+    transactionManager?: EntityManager,
   ): Promise<JournalEntry> {
-    const entry = await this.journalRepository.findOne({
+    const repository = transactionManager
+      ? transactionManager.getRepository(JournalEntry)
+      : this.journalRepository;
+    const entry = await repository.findOne({
       where: { id },
       relations: ['lines'],
     });
@@ -164,7 +180,7 @@ export class AccountingService {
       throw new BadRequestException('Journal entry is already reversed');
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const reverseEntry = async (manager: EntityManager) => {
       const count = await manager.count(JournalEntry);
       const reversal_entry_number = `REV/${new Date().getFullYear()}/${String(count + 1).padStart(5, '0')}`;
 
@@ -198,7 +214,11 @@ export class AccountingService {
       await manager.save(entry);
 
       return savedReversal;
-    });
+    };
+
+    return transactionManager
+      ? reverseEntry(transactionManager)
+      : this.dataSource.transaction(reverseEntry);
   }
 
   // Get Journal Register

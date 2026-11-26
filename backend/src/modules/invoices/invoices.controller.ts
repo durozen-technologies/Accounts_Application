@@ -8,14 +8,24 @@ import {
   Body,
   UseGuards,
   Res,
+  Headers,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { InvoicesService } from './invoices.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
+import {
+  CreateCreditNoteDto,
+  CreateInvoiceDto,
+  RecordInvoicePaymentDto,
+  UpdateInvoiceDto,
+} from './dto/invoice.dto';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('invoices')
 export class InvoicesController {
   constructor(private readonly invoicesService: InvoicesService) {}
@@ -26,7 +36,7 @@ export class InvoicesController {
   }
 
   @Post()
-  createDraft(@Body() data: any, @CurrentUser() user: any) {
+  createDraft(@Body() data: CreateInvoiceDto, @CurrentUser() user: any) {
     return this.invoicesService.createDraft(data, user.id);
   }
 
@@ -49,7 +59,7 @@ export class InvoicesController {
   @Put(':id')
   updateDraft(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: UpdateInvoiceDto,
     @CurrentUser() user: any,
   ) {
     return this.invoicesService.updateDraft(id, data, user.id);
@@ -82,16 +92,17 @@ export class InvoicesController {
   @Post(':id/payments')
   recordPayment(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: RecordInvoicePaymentDto,
     @CurrentUser() user: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
-    return this.invoicesService.recordPayment(id, data, user.id);
+    return this.invoicesService.recordPayment(id, data, user.id, idempotencyKey);
   }
 
   @Post(':id/credit-notes')
   createCreditNote(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: CreateCreditNoteDto,
     @CurrentUser() user: any,
   ) {
     return this.invoicesService.createCreditNote(id, data, user.id);

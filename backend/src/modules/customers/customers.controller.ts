@@ -19,6 +19,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { Role } from '../../shared/enums/role.enum';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.CEO, Role.ACCOUNTANT)
@@ -33,8 +34,11 @@ export class CustomersController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  create(@Body() createCustomerDto: CreateCustomerDto) {
-    return this.customersService.create(createCustomerDto);
+  create(
+    @Body() createCustomerDto: CreateCustomerDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.customersService.create(createCustomerDto, user.id);
   }
 
   @Get(':id')
@@ -46,8 +50,9 @@ export class CustomersController {
   update(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() updateCustomerDto: UpdateCustomerDto,
+    @CurrentUser() user: any,
   ) {
-    return this.customersService.update(id, updateCustomerDto);
+    return this.customersService.update(id, updateCustomerDto, user.id);
   }
 
   @Get(':id/ledger')

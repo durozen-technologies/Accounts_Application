@@ -27,24 +27,24 @@ export default function Header({
   };
 
   return (
-    <header className="min-h-16 py-3 border-b border-[#e8edf3] bg-white/95 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-20 gap-4">
+    <header className="sticky top-12 z-20 flex min-h-16 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/95 px-3 py-3 backdrop-blur-md sm:gap-4 sm:px-6 lg:top-0">
       <div className="min-w-0 flex-1">
         {eyebrow && (
           <p className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5] mb-0.5 truncate">
             {eyebrow}
           </p>
         )}
-        <h1 className="text-base sm:text-lg font-bold text-[#17223a] tracking-tight truncate">
+        <h1 className="break-words text-sm font-bold tracking-tight text-[#17223a] sm:truncate sm:text-lg">
           {title || 'Financial Management Dashboard'}
         </h1>
         {subtitle && (
-          <p className="text-xs text-[#758195] font-normal line-clamp-1 sm:line-clamp-none mt-0.5">
+          <p className="mt-0.5 line-clamp-2 text-[11px] font-normal text-[#758195] sm:line-clamp-none sm:text-xs">
             {subtitle}
           </p>
         )}
       </div>
 
-      <div className="flex items-center gap-2.5 shrink-0 ml-auto">
+      <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2.5">
         {/* Financial Year Badge */}
         <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#edf6f4] border border-[#c8ddfb] text-[#173e48] text-xs font-semibold whitespace-nowrap shrink-0">
           <Calendar className="h-3.5 w-3.5 text-[#173e48] shrink-0" />
@@ -62,23 +62,25 @@ export default function Header({
         <div className="flex items-center bg-[#f6f8fb] p-1 rounded-lg border border-[#e8edf3] shrink-0 whitespace-nowrap">
           <button
             onClick={() => switchRole('CEO')}
-            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all ${
+            className={`rounded-md px-1.5 py-1 text-[10px] font-semibold transition-all sm:px-2.5 sm:text-[11px] ${
               user?.role === 'CEO'
                 ? 'bg-[#173e48] text-white shadow-xs'
                 : 'text-[#758195] hover:text-[#17223a]'
             }`}
           >
-            CEO View
+            <span className="sm:hidden">CEO</span>
+            <span className="hidden sm:inline">CEO View</span>
           </button>
           <button
             onClick={() => switchRole('ACCOUNTANT')}
-            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all ${
+            className={`rounded-md px-1.5 py-1 text-[10px] font-semibold transition-all sm:px-2.5 sm:text-[11px] ${
               user?.role === 'ACCOUNTANT'
                 ? 'bg-[#173e48] text-white shadow-xs'
                 : 'text-[#758195] hover:text-[#17223a]'
             }`}
           >
-            Accountant View
+            <span className="sm:hidden">Acct.</span>
+            <span className="hidden sm:inline">Accountant View</span>
           </button>
         </div>
 
