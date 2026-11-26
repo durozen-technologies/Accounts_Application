@@ -12,10 +12,8 @@ import {
 import type { Response } from 'express';
 import {
   ReceivablesService,
-  CreateReceiptDto,
-  AllocateAdvanceDto,
-  ReverseReceiptDto,
 } from './receivables.service';
+import { CreateReceiptDto, AllocateAdvanceDto, ReverseReceiptDto } from './dto/receipt.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -23,6 +21,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('receipts')
 export class ReceivablesController {
   constructor(private readonly receivablesService: ReceivablesService) {}

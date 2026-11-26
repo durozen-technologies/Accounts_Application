@@ -111,6 +111,7 @@ export class AccountingService {
     dto: PostJournalDto,
     transactionManager?: EntityManager,
   ): Promise<JournalEntry> {
+    // Validate journal lines.
     if (!dto.lines || dto.lines.length < 2) {
       throw new BadRequestException(
         'A journal entry must contain at least two lines',
@@ -146,6 +147,7 @@ export class AccountingService {
       totalCredit += credit;
     }
 
+    // Compare amounts in paise to avoid floating-point differences.
     const debitPaise = Math.round(totalDebit * 100);
     const creditPaise = Math.round(totalCredit * 100);
 
@@ -172,6 +174,7 @@ export class AccountingService {
         }
       }
 
+      // Use the supplied financial year or find the active one.
       let financialYearId = dto.financial_year_id;
 
       if (!financialYearId) {
@@ -243,10 +246,12 @@ export class AccountingService {
       return result;
     };
 
+    // Reuse an existing transaction when supplied.
     if (transactionManager) {
       return execute(transactionManager);
     }
 
+    // Otherwise create a new transaction.
     return this.dataSource.transaction(execute);
   }
 
@@ -269,6 +274,7 @@ export class AccountingService {
     const execute = async (
       manager: EntityManager,
     ): Promise<JournalEntry> => {
+      // Lock the original journal entry during reversal.
       const entry = await manager.findOne(JournalEntry, {
         where: { id },
         relations: ['lines'],
@@ -318,8 +324,7 @@ export class AccountingService {
         reversalEntry,
       );
 
-      // Preserve original lines and create new lines
-      // with debit and credit swapped.
+      // Reverse the original debit and credit amounts.
       const reversedLines = entry.lines.map((line) =>
         manager.create(JournalEntryLine, {
           journal_entry_id: savedReversal.id,
@@ -334,7 +339,7 @@ export class AccountingService {
         reversedLines,
       );
 
-      // Keep the original journal and mark it reversed.
+      // Mark the original journal as reversed.
       entry.status = JournalStatus.REVERSED;
       entry.reversed_by_id = savedReversal.id;
 

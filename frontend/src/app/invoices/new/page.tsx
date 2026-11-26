@@ -12,22 +12,40 @@ import {
   ArrowLeft,
   Save,
   Send,
-  AlertCircle,
   AlertTriangle,
-  Percent,
 } from "lucide-react";
+
+interface Customer {
+  id: string;
+  name: string;
+  state?: string;
+  gstin?: string;
+  billing_address?: string;
+  state_code?: string | number;
+}
+
+interface ApiError {
+  response?: {
+    data?: {
+      error?: { message?: string };
+      message?: string;
+    };
+  };
+}
 
 interface LineItem {
   description: string;
   hsn_sac: string;
-  quantity: number;
+  quantity: number | "";
   unit: string;
-  unit_price: number;
-  discount_percent: number;
+  unit_price: number | "";
+  discount_percent: number | "";
   discount_amount: number;
-  tax_rate: number;
-  cess_rate: number;
+  tax_rate: number | "";
+  cess_rate: number | "";
 }
+
+const MAX_UNIT_PRICE = 500000;
 
 const INDIAN_STATES = [
   { code: "33", name: "Tamil Nadu" },
@@ -81,36 +99,31 @@ const GST_UNITS = [
 
 export default function NewInvoicePage() {
   const router = useRouter();
-  const [customers, setCustomers] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
-  const [invoiceDate, setInvoiceDate] = useState("2026-11-18");
-  const [dueDate, setDueDate] = useState("2026-12-03");
-  const [supplyDate, setSupplyDate] = useState("2026-11-18");
-  const [placeOfSupply, setPlaceOfSupply] = useState("Tamil Nadu");
+  const [invoiceDate, setInvoiceDate] = useState("");
+  const [dueDate, setDueDate] = useState("");
+  const [supplyDate, setSupplyDate] = useState("");
+  const [placeOfSupply, setPlaceOfSupply] = useState("");
   const [isReverseCharge, setIsReverseCharge] = useState(false);
-  const [notes, setNotes] = useState(
-    "Thank you for your business. Payment is due within 15 days.",
-  );
-  const [terms, setTerms] = useState(
-    "Payment via NEFT/RTGS/IMPS to Company account. Interest @ 18% p.a. applicable on overdue balance.",
-  );
+  const [notes, setNotes] = useState("");
+  const [terms, setTerms] = useState("");
 
   const [invoiceDiscount, setInvoiceDiscount] = useState<number>(0);
   const [errors, setErrors] = useState<{ [key: string]: string }>({});
   const [formError, setFormError] = useState("");
-  const [customerSearch, setCustomerSearch] = useState("");
 
   const [items, setItems] = useState<LineItem[]>([
     {
-      description: "Cloud Infrastructure & Enterprise Software Services",
-      hsn_sac: "998314",
-      quantity: 1,
-      unit: "MONTH",
-      unit_price: 50000,
-      discount_percent: 0,
+      description: "",
+      hsn_sac: "",
+      quantity: "",
+      unit: "",
+      unit_price: "",
+      discount_percent: "",
       discount_amount: 0,
-      tax_rate: 18,
-      cess_rate: 0,
+      tax_rate: "",
+      cess_rate: "",
     },
   ]);
 
@@ -120,12 +133,6 @@ export default function NewInvoicePage() {
     api.get("/customers").then((res) => {
       const custs = res.data.data || [];
       setCustomers(custs);
-      if (custs.length > 0) {
-        setSelectedCustomerId(custs[0].id);
-        if (custs[0].state) {
-          setPlaceOfSupply(custs[0].state);
-        }
-      }
     });
   }, []);
 
@@ -151,14 +158,14 @@ export default function NewInvoicePage() {
       ...items,
       {
         description: "",
-        hsn_sac: "998314",
-        quantity: 1,
-        unit: "NOS",
-        unit_price: 0,
-        discount_percent: 0,
+        hsn_sac: "",
+        quantity: "",
+        unit: "",
+        unit_price: "",
+        discount_percent: "",
         discount_amount: 0,
-        tax_rate: 18,
-        cess_rate: 0,
+        tax_rate: "",
+        cess_rate: "",
       },
     ]);
   };
@@ -168,9 +175,17 @@ export default function NewInvoicePage() {
     setItems(items.filter((_, i) => i !== idx));
   };
 
-  const updateItem = (idx: number, field: keyof LineItem, val: any) => {
+  const updateItem = (idx: number, field: keyof LineItem, val: LineItem[keyof LineItem]) => {
+    if (field === "unit_price" && Number(val) > MAX_UNIT_PRICE) {
+      setErrors((prev) => ({
+        ...prev,
+        [`item_${idx}_unit_price`]: "Rate cannot exceed ₹5,00,000.",
+      }));
+      return;
+    }
+
     const updated = [...items];
-    (updated[idx] as any)[field] = val;
+    updated[idx] = { ...updated[idx], [field]: val };
     setItems(updated);
     setErrors((prev) => {
       const copy = { ...prev };
@@ -178,6 +193,7 @@ export default function NewInvoicePage() {
       delete copy[`item_${idx}_quantity`];
       delete copy[`item_${idx}_unit_price`];
       delete copy[`item_${idx}_discount_percent`];
+      delete copy[`item_${idx}_tax_rate`];
       return copy;
     });
   };
@@ -196,38 +212,60 @@ export default function NewInvoicePage() {
   let totalSgst = 0;
   let totalIgst = 0;
   let totalCess = 0;
+  const taxableLines: { taxableValue: number; taxRate: number; cessRate: number }[] = [];
 
   items.forEach((itm) => {
     const qty = Number(itm.quantity) || 0;
     const rate = Number(itm.unit_price) || 0;
-    const lineSub = qty * rate;
+    const lineSub = Number((qty * rate).toFixed(2));
     const discPct = Number(itm.discount_percent) || 0;
     const lineDisc =
       discPct > 0
-        ? (lineSub * discPct) / 100
-        : Number(itm.discount_amount) || 0;
-    const taxable = Math.max(0, lineSub - lineDisc);
+        ? Number(((lineSub * discPct) / 100).toFixed(2))
+        : Number((Number(itm.discount_amount) || 0).toFixed(2));
+    const taxable = Math.max(0, Number((lineSub - lineDisc).toFixed(2)));
     const taxRate = Number(itm.tax_rate) || 0;
     const cessRate = Number(itm.cess_rate) || 0;
 
     grossSubtotal += lineSub;
     totalLineDiscounts += lineDisc;
     lineTaxableSum += taxable;
-
-    if (isInterState) {
-      totalIgst += (taxable * taxRate) / 100;
-    } else {
-      totalCgst += (taxable * (taxRate / 2)) / 100;
-      totalSgst += (taxable * (taxRate / 2)) / 100;
-    }
-
-    if (cessRate > 0) {
-      totalCess += (taxable * cessRate) / 100;
-    }
+    taxableLines.push({ taxableValue: taxable, taxRate, cessRate });
   });
 
   const invoiceDisc = Math.max(0, Number(invoiceDiscount) || 0);
-  const finalTaxableSubtotal = Math.max(0, lineTaxableSum - invoiceDisc);
+  let remainingInvoiceDiscount = invoiceDisc;
+  taxableLines.forEach((line, index) => {
+    const discountShare =
+      index === taxableLines.length - 1
+        ? remainingInvoiceDiscount
+        : lineTaxableSum > 0
+          ? Number(((line.taxableValue / lineTaxableSum) * invoiceDisc).toFixed(2))
+          : 0;
+    remainingInvoiceDiscount = Number(
+      (remainingInvoiceDiscount - discountShare).toFixed(2),
+    );
+    const taxableValue = Number((line.taxableValue - discountShare).toFixed(2));
+    const cgst = isInterState
+      ? 0
+      : Number(((taxableValue * (line.taxRate / 2)) / 100).toFixed(2));
+    const sgst = isInterState
+      ? 0
+      : Number(((taxableValue * (line.taxRate / 2)) / 100).toFixed(2));
+    const igst = isInterState
+      ? Number(((taxableValue * line.taxRate) / 100).toFixed(2))
+      : 0;
+    const cess = Number(((taxableValue * line.cessRate) / 100).toFixed(2));
+    totalCgst += cgst;
+    totalSgst += sgst;
+    totalIgst += igst;
+    totalCess += cess;
+  });
+
+  const finalTaxableSubtotal = Math.max(
+    0,
+    Number((lineTaxableSum - invoiceDisc).toFixed(2)),
+  );
   const recipientReverseChargeLiability =
     totalCgst + totalSgst + totalIgst + totalCess;
   const rawTotal =
@@ -260,14 +298,33 @@ export default function NewInvoicePage() {
         if (!itm.description || !itm.description.trim()) {
           errs[`item_${idx}_description`] = `Please enter a description for line item #${idx + 1}.`;
         }
-        if (Number(itm.quantity) <= 0) {
+        const quantity = Number(itm.quantity);
+        const unitPrice = Number(itm.unit_price);
+        const lineSubtotal = quantity * unitPrice;
+        const discountPercent = Number(itm.discount_percent) || 0;
+        const discountAmount = Number(itm.discount_amount) || 0;
+        if (!Number.isFinite(quantity) || quantity <= 0) {
           errs[`item_${idx}_quantity`] = `Please enter a quantity greater than zero for line item #${idx + 1}.`;
         }
-        if (Number(itm.unit_price) <= 0) {
+        if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
           errs[`item_${idx}_unit_price`] = `Please enter a rate greater than zero for line item #${idx + 1}.`;
+        } else if (unitPrice > MAX_UNIT_PRICE) {
+          errs[`item_${idx}_unit_price`] = `Rate cannot exceed ₹5,00,000 for line item #${idx + 1}.`;
         }
-        if (Number(itm.discount_percent) < 0 || Number(itm.discount_percent) > 100) {
+        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) {
           errs[`item_${idx}_discount_percent`] = `Line item #${idx + 1}: Discount % must be between 0 and 100.`;
+        }
+        if (!Number.isFinite(discountAmount) || discountAmount < 0) {
+          errs[`item_${idx}_discount_amount`] = `Line item #${idx + 1}: Discount amount must be a non-negative number.`;
+        } else if (
+          Number.isFinite(lineSubtotal) &&
+          discountPercent === 0 &&
+          discountAmount > lineSubtotal
+        ) {
+          errs[`item_${idx}_discount_amount`] = `Line item #${idx + 1}: Discount cannot exceed the line subtotal.`;
+        }
+        if (itm.tax_rate === "") {
+          errs[`item_${idx}_tax_rate`] = `Please select a GST rate for line item #${idx + 1}.`;
         }
       });
     }
@@ -275,7 +332,6 @@ export default function NewInvoicePage() {
     if (invoiceDisc > lineTaxableSum) {
       errs.invoiceDiscount = "Invoice-level discount cannot exceed total taxable amount.";
     }
-
     return errs;
   };
 
@@ -296,13 +352,21 @@ export default function NewInvoicePage() {
         customer_id: selectedCustomerId,
         invoice_date: invoiceDate,
         due_date: dueDate,
-        supply_date: supplyDate,
+        supply_date: supplyDate || undefined,
         place_of_supply: placeOfSupply,
         is_reverse_charge: isReverseCharge,
         discount_amount: invoiceDisc,
         notes,
         terms,
-        items,
+        items: items.map((item) => ({
+          ...item,
+          quantity: Number(item.quantity),
+          unit_price: Number(item.unit_price),
+          discount_percent: Number(item.discount_percent) || 0,
+          discount_amount: Number(item.discount_amount) || 0,
+          tax_rate: Number(item.tax_rate) || 0,
+          cess_rate: Number(item.cess_rate) || 0,
+        })),
       });
 
       const invoiceId = res.data.data.id;
@@ -320,8 +384,9 @@ export default function NewInvoicePage() {
       }
 
       router.push("/invoices");
-    } catch (err: any) {
-      const msg = err.response?.data?.error?.message || "Failed to save invoice";
+    } catch (err: unknown) {
+      const requestError = err as ApiError;
+      const msg = requestError.response?.data?.error?.message || "Failed to save invoice";
       setFormError(msg);
       alert(msg);
     } finally {
@@ -340,7 +405,7 @@ export default function NewInvoicePage() {
           subtitle="Compliant Indian GST invoicing with reverse charge, multi-rate tax, and double-entry ledger integration"
         />
 
-        <div className="p-6 space-y-6 max-w-6xl mx-auto w-full">
+        <div className="mx-auto w-full max-w-6xl space-y-6 p-4 sm:p-6">
           {formError && (
             <div className="p-4 bg-[#feecef] border border-[#f5c6cb] rounded-lg text-[#d75a67] text-xs font-semibold flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -349,18 +414,18 @@ export default function NewInvoicePage() {
           )}
 
           {/* Top Actions Bar */}
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <button
               onClick={() => router.back()}
               className="flex items-center gap-2 text-xs font-semibold text-[#758195] hover:text-[#17223a]"
             >
               <ArrowLeft className="h-4 w-4" /> Back to Invoices
             </button>
-            <div className="flex items-center gap-3">
+            <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3">
               <button
                 disabled={submitting}
                 onClick={() => handleSubmit(false)}
-                className="px-4 py-2 rounded-lg bg-white border border-[#e8edf3] text-[#17223a] text-xs font-semibold hover:bg-[#f6f8fb] flex items-center gap-1.5 shadow-xs"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#e8edf3] bg-white px-4 py-2 text-xs font-semibold text-[#17223a] shadow-xs hover:bg-[#f6f8fb] sm:w-auto"
               >
                 <Save className="h-4 w-4 text-[#758195]" />
                 <span>Save Draft (No Statutory #)</span>
@@ -368,7 +433,7 @@ export default function NewInvoicePage() {
               <button
                 disabled={submitting}
                 onClick={() => handleSubmit(true)}
-                className="px-5 py-2 rounded-lg bg-[#173e48] hover:bg-[#2059bd] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#173e48] px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#2059bd] sm:w-auto"
               >
                 <Send className="h-4 w-4 text-[#d5ad78]" />
                 <span>Post & Assign Statutory #</span>
@@ -376,7 +441,7 @@ export default function NewInvoicePage() {
             </div>
           </div>
 
-          <div className="bg-white rounded-xl border border-[#e8edf3] p-6 shadow-xs space-y-6">
+          <div className="space-y-6 rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs sm:p-6">
             {/* Header Details Grid */}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div className="md:col-span-2">
@@ -535,6 +600,7 @@ export default function NewInvoicePage() {
                       : "border-[#e8edf3] focus:ring-[#367b80]"
                   }`}
                 >
+                  <option value="">-- Select Place of Supply --</option>
                   {INDIAN_STATES.map((st) => (
                     <option key={st.code} value={st.name}>
                       {st.name} (Code: {st.code})
@@ -573,7 +639,9 @@ export default function NewInvoicePage() {
             <div className="p-3 bg-[#edf6f4] border border-[#dfe5e4] rounded-lg flex items-center justify-between text-xs">
               <div className="flex items-center gap-2 text-[#173e48] font-medium">
                 <span className="font-bold">GST Classification:</span>
-                {isInterState ? (
+                {!placeOfSupply ? (
+                  <span className="text-[#758195]">Select place of supply</span>
+                ) : isInterState ? (
                   <span className="text-[#c18a2a] font-bold bg-[#fff4df] px-2.5 py-0.5 rounded border border-[#f3e5c9]">
                     Inter-State Supply (IGST Applicable)
                   </span>
@@ -589,7 +657,7 @@ export default function NewInvoicePage() {
                 )}
               </div>
               <div className="text-[#758195] text-[11px]">
-                Origin: Tamil Nadu (33) → Destination: {placeOfSupply}
+                Origin: Tamil Nadu (33) → Destination: {placeOfSupply || "Not selected"}
               </div>
             </div>
 
@@ -644,6 +712,7 @@ export default function NewInvoicePage() {
                     errors[`item_${idx}_quantity`],
                     errors[`item_${idx}_unit_price`],
                     errors[`item_${idx}_discount_percent`],
+                    errors[`item_${idx}_tax_rate`],
                   ].filter(Boolean);
 
                   return (
@@ -723,7 +792,9 @@ export default function NewInvoicePage() {
                                 updateItem(
                                   idx,
                                   "quantity",
-                                  Number(e.target.value),
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
                                 )
                               }
                               className={`${inputClass} ${
@@ -748,6 +819,7 @@ export default function NewInvoicePage() {
                               }
                               className={`${inputClass} px-0.5`}
                             >
+                              <option value="">Select</option>
                               {GST_UNITS.map((u) => (
                                 <option key={u.code} value={u.code}>
                                   {u.code}
@@ -773,9 +845,12 @@ export default function NewInvoicePage() {
                                 updateItem(
                                   idx,
                                   "unit_price",
-                                  Number(e.target.value),
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
                                 )
                               }
+                              max={MAX_UNIT_PRICE}
                               className={`${inputClass} text-right font-medium ${
                                 errors[`item_${idx}_unit_price`]
                                   ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
@@ -795,12 +870,15 @@ export default function NewInvoicePage() {
                               type="number"
                               min="0"
                               max="100"
+                              step="1"
                               value={itm.discount_percent}
                               onChange={(e) =>
                                 updateItem(
                                   idx,
                                   "discount_percent",
-                                  Number(e.target.value),
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
                                 )
                               }
                               className={`${inputClass} ${
@@ -815,20 +893,24 @@ export default function NewInvoicePage() {
                               htmlFor={`invoice-item-${idx}-tax-rate`}
                               className={labelClass}
                             >
-                              GST %
+                              GST % <span className="text-[#d75a67]">*</span>
                             </label>
                             <select
                               id={`invoice-item-${idx}-tax-rate`}
+                              required
                               value={itm.tax_rate}
                               onChange={(e) =>
                                 updateItem(
                                   idx,
                                   "tax_rate",
-                                  Number(e.target.value),
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
                                 )
                               }
                               className={`${inputClass} px-0.5 font-semibold`}
                             >
+                              <option value="">Select</option>
                               <option value="18">18%</option>
                               <option value="12">12%</option>
                               <option value="5">5%</option>
@@ -853,7 +935,9 @@ export default function NewInvoicePage() {
                                 updateItem(
                                   idx,
                                   "cess_rate",
-                                  Number(e.target.value),
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
                                 )
                               }
                               className={inputClass}
@@ -1066,7 +1150,6 @@ export default function NewInvoicePage() {
                     {formatINR(roundedTotal)}
                   </span>
                 </div>
-
                 <div className="text-[10px] text-[#a5bfbf] pt-1">
                   Drafts do not consume statutory final numbers. Posted invoices
                   post double-entry ledger entries to Accounts Receivable &

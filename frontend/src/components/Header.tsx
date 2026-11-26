@@ -51,7 +51,6 @@ export default function Header({
   const pageContext = `${eyebrow || ''} ${title || ''}`.toLowerCase();
 
   const getAuditModule = () => {
-    // Financial Reports
     if (
       pageContext.includes('financial report') ||
       pageContext.includes('executive report') ||
@@ -136,7 +135,7 @@ export default function Header({
     : `/audit?module=${auditModule}&returnTo=${encodeURIComponent(currentPageUrl)}`;
 
   return (
-    <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/90 py-2 pl-14 pr-3 backdrop-blur-md sm:gap-3 sm:pl-14 sm:pr-4 md:px-6">
+    <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/95 py-3 pl-14 pr-3 backdrop-blur-md sm:gap-4 sm:pl-14 sm:pr-6 md:px-6">
       {/* Page Title */}
       <div className="min-w-0 flex-1">
         {eyebrow && (
@@ -145,19 +144,19 @@ export default function Header({
           </p>
         )}
 
-        <h1 className="truncate text-sm font-bold tracking-tight text-[#17223a] sm:text-base md:text-lg">
+        <h1 className="break-words text-sm font-bold tracking-tight text-[#17223a] sm:truncate sm:text-lg">
           {title || 'Financial Management Dashboard'}
         </h1>
 
         {subtitle && (
-          <p className="mt-0.5 truncate text-[10px] font-normal text-[#758195] sm:text-xs">
+          <p className="mt-0.5 line-clamp-2 text-[11px] font-normal text-[#758195] sm:line-clamp-none sm:text-xs">
             {subtitle}
           </p>
         )}
       </div>
 
       {/* Header Actions */}
-      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
+      <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
         {/* Financial Year Selector */}
         <div className="relative hidden items-center sm:flex">
           <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#173e48]" />

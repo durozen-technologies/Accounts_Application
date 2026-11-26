@@ -1,13 +1,14 @@
 
 import * as dotenv from 'dotenv';
 dotenv.config();
-
-import { DataSource } from 'typeorm';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
+import { DataSource, In } from 'typeorm';
 import { Customer } from './entities/customer.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { CustomerPayment } from '../receivables/entities/customer-payment.entity';
 import { PaymentAllocation } from '../receivables/entities/payment-allocation.entity';
 import { CreditNote } from '../invoices/entities/credit-note.entity';
+import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { CustomersService } from './customers.service';
 import { CustomersController } from './customers.controller';
 import { CreateCustomerDto } from './dto/create-customer.dto';
@@ -15,6 +16,7 @@ import { UpdateCustomerDto } from './dto/update-customer.dto';
 import { CustomerStatus } from '../../shared/enums/customer-status.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { PaymentMode } from '../../shared/enums/payment-mode.enum';
 import {
   BadRequestException,
   ConflictException,
@@ -23,6 +25,14 @@ import {
 } from '@nestjs/common';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
+import { AccountingService } from '../accounting/accounting.service';
+import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
+import { JournalEntry } from '../accounting/entities/journal-entry.entity';
+import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
+import { CompanyService } from '../company/company.service';
+import { CompanySettings } from '../company/entities/company-settings.entity';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 interface TestResult {
   scenarioNumber: number;
@@ -74,16 +84,54 @@ async function runTests() {
   const allocationRepo = dataSource.getRepository(PaymentAllocation);
   const creditNoteRepo = dataSource.getRepository(CreditNote);
 
-  // Mock AuditService for verification tests
-  const mockAuditService = {
-    log: async () => undefined,
-  };
+  // Mock audit logging so this verification script does not create test audit rows.
+  const mockAuditService = { log: async () => undefined };
 
-  const customersService = new CustomersService(
-    customerRepo,
-    mockAuditService as any,
+  const accountingService = new AccountingService(
+    dataSource.getRepository(ChartOfAccounts),
+    dataSource.getRepository(JournalEntry),
+    dataSource.getRepository(JournalEntryLine),
+    dataSource,
   );
 
+ const companyService = new CompanyService(
+  dataSource.getRepository(CompanySettings),
+  {
+    log: async () => undefined,
+  } as any,
+  {
+    getFinancialYears: async () =>
+      dataSource.getRepository(FinancialYear).find(),
+
+    getActiveFinancialYear: async () =>
+      dataSource.getRepository(FinancialYear).findOne({
+        where: { status: FinancialYearStatus.ACTIVE },
+      }),
+  } as any,
+);
+
+  const testActor = (await dataSource.query('SELECT id FROM users LIMIT 1'))[0];
+  if (!testActor?.id) {
+    throw new Error('Customer verification requires at least one existing user for accounting entries.');
+  }
+
+  const defaultAuditActor = { user_id: testActor.id as string, ip_address: null };
+
+  class VerificationCustomersService extends CustomersService {
+    constructor() {
+      super(customerRepo, mockAuditService as any, accountingService, companyService, dataSource);
+    }
+
+    create(dto: CreateCustomerDto, actor = defaultAuditActor) {
+      return super.create(dto, actor);
+    }
+
+    update(id: string, dto: UpdateCustomerDto, actor = defaultAuditActor) {
+      return super.update(id, dto, actor);
+    }
+  }
+
+  const customersService = new VerificationCustomersService();
   const customersController = new CustomersController(customersService);
 
   // Clean up previous test artifacts
@@ -98,6 +146,8 @@ async function runTests() {
   let testCust1Id = '';
   let testCust2Id = '';
   let testCust3Id = '';
+  let testInvoiceId = '';
+  let testPaymentId = '';
 
   // ----------------------------------------------------
   // TEST SCENARIOS 1 TO 20 (AS PER SRS & SPECIFICATION)
@@ -395,7 +445,7 @@ async function runTests() {
     recordResult(9, 'Reject duplicate GSTIN', false, err.message);
   }
 
-  // Scenario 10: Validate state and state code
+  // Scenario 10: Reject invalid state code
   try {
     let stateMismatchRejected = false;
 
@@ -497,6 +547,71 @@ async function runTests() {
 
   // Scenario 15: Calculate outstanding balance correctly
   try {
+    const activeFy = await companyService.getActiveFinancialYear();
+    const receivingAccount = await dataSource
+      .getRepository(CashBankAccount)
+      .findOne({ where: { account_name: 'HDFC Current Account' } });
+    if (!activeFy || !receivingAccount || !testActor.id) {
+      throw new Error('Test financial year, receiving account, or user is missing.');
+    }
+
+    const invoiceDate = new Date();
+    const dueDate = new Date(invoiceDate);
+    dueDate.setDate(dueDate.getDate() + 15);
+    const testInvoice = await invoiceRepo.save(
+      invoiceRepo.create({
+        invoice_number: `TEST-ADVANCE-${Date.now()}`,
+        customer_id: testCust1Id,
+        invoice_date: invoiceDate,
+        due_date: dueDate,
+        subtotal: 1000,
+        discount_amount: 0,
+        taxable_amount: 1000,
+        cgst_amount: 0,
+        sgst_amount: 0,
+        igst_amount: 0,
+        cess_amount: 0,
+        total_amount: 1000,
+        rounding_adjustment: 0,
+        amount_paid: 0,
+        balance_due: 1000,
+        status: InvoiceStatus.POSTED,
+        financial_year_id: activeFy.id,
+        created_by_id: testActor.id,
+      }),
+    );
+    testInvoiceId = testInvoice.id;
+
+    const testPayment = await paymentRepo.save(
+      paymentRepo.create({
+        receipt_number: `TEST-ADVANCE-REC-${Date.now()}`,
+        customer_id: testCust1Id,
+        payment_date: invoiceDate,
+        amount: 700,
+        unallocated_amount: 700,
+        payment_mode: PaymentMode.BANK_TRANSFER,
+        receiving_account_id: receivingAccount.id,
+        status: PaymentStatus.POSTED,
+        financial_year_id: activeFy.id,
+        created_by_id: testActor.id,
+      }),
+    );
+    testPaymentId = testPayment.id;
+
+    await allocationRepo.save(
+      allocationRepo.create({
+        payment_id: testPayment.id,
+        invoice_id: testInvoice.id,
+        allocated_amount: 200,
+      }),
+    );
+    testPayment.unallocated_amount = 500;
+    await paymentRepo.save(testPayment);
+    testInvoice.amount_paid = 200;
+    testInvoice.balance_due = 800;
+    testInvoice.status = InvoiceStatus.PARTIALLY_PAID;
+    await invoiceRepo.save(testInvoice);
+
     const ledgerData = await customersService.getLedger(testCust1Id);
 
     const expected = Number(
@@ -504,17 +619,25 @@ async function runTests() {
         ledgerData.summary.opening_balance +
         ledgerData.summary.total_invoiced -
         ledgerData.summary.total_credit_notes -
-        ledgerData.summary.total_paid
+        ledgerData.summary.total_allocated_payments
       ).toFixed(2),
     );
 
-    const ok = ledgerData.summary.outstanding_balance === expected;
+    const customerFromList = (await customersService.findAll()).find(
+      (customer) => customer.id === testCust1Id,
+    );
+    const ok =
+      ledgerData.summary.outstanding_balance === expected &&
+      ledgerData.summary.total_paid === 700 &&
+      ledgerData.summary.total_allocated_payments === 200 &&
+      ledgerData.summary.unallocated_advances === 500 &&
+      customerFromList?.outstanding_balance === expected;
 
     recordResult(
       15,
-      'Calculate outstanding balance correctly',
-      ok,
-      `Formula verified: ₹${expected} equals summary outstanding balance.`,
+      'Allocated receipts reduce receivables; unallocated advances do not',
+      Boolean(ok),
+      `₹700 received, ₹200 allocated, ₹500 advance; receivable is ₹${expected}.`,
     );
   } catch (err: any) {
     recordResult(15, 'Calculate outstanding balance correctly', false, err.message);
@@ -586,7 +709,7 @@ async function runTests() {
     const ledgerData = await customersService.getLedger(testCust1Id);
     const unallocated = ledgerData.summary.unallocated_advances;
 
-    const ok = typeof unallocated === 'number' && unallocated >= 0;
+    const ok = typeof unallocated === 'number' && unallocated === 500;
 
     recordResult(
       19,
@@ -628,12 +751,34 @@ async function runTests() {
   }
 
   // Clean up
-  await customerRepo.delete([
-    testCust1Id,
-    testCust2Id,
-    testCust3Id,
-  ]);
+  if (testPaymentId) {
+    await allocationRepo.delete({ payment_id: testPaymentId });
+    await paymentRepo.delete({ id: testPaymentId });
+  }
 
+  if (testInvoiceId) {
+    await invoiceRepo.delete({ id: testInvoiceId });
+  }
+
+  const testCustomerIds = [testCust1Id, testCust2Id, testCust3Id].filter(
+    (id): id is string => Boolean(id),
+  );
+
+  if (testCustomerIds.length > 0) {
+    const journalRepository = dataSource.getRepository(JournalEntry);
+    const journalLineRepository = dataSource.getRepository(JournalEntryLine);
+    const openingEntries = await journalRepository.find({
+      where: { source_type: JournalSourceType.OPENING, source_id: In(testCustomerIds) },
+    });
+    const openingEntryIds = openingEntries.map((entry) => entry.id);
+
+    if (openingEntryIds.length > 0) {
+      await journalLineRepository.delete({ journal_entry_id: In(openingEntryIds) });
+      await journalRepository.delete({ id: In(openingEntryIds) });
+    }
+
+    await customerRepo.delete(testCustomerIds);
+  }
   console.log('\n🧹 Cleaned up temporary test customer rows from PostgreSQL.');
 
   await dataSource.destroy();

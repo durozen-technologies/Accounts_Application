@@ -17,6 +17,13 @@ import { AuditService } from '../audit/audit.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { INDIAN_STATES } from '../customers/constants/indian-states.constant';
+import {
+  CreateCreditNoteDto,
+  CreateInvoiceDto,
+  RecordInvoicePaymentDto,
+  UpdateInvoiceDto,
+} from './dto/invoice.dto';
 import PDFDocument = require('pdfkit');
 
 @Injectable()
@@ -66,6 +73,24 @@ export class InvoicesService {
       invoice.status = InvoiceStatus.POSTED;
     }
     return invoice;
+  }
+
+  private isInterStateSupply(
+    placeOfSupply: string | undefined,
+    customerState: string,
+    companyStateCode: string,
+  ): boolean {
+    const place = (placeOfSupply || customerState).trim().toLowerCase();
+    const state = INDIAN_STATES.find(
+      (item) => item.name.toLowerCase() === place || item.code === place,
+    );
+    if (!state) {
+      throw new BadRequestException('Place of Supply must be a valid Indian state or territory.');
+    }
+    if (!companyStateCode) {
+      throw new BadRequestException('Company State Code is required to determine GST applicability.');
+    }
+    return state.code !== companyStateCode;
   }
 
   async findAll(): Promise<Invoice[]> {
@@ -572,12 +597,6 @@ export class InvoicesService {
     let subtotal = 0;
     let totalLineDiscount = 0;
     let totalTaxable = 0;
-    let totalCgst = 0;
-    let totalSgst = 0;
-    let totalIgst = 0;
-    let totalCess = 0;
-    let unroundedInvoiceTotal = 0;
-
     const itemsToSave: Partial<InvoiceItem>[] = [];
 
     const rawItems = dto.items || [];
@@ -592,19 +611,31 @@ export class InvoicesService {
       }
 
       const qty = Number(item.quantity);
-      if (isNaN(qty) || qty <= 0) {
+      if (!Number.isFinite(qty) || qty <= 0) {
         throw new BadRequestException(`Line item #${i + 1} quantity must be greater than zero.`);
       }
 
       const rate = Number(item.unit_price);
-      if (isNaN(rate) || rate < 0) {
-        throw new BadRequestException(`Line item #${i + 1} unit price cannot be negative.`);
+      if (!Number.isFinite(rate) || rate <= 0) {
+        throw new BadRequestException(`Line item #${i + 1} unit rate must be a valid amount greater than zero.`);
+      }
+      if (rate > 500000) {
+        throw new BadRequestException(`Line item #${i + 1} unit rate cannot exceed ₹5,00,000.`);
       }
 
       const lineSubtotal = Number((qty * rate).toFixed(2));
 
       // Defined calculation order for discounts
-      const discountPct = Number(item.discount_percent) || 0;
+      const discountPct =
+        item.discount_percent === undefined ? 0 : Number(item.discount_percent);
+      if (!Number.isFinite(discountPct)) {
+        throw new BadRequestException(`Line item #${i + 1} discount percentage must be a valid number.`);
+      }
+      const fixedDiscount =
+        item.discount_amount === undefined ? 0 : Number(item.discount_amount);
+      if (!Number.isFinite(fixedDiscount) || fixedDiscount < 0) {
+        throw new BadRequestException(`Line item #${i + 1} discount amount must be a valid non-negative amount.`);
+      }
       if (discountPct < 0 || discountPct > 100) {
         throw new BadRequestException(`Line item #${i + 1} discount percentage must be between 0 and 100.`);
       }
@@ -612,8 +643,8 @@ export class InvoicesService {
       let lineDiscount = 0;
       if (discountPct > 0) {
         lineDiscount = Number(((lineSubtotal * discountPct) / 100).toFixed(2));
-      } else if (Number(item.discount_amount) > 0) {
-        lineDiscount = Number(Number(item.discount_amount).toFixed(2));
+      } else if (fixedDiscount > 0) {
+        lineDiscount = Number(fixedDiscount.toFixed(2));
       }
 
       if (lineDiscount > lineSubtotal) {
@@ -621,14 +652,14 @@ export class InvoicesService {
       }
 
       const taxableVal = Math.max(0, Number((lineSubtotal - lineDiscount).toFixed(2)));
-      const taxRate = Number(item.tax_rate) !== undefined && !isNaN(Number(item.tax_rate)) ? Number(item.tax_rate) : 18;
-      if (taxRate < 0) {
-        throw new BadRequestException(`Line item #${i + 1} tax rate cannot be negative.`);
+      const taxRate = Number(item.tax_rate);
+      if (![0, 5, 12, 18, 28].includes(taxRate)) {
+        throw new BadRequestException(`Line item #${i + 1} tax rate must be 0%, 5%, 12%, 18%, or 28%.`);
       }
 
-      const cessRate = Number(item.cess_rate) || 0;
-      if (cessRate < 0) {
-        throw new BadRequestException(`Line item #${i + 1} cess rate cannot be negative.`);
+      const cessRate = item.cess_rate === undefined ? 0 : Number(item.cess_rate);
+      if (!Number.isFinite(cessRate) || cessRate < 0) {
+        throw new BadRequestException(`Line item #${i + 1} cess rate must be a valid non-negative percentage.`);
       }
 
       let cgst = 0;
@@ -655,12 +686,6 @@ export class InvoicesService {
       subtotal += lineSubtotal;
       totalLineDiscount += lineDiscount;
       totalTaxable += taxableVal;
-      totalCgst += cgst;
-      totalSgst += sgst;
-      totalIgst += igst;
-      totalCess += cess;
-      unroundedInvoiceTotal += lineTotal;
-
       itemsToSave.push({
         description: item.description || item.item_description || 'Item',
         hsn_sac: item.hsn_sac || item.hsn_sac_code || '',
@@ -681,30 +706,82 @@ export class InvoicesService {
       });
     }
 
-    // Invoice-level discount (if any)
-    const invoiceDiscount = Number(dto.discount_amount) || 0;
+    const invoiceDiscount =
+      dto.discount_amount === undefined ? 0 : Number(dto.discount_amount);
+    if (!Number.isFinite(invoiceDiscount) || invoiceDiscount < 0 || invoiceDiscount > totalTaxable) {
+      throw new BadRequestException('Invoice discount must be non-negative and cannot exceed the taxable value.');
+    }
+
+    let remainingDiscount = invoiceDiscount;
+    let finalCgst = 0;
+    let finalSgst = 0;
+    let finalIgst = 0;
+    let finalCess = 0;
+    let netBeforeRounding = 0;
+    const finalItems = itemsToSave.map((item, index) => {
+      const lineTaxable = Number(item.taxable_value) || 0;
+      const discountShare =
+        index === itemsToSave.length - 1
+          ? remainingDiscount
+          : totalTaxable > 0
+            ? Number(((lineTaxable / totalTaxable) * invoiceDiscount).toFixed(2))
+            : 0;
+      remainingDiscount = Number((remainingDiscount - discountShare).toFixed(2));
+      const taxableValue = Number((lineTaxable - discountShare).toFixed(2));
+      const taxRate = Number(item.tax_rate) || 0;
+      const cessRate = Number(item.cess_rate) || 0;
+      const cgst = isInterState ? 0 : Number(((taxableValue * (taxRate / 2)) / 100).toFixed(2));
+      const sgst = isInterState ? 0 : Number(((taxableValue * (taxRate / 2)) / 100).toFixed(2));
+      const igst = isInterState ? Number(((taxableValue * taxRate) / 100).toFixed(2)) : 0;
+      const cess = Number(((taxableValue * cessRate) / 100).toFixed(2));
+      const lineTotal = Number(
+        (taxableValue + (isReverseCharge ? 0 : cgst + sgst + igst + cess)).toFixed(2),
+      );
+      finalCgst += cgst;
+      finalSgst += sgst;
+      finalIgst += igst;
+      finalCess += cess;
+      netBeforeRounding += lineTotal;
+      return {
+        ...item,
+        taxable_value: taxableValue,
+        discount_amount: Number((Number(item.discount_amount) + discountShare).toFixed(2)),
+        cgst_amount: cgst,
+        sgst_amount: sgst,
+        igst_amount: igst,
+        cess_amount: cess,
+        total_amount: lineTotal,
+      };
+    });
+
     const finalTaxable = Math.max(0, Number((totalTaxable - invoiceDiscount).toFixed(2)));
-    const netBeforeRounding = Math.max(0, Number((unroundedInvoiceTotal - invoiceDiscount).toFixed(2)));
+    netBeforeRounding = Number(netBeforeRounding.toFixed(2));
 
     // Configured Rounding (Round to nearest integer)
     const roundedTotal = Math.round(netBeforeRounding);
+    if (roundedTotal <= 0) {
+      throw new BadRequestException('Invoice total must be greater than zero.');
+    }
+    if (roundedTotal > 500000) {
+      throw new BadRequestException('Invoice total cannot exceed ₹5,00,000.');
+    }
     const roundingAdjustment = Number((roundedTotal - netBeforeRounding).toFixed(2));
 
     return {
       subtotal: Number(subtotal.toFixed(2)),
       discountAmount: Number((totalLineDiscount + invoiceDiscount).toFixed(2)),
       taxableAmount: finalTaxable,
-      cgstAmount: Number(totalCgst.toFixed(2)),
-      sgstAmount: Number(totalSgst.toFixed(2)),
-      igstAmount: Number(totalIgst.toFixed(2)),
-      cessAmount: Number(totalCess.toFixed(2)),
+      cgstAmount: Number(finalCgst.toFixed(2)),
+      sgstAmount: Number(finalSgst.toFixed(2)),
+      igstAmount: Number(finalIgst.toFixed(2)),
+      cessAmount: Number(finalCess.toFixed(2)),
       totalAmount: roundedTotal,
       roundingAdjustment,
-      itemsToSave,
+      itemsToSave: finalItems,
     };
   }
 
-  async createDraft(dto: any, userId: string): Promise<Invoice> {
+  async createDraft(dto: CreateInvoiceDto, userId: string): Promise<Invoice> {
     if (!dto.customer_id) {
       throw new BadRequestException('Customer is mandatory.');
     }
@@ -714,8 +791,17 @@ export class InvoicesService {
     if (!dto.due_date) {
       throw new BadRequestException('Due Date is mandatory.');
     }
-    if (new Date(dto.due_date) < new Date(dto.invoice_date)) {
+    const invoiceDate = new Date(dto.invoice_date);
+    const dueDate = new Date(dto.due_date);
+    if (
+      Number.isNaN(invoiceDate.getTime()) ||
+      Number.isNaN(dueDate.getTime()) ||
+      dueDate < invoiceDate
+    ) {
       throw new BadRequestException('Due Date cannot be earlier than Invoice Date.');
+    }
+    if (!dto.place_of_supply) {
+      throw new BadRequestException('Place of Supply is mandatory.');
     }
 
     const activeFy = await this.companyService.getActiveFinancialYear();
@@ -725,9 +811,11 @@ export class InvoicesService {
     if (!customer) throw new BadRequestException('Customer not found');
 
     const companySettings = await this.companyService.getSettings();
-    const isInterState =
-      (dto.place_of_supply && companySettings.state_code && dto.place_of_supply !== companySettings.state) ||
-      (customer.state_code && companySettings.state_code && customer.state_code !== companySettings.state_code);
+    const isInterState = this.isInterStateSupply(
+      dto.place_of_supply,
+      customer.state,
+      companySettings.state_code,
+    );
 
     const calculated = this.calculateTotals(dto, !!isInterState);
 
@@ -760,14 +848,17 @@ export class InvoicesService {
       created_by_id: userId,
     });
 
-    const saved = await this.invoiceRepository.save(invoice);
-    const createdItems = calculated.itemsToSave.map((itm) =>
-      this.itemRepository.create({
-        ...itm,
-        invoice_id: saved.id,
-      }),
-    );
-    await this.itemRepository.save(createdItems);
+    const saved = await this.dataSource.transaction(async (manager) => {
+      const savedInvoice = await manager.save(Invoice, invoice);
+      const createdItems = calculated.itemsToSave.map((item) =>
+        manager.create(InvoiceItem, {
+          ...item,
+          invoice_id: savedInvoice.id,
+        }),
+      );
+      await manager.save(InvoiceItem, createdItems);
+      return savedInvoice;
+    });
 
     await this.auditService.log({
       user_id: userId,
@@ -788,7 +879,7 @@ export class InvoicesService {
    * Update draft invoice.
    * Rule: Posted invoice numbers cannot be edited; only drafts can be updated.
    */
-  async updateDraft(id: string, dto: any, userId: string): Promise<Invoice> {
+  async updateDraft(id: string, dto: UpdateInvoiceDto, userId: string): Promise<Invoice> {
     const invoice = await this.findById(id);
     if (invoice.status !== InvoiceStatus.DRAFT) {
       throw new BadRequestException('Posted or cancelled invoices cannot be edited. Issued invoices are statutory documents.');
@@ -798,25 +889,53 @@ export class InvoicesService {
     if (!customer) throw new BadRequestException('Customer not found');
 
     const companySettings = await this.companyService.getSettings();
-    const isInterState =
-      (dto.place_of_supply && companySettings.state_code && dto.place_of_supply !== companySettings.state) ||
-      (customer.state_code && companySettings.state_code && customer.state_code !== companySettings.state_code);
+    const placeOfSupply = dto.place_of_supply || invoice.place_of_supply || customer.state;
+    const isInterState = this.isInterStateSupply(
+      placeOfSupply,
+      customer.state,
+      companySettings.state_code,
+    );
+    const invoiceDate = dto.invoice_date ? new Date(dto.invoice_date) : new Date(invoice.invoice_date);
+    const dueDate = dto.due_date ? new Date(dto.due_date) : new Date(invoice.due_date);
+    if (
+      Number.isNaN(invoiceDate.getTime()) ||
+      Number.isNaN(dueDate.getTime()) ||
+      dueDate < invoiceDate
+    ) {
+      throw new BadRequestException('Due Date cannot be earlier than Invoice Date.');
+    }
 
+    const existingLineDiscount = (invoice.items || []).reduce(
+      (total, item) => total + (Number(item.discount_amount) || 0),
+      0,
+    );
     const normalizedDto = {
       ...dto,
+      items: dto.items || (invoice.items || []).map((item) => ({
+        description: item.description,
+        hsn_sac: item.hsn_sac,
+        quantity: item.quantity,
+        unit: item.unit,
+        unit_price: item.unit_price,
+        discount_percent: item.discount_percent,
+        discount_amount: item.discount_amount,
+        tax_rate: item.tax_rate,
+        cess_rate: item.cess_rate,
+      })),
+      discount_amount:
+        dto.discount_amount !== undefined
+          ? dto.discount_amount
+          : Math.max(0, Number(invoice.discount_amount) - existingLineDiscount),
       is_reverse_charge:
         dto.is_reverse_charge !== undefined ? !!dto.is_reverse_charge : invoice.is_reverse_charge,
     };
     const calculated = this.calculateTotals(normalizedDto, !!isInterState);
 
-    // Delete existing items and insert updated items
-    await this.itemRepository.delete({ invoice_id: invoice.id });
-
     invoice.customer_id = customer.id;
-    invoice.invoice_date = dto.invoice_date || invoice.invoice_date;
-    invoice.due_date = dto.due_date || invoice.due_date;
-    invoice.supply_date = dto.supply_date || invoice.supply_date;
-    invoice.place_of_supply = dto.place_of_supply || customer.state || invoice.place_of_supply;
+    invoice.invoice_date = invoiceDate;
+    invoice.due_date = dueDate;
+    invoice.supply_date = dto.supply_date ? new Date(dto.supply_date) : invoice.supply_date;
+    invoice.place_of_supply = placeOfSupply;
     invoice.is_reverse_charge = normalizedDto.is_reverse_charge;
     invoice.subtotal = calculated.subtotal;
     invoice.discount_amount = calculated.discountAmount;
@@ -831,14 +950,18 @@ export class InvoicesService {
     invoice.notes = dto.notes !== undefined ? dto.notes : invoice.notes;
     invoice.terms = dto.terms !== undefined ? dto.terms : invoice.terms;
 
-    const saved = await this.invoiceRepository.save(invoice);
-    const createdItems = calculated.itemsToSave.map((itm) =>
-      this.itemRepository.create({
-        ...itm,
-        invoice_id: saved.id,
-      }),
-    );
-    await this.itemRepository.save(createdItems);
+    const saved = await this.dataSource.transaction(async (manager) => {
+      await manager.delete(InvoiceItem, { invoice_id: invoice.id });
+      const savedInvoice = await manager.save(Invoice, invoice);
+      const createdItems = calculated.itemsToSave.map((item) =>
+        manager.create(InvoiceItem, {
+          ...item,
+          invoice_id: savedInvoice.id,
+        }),
+      );
+      await manager.save(InvoiceItem, createdItems);
+      return savedInvoice;
+    });
 
     await this.auditService.log({
       user_id: userId,
@@ -847,7 +970,7 @@ export class InvoicesService {
       entity_id: saved.id,
       new_values: {
         total_amount: calculated.totalAmount,
-        item_count: createdItems.length,
+        item_count: calculated.itemsToSave.length,
       },
     });
 
@@ -879,8 +1002,11 @@ export class InvoicesService {
    * and post balanced double-entry Journal Entry into ledger.
    */
   async postInvoice(id: string, userId: string): Promise<Invoice> {
-    const invoice = await this.findById(id);
+    let invoice = await this.findById(id);
     if (invoice.status !== InvoiceStatus.DRAFT) {
+      if (invoice.journal_entry_id && invoice.status !== InvoiceStatus.CANCELLED) {
+        return invoice;
+      }
       throw new BadRequestException('Only DRAFT invoices can be posted');
     }
 
@@ -888,6 +1014,22 @@ export class InvoicesService {
     const fyName = activeFy ? activeFy.name : '2026-27';
 
     return this.dataSource.transaction(async (manager) => {
+      const lockedInvoice = await manager.findOne(Invoice, {
+        where: { id },
+        relations: ['customer'],
+        lock: { mode: 'pessimistic_write', tables: ['invoices'] },
+      });
+      if (!lockedInvoice) {
+        throw new NotFoundException('Invoice not found');
+      }
+      if (lockedInvoice.status !== InvoiceStatus.DRAFT) {
+        if (lockedInvoice.journal_entry_id && lockedInvoice.status !== InvoiceStatus.CANCELLED) {
+          return lockedInvoice;
+        }
+        throw new BadRequestException('Only DRAFT invoices can be posted');
+      }
+      invoice = lockedInvoice;
+
       // 1. Generate sequential official invoice number e.g. DZT/INV/2026-27/0001
       const count = await manager
         .createQueryBuilder(Invoice, 'inv')
@@ -909,6 +1051,9 @@ export class InvoicesService {
       const igstAccount = invoice.is_reverse_charge
         ? null
         : await this.accountingService.getAccountByCode('2102'); // Output IGST
+      const cessAccount = invoice.is_reverse_charge
+        ? null
+        : await this.accountingService.getAccountByCode('2103'); // Output GST Cess
 
       if (!arAccount || !revenueAccount) {
         throw new BadRequestException('Essential chart of accounts (1100, 4000) not configured');
@@ -930,7 +1075,7 @@ export class InvoicesService {
         debit: 0,
         credit: invoice.is_reverse_charge
           ? Number(invoice.total_amount)
-          : Number(invoice.taxable_amount),
+          : Number(invoice.taxable_amount) + Number(invoice.rounding_adjustment || 0),
       });
 
       // Credit Output GST
@@ -955,6 +1100,16 @@ export class InvoicesService {
           credit: Number(invoice.igst_amount),
         });
       }
+      if (Number(invoice.cess_amount) > 0) {
+        if (!cessAccount) {
+          throw new BadRequestException('Output GST Cess account (2103) is not configured.');
+        }
+        journalLines.push({
+          account_id: cessAccount.id,
+          debit: 0,
+          credit: Number(invoice.cess_amount),
+        });
+      }
 
       // Post Journal Entry through accounting engine
       const journalEntry = await this.accountingService.postJournalEntry({
@@ -964,8 +1119,9 @@ export class InvoicesService {
         source_id: invoice.id,
         financial_year_id: invoice.financial_year_id,
         created_by_id: userId,
+        idempotency_key: `invoice-post:${invoice.id}`,
         lines: journalLines,
-      });
+      }, manager);
 
       // Update invoice to POSTED
       const oldDraftNumber = invoice.invoice_number;
@@ -1005,12 +1161,18 @@ export class InvoicesService {
       throw new BadRequestException('Cannot cancel invoice with recorded payments. Reverse payments or issue a Credit Note first.');
     }
 
-    if (invoice.journal_entry_id) {
-      await this.accountingService.reverseJournalEntry(invoice.journal_entry_id, userId, `Invoice cancelled: ${reason}`);
-    }
-
-    invoice.status = InvoiceStatus.CANCELLED;
-    const saved = await this.invoiceRepository.save(invoice);
+    const saved = await this.dataSource.transaction(async (manager) => {
+      if (invoice.journal_entry_id) {
+        await this.accountingService.reverseJournalEntry(
+          invoice.journal_entry_id,
+          userId,
+          `Invoice cancelled: ${reason}`,
+          manager,
+        );
+      }
+      invoice.status = InvoiceStatus.CANCELLED;
+      return manager.save(Invoice, invoice);
+    });
 
     await this.auditService.log({
       user_id: userId,
@@ -1032,24 +1194,41 @@ export class InvoicesService {
    * Debit: Output CGST (2100) / SGST (2101) / IGST (2102)
    * Credit: Accounts Receivable (1100)
    */
-  async createCreditNote(invoiceId: string, dto: any, userId: string): Promise<CreditNote> {
+  async createCreditNote(invoiceId: string, dto: CreateCreditNoteDto, userId: string): Promise<CreditNote> {
     const invoice = await this.findById(invoiceId);
     if (invoice.status === InvoiceStatus.DRAFT || invoice.status === InvoiceStatus.CANCELLED) {
       throw new BadRequestException('Credit notes can only be issued against posted invoices');
+    }
+    if (!dto.reason?.trim() || dto.reason.trim().length < 3) {
+      throw new BadRequestException('A credit note reason of at least 3 characters is required.');
     }
 
     const activeFy = await this.companyService.getActiveFinancialYear();
     const fyName = activeFy ? activeFy.name : '2026-27';
 
-    const taxableAmount = Number(dto.taxable_amount) || 0;
-    const cgstAmount = Number(dto.cgst_amount) || 0;
-    const sgstAmount = Number(dto.sgst_amount) || 0;
-    const igstAmount = Number(dto.igst_amount) || 0;
-    const cessAmount = Number(dto.cess_amount) || 0;
-    const totalAmount = Number(dto.total_amount) || Number((taxableAmount + cgstAmount + sgstAmount + igstAmount + cessAmount).toFixed(2));
+    const taxableAmount = Number(dto.taxable_amount);
+    const cgstAmount = Number(dto.cgst_amount);
+    const sgstAmount = Number(dto.sgst_amount);
+    const igstAmount = Number(dto.igst_amount);
+    const cessAmount = Number(dto.cess_amount || 0);
+    const totalAmount = Number(dto.total_amount);
+    const creditNoteDate = new Date(dto.credit_note_date);
+    if (Number.isNaN(creditNoteDate.getTime())) {
+      throw new BadRequestException('A valid credit note date is required.');
+    }
 
-    if (totalAmount <= 0) {
-      throw new BadRequestException('Credit note total must be greater than zero');
+    if (
+      [taxableAmount, cgstAmount, sgstAmount, igstAmount, cessAmount, totalAmount]
+        .some((value) => !Number.isFinite(value) || value < 0) ||
+      totalAmount <= 0
+    ) {
+      throw new BadRequestException('Credit note amounts must be valid non-negative values and the total must be greater than zero.');
+    }
+    const calculatedTotal = Number(
+      (taxableAmount + cgstAmount + sgstAmount + igstAmount + cessAmount).toFixed(2),
+    );
+    if (Math.round(calculatedTotal * 100) !== Math.round(totalAmount * 100)) {
+      throw new BadRequestException('Credit note total must equal taxable value plus applicable taxes.');
     }
     if (totalAmount > Number(invoice.balance_due)) {
       throw new BadRequestException(
@@ -1073,6 +1252,7 @@ export class InvoicesService {
       const cgstAccount = await this.accountingService.getAccountByCode('2100');
       const sgstAccount = await this.accountingService.getAccountByCode('2101');
       const igstAccount = await this.accountingService.getAccountByCode('2102');
+      const cessAccount = await this.accountingService.getAccountByCode('2103');
 
       const journalLines: { account_id: string; debit: number; credit: number }[] = [];
 
@@ -1105,6 +1285,16 @@ export class InvoicesService {
           credit: 0,
         });
       }
+      if (cessAmount > 0) {
+        if (!cessAccount) {
+          throw new BadRequestException('Output GST Cess account (2103) is not configured.');
+        }
+        journalLines.push({
+          account_id: cessAccount.id,
+          debit: cessAmount,
+          credit: 0,
+        });
+      }
 
       // Credit Accounts Receivable
       journalLines.push({
@@ -1115,13 +1305,13 @@ export class InvoicesService {
 
       const journalEntry = await this.accountingService.postJournalEntry({
         narration: `Credit Note ${creditNoteNumber} against ${invoice.invoice_number}: ${dto.reason || 'Sales Adjustment'}`,
-        posting_date: dto.credit_note_date || new Date(),
+        posting_date: creditNoteDate,
         source_type: JournalSourceType.CREDIT_NOTE,
         source_id: invoice.id,
         financial_year_id: invoice.financial_year_id,
         created_by_id: userId,
         lines: journalLines,
-      });
+      }, manager);
 
       // 3. Save Credit Note
       const creditNote = new CreditNote();
@@ -1130,7 +1320,7 @@ export class InvoicesService {
       creditNote.invoice = { id: invoice.id } as any;
       creditNote.customer_id = invoice.customer_id;
       creditNote.customer = { id: invoice.customer_id } as any;
-      creditNote.credit_note_date = dto.credit_note_date || new Date();
+      creditNote.credit_note_date = creditNoteDate;
       creditNote.reason = dto.reason || 'Sales Return / Rate Adjustment';
       creditNote.taxable_amount = taxableAmount;
       creditNote.cgst_amount = cgstAmount;
@@ -1185,39 +1375,47 @@ export class InvoicesService {
    * Record payment directly against this invoice (advance, partial or full payment),
    * updating receivables and invoice balance.
    */
-  async recordPayment(invoiceId: string, dto: any, userId: string) {
+  async recordPayment(
+    invoiceId: string,
+    dto: RecordInvoicePaymentDto,
+    userId: string,
+    requestIdempotencyKey?: string,
+  ) {
     const invoice = await this.findById(invoiceId);
     if (invoice.status === InvoiceStatus.DRAFT || invoice.status === InvoiceStatus.CANCELLED) {
       throw new BadRequestException('Payments can only be recorded on posted invoices');
     }
 
     const amount = Number(dto.amount);
-    if (amount <= 0) {
-      throw new BadRequestException('Payment amount must be greater than zero');
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 500000) {
+      throw new BadRequestException('Payment amount must be a valid amount between ₹0.01 and ₹5,00,000.');
     }
-    if (amount > Number(invoice.balance_due)) {
-      throw new BadRequestException(
-        `Payment amount (₹${amount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
-      );
+    const idempotencyKey = requestIdempotencyKey || dto.idempotency_key;
+    if (!idempotencyKey) {
+      throw new BadRequestException('An idempotency key is required to record an invoice payment.');
     }
-
     const receipt = await this.receivablesService.createReceipt(
       {
         customer_id: invoice.customer_id,
-        payment_date: dto.payment_date || new Date(),
+        payment_date: dto.payment_date,
         amount,
-        payment_mode: dto.payment_mode || 'BANK_TRANSFER',
+        payment_mode: dto.payment_mode,
         receiving_account_id: dto.receiving_account_id,
         reference_number: dto.reference_number,
-        remarks: dto.remarks || `Payment for Invoice ${invoice.invoice_number}`,
+        remarks:
+          dto.notes ||
+          dto.remarks ||
+          `Payment for Invoice ${invoice.invoice_number}`,
         allocations: [
           {
             invoice_id: invoice.id,
             allocated_amount: amount,
           },
         ],
+        idempotency_key: idempotencyKey,
       },
       userId,
+      idempotencyKey,
     );
 
     await this.auditService.log({

@@ -1,9 +1,15 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
-import { formatINR, formatDate, numberToIndianWords } from '../../lib/format';
+import PaginationControls from '../../components/PaginationControls';
+import {
+  formatINR,
+  formatDate,
+  getBusinessDateInputValue,
+  numberToIndianWords,
+} from '../../lib/format';
 import api from '../../lib/api';
 import {
   PlusCircle,
@@ -14,28 +20,171 @@ import {
   Printer,
   RotateCcw,
   FileText,
-  CheckCircle,
   AlertTriangle,
   Clock,
   Users,
   Check,
-  Building,
   CreditCard,
   Layers,
-  ArrowRight,
   DollarSign,
-  AlertCircle,
   Download,
   History,
   BookOpen,
+  FileX,
+  XCircle,
 } from 'lucide-react';
 
+const MAX_RECEIPT_AMOUNT = 500000;
+
+type Amount = number | string | null | undefined;
+
+interface CustomerSummary {
+  id: string;
+  name?: string;
+  customer_code?: string;
+  billing_address?: string;
+  gstin?: string;
+  state?: string;
+  state_code?: string | number;
+}
+
+interface CustomerRecord extends CustomerSummary {
+  name: string;
+}
+
+interface InvoiceRecord {
+  id: string;
+  customer_id: string;
+  invoice_number?: string;
+  customer_name?: string;
+  invoice_date: string;
+  due_date: string;
+  total_amount?: Amount;
+  amount_paid?: Amount;
+  balance_due?: Amount;
+  ageing_bucket?: string;
+  days_overdue?: number;
+}
+
+interface BankAccount {
+  id: string;
+  account_name?: string;
+  name?: string;
+  current_balance?: Amount;
+}
+
+interface ReceiptAllocation {
+  invoice_id: string;
+  allocated_amount: Amount;
+  invoice?: InvoiceRecord;
+}
+
+interface ReceiptRecord {
+  id: string;
+  customer_id?: string;
+  customer?: CustomerSummary;
+  receipt_number: string;
+  status?: string;
+  payment_date?: string;
+  payment_mode?: string;
+  receiving_account?: BankAccount;
+  reference_number?: string;
+  amount?: Amount;
+  unallocated_amount?: Amount;
+  remarks?: string;
+  created_at?: string;
+  reversal_reason?: string;
+  allocations?: ReceiptAllocation[];
+}
+
+interface CustomerAgeingRow {
+  customer_id: string;
+  customer_name?: string;
+  gstin?: string;
+  current?: Amount;
+  days1_30?: Amount;
+  days31_60?: Amount;
+  days61_90?: Amount;
+  above90?: Amount;
+  total_receivable?: Amount;
+}
+
+interface AgeingSummary {
+  current?: Amount;
+  days1_30?: Amount;
+  days31_60?: Amount;
+  days61_90?: Amount;
+  above90?: Amount;
+  total_outstanding?: Amount;
+  total_advances?: Amount;
+}
+
+interface AgeingData {
+  summary: AgeingSummary;
+  customers: CustomerAgeingRow[];
+  invoices: InvoiceRecord[];
+}
+
+interface LedgerEntry {
+  date: string;
+  type?: string;
+  ref_number?: string;
+  description?: string;
+  debit: number;
+  credit: number;
+  running_balance?: Amount;
+}
+
+interface CustomerLedgerData {
+  customer?: CustomerSummary;
+  summary?: {
+    opening_balance?: Amount;
+    total_invoiced?: Amount;
+    total_paid?: Amount;
+    outstanding_balance?: Amount;
+  };
+  ledger?: LedgerEntry[];
+}
+
+interface AuditLog {
+  action?: string;
+  created_at?: string;
+  user?: { name?: string; email?: string };
+  notes?: string;
+  new_values?: { reason?: string };
+}
+
+interface ReceiptHistory extends ReceiptRecord {
+  audit_logs?: AuditLog[];
+}
+
+interface InvoicePaymentAllocation {
+  allocated_amount?: Amount;
+  created_at?: string;
+  payment?: ReceiptRecord;
+}
+
+interface RequestError {
+  response?: {
+    data?: {
+      error?: { message?: string };
+    };
+  };
+}
+
+interface ReceivablesData {
+  receipts: ReceiptRecord[];
+  ageing: AgeingData;
+  customers: CustomerRecord[];
+  bankAccounts: BankAccount[];
+}
+
 export default function ReceivablesPage() {
-  const [receipts, setReceipts] = useState<any[]>([]);
-  const [invoices, setInvoices] = useState<any[]>([]);
-  const [customers, setCustomers] = useState<any[]>([]);
-  const [bankAccounts, setBankAccounts] = useState<any[]>([]);
-  const [ageingData, setAgeingData] = useState<any>({
+  const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
+  const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerRecord[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [ageingData, setAgeingData] = useState<AgeingData>({
     summary: {
       current: 0,
       days1_30: 0,
@@ -56,26 +205,33 @@ export default function ReceivablesPage() {
   const [customerFilter, setCustomerFilter] = useState('ALL');
   const [bucketFilter, setBucketFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [invoiceTablePage, setInvoiceTablePage] = useState(1);
+  const [invoiceTablePageSize, setInvoiceTablePageSize] = useState(10);
+  const [receiptTablePage, setReceiptTablePage] = useState(1);
+  const [receiptTablePageSize, setReceiptTablePageSize] = useState(10);
+  const [ageingTablePage, setAgeingTablePage] = useState(1);
+  const [ageingTablePageSize, setAgeingTablePageSize] = useState(10);
 
   // Modals
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [showAllocateModal, setShowAllocateModal] = useState(false);
   const [showReverseModal, setShowReverseModal] = useState(false);
-  const [selectedVoucher, setSelectedVoucher] = useState<any | null>(null);
+  const [selectedVoucher, setSelectedVoucher] = useState<ReceiptRecord | null>(null);
+  const [activeReceiptTab, setActiveReceiptTab] = useState<'VOUCHER' | 'ALLOCATIONS' | 'HISTORY' | 'REVERSE'>('VOUCHER');
 
   // Invoice Payment History Modal State (Multiple Payments on Invoice)
-  const [selectedInvoiceForPayments, setSelectedInvoiceForPayments] = useState<any | null>(null);
-  const [invoicePaymentsList, setInvoicePaymentsList] = useState<any[]>([]);
+  const [selectedInvoiceForPayments, setSelectedInvoiceForPayments] = useState<InvoiceRecord | null>(null);
+  const [invoicePaymentsList, setInvoicePaymentsList] = useState<InvoicePaymentAllocation[]>([]);
   const [loadingInvoicePayments, setLoadingInvoicePayments] = useState(false);
 
   // Receipt Complete History & Audit Modal State
-  const [selectedReceiptForHistory, setSelectedReceiptForHistory] = useState<any | null>(null);
-  const [receiptHistoryData, setReceiptHistoryData] = useState<any | null>(null);
+  const [selectedReceiptForHistory, setSelectedReceiptForHistory] = useState<ReceiptRecord | null>(null);
+  const [receiptHistoryData, setReceiptHistoryData] = useState<ReceiptHistory | null>(null);
   const [loadingReceiptHistory, setLoadingReceiptHistory] = useState(false);
 
   // Customer Ledger Tab State
   const [selectedLedgerCustomerId, setSelectedLedgerCustomerId] = useState('');
-  const [tabLedgerData, setTabLedgerData] = useState<any | null>(null);
+  const [tabLedgerData, setTabLedgerData] = useState<CustomerLedgerData | null>(null);
   const [tabLedgerLoading, setTabLedgerLoading] = useState(false);
 
   // Record Receipt Form State
@@ -89,57 +245,69 @@ export default function ReceivablesPage() {
   const [invoiceAllocations, setInvoiceAllocations] = useState<{ [id: string]: number }>({});
   const [receiptErrors, setReceiptErrors] = useState<Record<string, string>>({});
   const [submittingReceipt, setSubmittingReceipt] = useState(false);
+  const receiptIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   // Allocate Advance Modal State
-  const [selectedAdvanceReceipt, setSelectedAdvanceReceipt] = useState<any | null>(null);
+  const [selectedAdvanceReceipt, setSelectedAdvanceReceipt] = useState<ReceiptRecord | null>(null);
   const [advanceAllocations, setAdvanceAllocations] = useState<{ [id: string]: number }>({});
   const [submittingAdvance, setSubmittingAdvance] = useState(false);
 
   // Reverse Receipt Modal State
-  const [selectedReverseReceipt, setSelectedReverseReceipt] = useState<any | null>(null);
+  const [selectedReverseReceipt, setSelectedReverseReceipt] = useState<ReceiptRecord | null>(null);
   const [reverseReason, setReverseReason] = useState('');
   const [reverseReasonError, setReverseReasonError] = useState('');
   const [submittingReverse, setSubmittingReverse] = useState(false);
 
+  const requestData = useCallback(async (): Promise<ReceivablesData> => {
+    const [recRes, ageingRes, custRes, bankRes] = await Promise.all([
+      api.get('/receipts'),
+      api.get('/receipts/ageing'),
+      api.get('/customers'),
+      api.get('/cash-bank/accounts'),
+    ]);
+    const ageing: AgeingData = ageingRes.data?.data || {
+      summary: {
+        current: 0,
+        days1_30: 0,
+        days31_60: 0,
+        days61_90: 0,
+        above90: 0,
+        total_outstanding: 0,
+        total_advances: 0,
+      },
+      customers: [],
+      invoices: [],
+    };
+    return {
+      receipts: recRes.data?.data || [],
+      ageing,
+      customers: custRes.data?.data || [],
+      bankAccounts: bankRes.data?.data || [],
+    };
+  }, []);
+
+  const applyData = useCallback((data: ReceivablesData) => {
+    setReceipts(data.receipts);
+    setAgeingData(data.ageing);
+    setInvoices(data.ageing.invoices || []);
+    setCustomers(data.customers);
+    setBankAccounts(data.bankAccounts);
+    setInvoiceTablePage(1);
+    setReceiptTablePage(1);
+    setAgeingTablePage(1);
+    if (data.bankAccounts.length > 0) {
+      setReceiptAccountId((current) => current || data.bankAccounts[0].id);
+    }
+    if (data.customers.length > 0) {
+      setReceiptCustomerId((current) => current || data.customers[0].id);
+      setSelectedLedgerCustomerId((current) => current || data.customers[0].id);
+    }
+  }, []);
+
   const loadData = async () => {
     setLoading(true);
     try {
-      const [recRes, ageingRes, custRes, bankRes] = await Promise.all([
-        api.get('/receipts'),
-        api.get('/receipts/ageing'),
-        api.get('/customers'),
-        api.get('/cash-bank/accounts'),
-      ]);
-      setReceipts(recRes.data?.data || []);
-      const ageing = ageingRes.data?.data || {
-        summary: {
-          current: 0,
-          days1_30: 0,
-          days31_60: 0,
-          days61_90: 0,
-          above90: 0,
-          total_outstanding: 0,
-          total_advances: 0,
-        },
-        customers: [],
-        invoices: [],
-      };
-      setAgeingData(ageing);
-      setInvoices(ageing.invoices || []);
-      const custs = custRes.data?.data || [];
-      setCustomers(custs);
-      const banks = bankRes.data?.data || [];
-      setBankAccounts(banks);
-
-      if (banks.length > 0 && !receiptAccountId) {
-        setReceiptAccountId(banks[0].id);
-      }
-      if (custs.length > 0 && !receiptCustomerId) {
-        setReceiptCustomerId(custs[0].id);
-      }
-      if (custs.length > 0 && !selectedLedgerCustomerId) {
-        setSelectedLedgerCustomerId(custs[0].id);
-      }
+      applyData(await requestData());
     } catch (err) {
       console.error('Failed to load receivables data:', err);
     } finally {
@@ -148,9 +316,21 @@ export default function ReceivablesPage() {
   };
 
   useEffect(() => {
-    setReceiptDate(new Date().toISOString().split('T')[0]);
-    loadData();
-  }, []);
+    let active = true;
+    void requestData()
+      .then((data) => {
+        if (active) applyData(data);
+      })
+      .catch((err: unknown) => {
+        console.error('Failed to load receivables data:', err);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [requestData, applyData]);
 
   // Filter invoices for selected customer for receipt modal
   const customerUnpaidInvoices = invoices.filter(
@@ -162,6 +342,13 @@ export default function ReceivablesPage() {
     const totalToDistribute = Number(receiptAmount) || 0;
     if (totalToDistribute <= 0) {
       alert('Please enter a receipt amount first to auto-allocate.');
+      return;
+    }
+    if (totalToDistribute > MAX_RECEIPT_AMOUNT) {
+      setReceiptErrors((previous) => ({
+        ...previous,
+        amount: 'Receipt amount cannot exceed ₹5,00,000.',
+      }));
       return;
     }
 
@@ -188,9 +375,10 @@ export default function ReceivablesPage() {
   };
 
   // Open Record Receipt Modal pre-configured for a specific invoice / customer
-  const openReceiptModalForInvoice = (inv?: any) => {
+  const openReceiptModalForInvoice = (inv?: InvoiceRecord) => {
+    receiptIdempotencyRef.current = null;
     if (!receiptDate) {
-      setReceiptDate(new Date().toISOString().split('T')[0]);
+      setReceiptDate(getBusinessDateInputValue());
     }
     setReceiptErrors({});
     if (inv) {
@@ -207,23 +395,23 @@ export default function ReceivablesPage() {
   };
 
   // Open Advance Allocation Modal
-  const openAdvanceAllocationModal = (receipt: any) => {
-    setSelectedAdvanceReceipt(receipt);
-    setAdvanceAllocations({});
-    setShowAllocateModal(true);
-  };
-
-  // Open Reverse Modal
-  const openReverseModal = (receipt: any) => {
+  // Open View Voucher Modal
+  const openVoucherModal = async (receipt: ReceiptRecord) => {
+    setSelectedVoucher(receipt);
+    setActiveReceiptTab('VOUCHER');
     setSelectedReverseReceipt(receipt);
+    setSelectedReceiptForHistory(null);
     setReverseReason('');
     setReverseReasonError('');
-    setShowReverseModal(true);
-  };
-
-  // Open View Voucher Modal
-  const openVoucherModal = (receipt: any) => {
-    setSelectedVoucher(receipt);
+    setLoadingReceiptHistory(true);
+    try {
+      const res = await api.get(`/receipts/${receipt.id}/history`);
+      setReceiptHistoryData(res.data?.data || res.data);
+    } catch (err: unknown) {
+      console.error('Failed to load receipt history:', err);
+    } finally {
+      setLoadingReceiptHistory(false);
+    }
   };
 
   // Download PDF Receipt from server
@@ -280,7 +468,7 @@ export default function ReceivablesPage() {
     try {
       const response = await api.get(`/customers/${customerId}/ledger`);
       setTabLedgerData(response.data?.data || response.data);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to load tab customer ledger:', err);
     } finally {
       setTabLedgerLoading(false);
@@ -288,32 +476,17 @@ export default function ReceivablesPage() {
   };
 
   // Open Invoice Payments History Modal (Multiple payments for 1 invoice)
-  const openInvoicePaymentsModal = async (inv: any) => {
+  const openInvoicePaymentsModal = async (inv: InvoiceRecord) => {
     setSelectedInvoiceForPayments(inv);
     setLoadingInvoicePayments(true);
     setInvoicePaymentsList([]);
     try {
       const res = await api.get(`/invoices/${inv.id}/payments`);
       setInvoicePaymentsList(res.data?.data || res.data || []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to load invoice payments:', err);
     } finally {
       setLoadingInvoicePayments(false);
-    }
-  };
-
-  // Open Complete Receipt History & Audit Timeline Modal
-  const openReceiptHistoryModal = async (r: any) => {
-    setSelectedReceiptForHistory(r);
-    setLoadingReceiptHistory(true);
-    setReceiptHistoryData(null);
-    try {
-      const res = await api.get(`/receipts/${r.id}/history`);
-      setReceiptHistoryData(res.data?.data || res.data);
-    } catch (err: any) {
-      console.error('Failed to load receipt history:', err);
-    } finally {
-      setLoadingReceiptHistory(false);
     }
   };
 
@@ -328,6 +501,8 @@ export default function ReceivablesPage() {
     if (!receiptDate) errors.date = 'Please enter the receipt date.';
     if (!receiptAmount || !Number.isFinite(amountVal) || amountVal <= 0) {
       errors.amount = 'Please enter a receipt amount greater than zero.';
+    } else if (amountVal > MAX_RECEIPT_AMOUNT) {
+      errors.amount = 'Receipt amount cannot exceed ₹5,00,000.';
     }
     if (!receiptPaymentMode) errors.mode = 'Please select a payment mode.';
     if (!receiptAccountId) errors.account = 'Please select a receiving account.';
@@ -341,7 +516,7 @@ export default function ReceivablesPage() {
 
     // Build allocations array
     const allocations = Object.entries(invoiceAllocations)
-      .filter(([_, amt]) => Number(amt) > 0)
+      .filter(([, amt]) => Number(amt) > 0)
       .map(([invId, amt]) => ({
         invoice_id: invId,
         allocated_amount: Number(amt),
@@ -357,10 +532,7 @@ export default function ReceivablesPage() {
 
     setSubmittingReceipt(true);
     try {
-      const idempotencyKey = typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID()
-        : `receipt-${Date.now()}-${receiptCustomerId}`;
-      const res = await api.post('/receipts', {
+      const receiptRequest = {
         customer_id: receiptCustomerId,
         payment_date: receiptDate,
         amount: amountVal,
@@ -369,6 +541,18 @@ export default function ReceivablesPage() {
         reference_number: receiptRefNumber,
         remarks: receiptRemarks,
         allocations,
+      };
+      const fingerprint = JSON.stringify(receiptRequest);
+      if (receiptIdempotencyRef.current?.fingerprint !== fingerprint) {
+        const key =
+          typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? crypto.randomUUID()
+            : `receipt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        receiptIdempotencyRef.current = { fingerprint, key };
+      }
+      const idempotencyKey = receiptIdempotencyRef.current.key;
+      const res = await api.post('/receipts', {
+        ...receiptRequest,
         idempotency_key: idempotencyKey,
       }, {
         headers: { 'Idempotency-Key': idempotencyKey },
@@ -390,9 +574,10 @@ export default function ReceivablesPage() {
       setReceiptRefNumber('');
       setReceiptRemarks('');
       setInvoiceAllocations({});
+      receiptIdempotencyRef.current = null;
       loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to record receipt');
+    } catch (err: unknown) {
+      alert((err as RequestError).response?.data?.error?.message || 'Failed to record receipt');
     } finally {
       setSubmittingReceipt(false);
     }
@@ -404,7 +589,7 @@ export default function ReceivablesPage() {
     if (!selectedAdvanceReceipt) return;
 
     const allocations = Object.entries(advanceAllocations)
-      .filter(([_, amt]) => Number(amt) > 0)
+      .filter(([, amt]) => Number(amt) > 0)
       .map(([invId, amt]) => ({
         invoice_id: invId,
         allocated_amount: Number(amt),
@@ -435,8 +620,8 @@ export default function ReceivablesPage() {
       setSelectedAdvanceReceipt(null);
       setAdvanceAllocations({});
       loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to allocate advance');
+    } catch (err: unknown) {
+      alert((err as RequestError).response?.data?.error?.message || 'Failed to allocate advance');
     } finally {
       setSubmittingAdvance(false);
     }
@@ -463,10 +648,21 @@ export default function ReceivablesPage() {
         'Payment receipt reversed successfully!\nInvoice balance restored, bank balance reversed, and ledger reversal journal recorded.',
       );
       setShowReverseModal(false);
+      const reversedId = selectedReverseReceipt.id;
       setSelectedReverseReceipt(null);
       loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to reverse receipt');
+      if (selectedVoucher && selectedVoucher.id === reversedId) {
+        setSelectedVoucher((prev) => prev ? { ...prev, status: 'REVERSED', reversal_reason: trimmedReason } : prev);
+        setActiveReceiptTab('HISTORY');
+        try {
+          const res = await api.get(`/receipts/${reversedId}/history`);
+          setReceiptHistoryData(res.data?.data || res.data);
+        } catch (e) {
+          console.error(e);
+        }
+      }
+    } catch (err: unknown) {
+      alert((err as RequestError).response?.data?.error?.message || 'Failed to reverse receipt');
     } finally {
       setSubmittingReverse(false);
     }
@@ -511,11 +707,38 @@ export default function ReceivablesPage() {
   });
 
   // Filter Customer Ageing
-  const filteredCustomerAgeing = (ageingData.customers || []).filter((c: any) => {
+  const filteredCustomerAgeing = (ageingData.customers || []).filter((c) => {
     const matchesSearch = c.customer_name?.toLowerCase().includes(searchTerm.toLowerCase());
     const matchesCust = customerFilter === 'ALL' || c.customer_id === customerFilter;
     return matchesSearch && matchesCust;
   });
+  const invoiceTablePageCount = Math.max(
+    1,
+    Math.ceil(filteredInvoices.length / invoiceTablePageSize),
+  );
+  const currentInvoiceTablePage = Math.min(invoiceTablePage, invoiceTablePageCount);
+  const paginatedReceivableInvoices = filteredInvoices.slice(
+    (currentInvoiceTablePage - 1) * invoiceTablePageSize,
+    currentInvoiceTablePage * invoiceTablePageSize,
+  );
+  const receiptTablePageCount = Math.max(
+    1,
+    Math.ceil(filteredReceipts.length / receiptTablePageSize),
+  );
+  const currentReceiptTablePage = Math.min(receiptTablePage, receiptTablePageCount);
+  const paginatedReceipts = filteredReceipts.slice(
+    (currentReceiptTablePage - 1) * receiptTablePageSize,
+    currentReceiptTablePage * receiptTablePageSize,
+  );
+  const ageingTablePageCount = Math.max(
+    1,
+    Math.ceil(filteredCustomerAgeing.length / ageingTablePageSize),
+  );
+  const currentAgeingTablePage = Math.min(ageingTablePage, ageingTablePageCount);
+  const paginatedCustomerAgeing = filteredCustomerAgeing.slice(
+    (currentAgeingTablePage - 1) * ageingTablePageSize,
+    currentAgeingTablePage * ageingTablePageSize,
+  );
 
   // Total allocated in active receipt form
   const currentTotalAllocated = Object.values(invoiceAllocations).reduce(
@@ -540,7 +763,7 @@ export default function ReceivablesPage() {
           />
         </div>
 
-        <div className="p-6 space-y-6 max-w-7xl mx-auto w-full no-print">
+        <div className="w-full max-w-7xl space-y-6 p-4 sm:p-6 mx-auto no-print">
           {/* Top KPI Cards (SRS 4.4) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
@@ -607,6 +830,7 @@ export default function ReceivablesPage() {
               <button
                 onClick={() => {
                   setBucketFilter('ALL');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className="text-xs font-bold text-[#173e48] hover:underline"
@@ -619,6 +843,7 @@ export default function ReceivablesPage() {
               <div
                 onClick={() => {
                   setBucketFilter(bucketFilter === 'CURRENT' ? 'ALL' : 'CURRENT');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className={`p-3 rounded-lg border cursor-pointer transition-all ${
@@ -637,6 +862,7 @@ export default function ReceivablesPage() {
               <div
                 onClick={() => {
                   setBucketFilter(bucketFilter === 'DAYS_1_30' ? 'ALL' : 'DAYS_1_30');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className={`p-3 rounded-lg border cursor-pointer transition-all ${
@@ -655,6 +881,7 @@ export default function ReceivablesPage() {
               <div
                 onClick={() => {
                   setBucketFilter(bucketFilter === 'DAYS_31_60' ? 'ALL' : 'DAYS_31_60');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className={`p-3 rounded-lg border cursor-pointer transition-all ${
@@ -673,6 +900,7 @@ export default function ReceivablesPage() {
               <div
                 onClick={() => {
                   setBucketFilter(bucketFilter === 'DAYS_61_90' ? 'ALL' : 'DAYS_61_90');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className={`p-3 rounded-lg border cursor-pointer transition-all ${
@@ -691,6 +919,7 @@ export default function ReceivablesPage() {
               <div
                 onClick={() => {
                   setBucketFilter(bucketFilter === 'ABOVE_90' ? 'ALL' : 'ABOVE_90');
+                  setInvoiceTablePage(1);
                   setActiveTab('INVOICES');
                 }}
                 className={`p-3 rounded-lg border cursor-pointer transition-all col-span-2 sm:col-span-1 ${
@@ -709,8 +938,8 @@ export default function ReceivablesPage() {
           </div>
 
           {/* Controls Bar: Navigation Tabs & Actions */}
-          <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-            <div className="flex items-center gap-2 border-b border-[#e8edf3] md:border-none pb-2 md:pb-0 w-full md:w-auto overflow-x-auto">
+          <div className="flex flex-col items-start justify-between gap-4 md:flex-row md:items-center">
+            <div className="flex min-w-0 max-w-full items-center gap-2 overflow-x-auto border-b border-[#e8edf3] pb-2 md:w-auto md:border-none md:pb-0">
               <button
                 onClick={() => setActiveTab('INVOICES')}
                 className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors shrink-0 ${
@@ -766,10 +995,10 @@ export default function ReceivablesPage() {
               </button>
             </div>
 
-            <div className="flex items-center gap-3 w-full md:w-auto justify-end">
+            <div className="flex w-full items-center justify-end gap-3 md:w-auto">
               <button
                 onClick={() => openReceiptModalForInvoice()}
-                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-bold hover:bg-[#2059bd] transition-colors shadow-xs"
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#173e48] px-4 py-2 text-xs font-bold text-white shadow-xs transition-colors hover:bg-[#2059bd] md:w-auto"
               >
                 <PlusCircle className="h-4 w-4 text-[#d5ad78]" />
                 <span>Record Customer Payment</span>
@@ -792,7 +1021,12 @@ export default function ReceivablesPage() {
                       : 'Search customer name...'
                   }
                   value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setInvoiceTablePage(1);
+                    setReceiptTablePage(1);
+                    setAgeingTablePage(1);
+                  }}
                   className="w-full pl-9 pr-4 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
                 />
               </div>
@@ -800,7 +1034,12 @@ export default function ReceivablesPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={customerFilter}
-                  onChange={(e) => setCustomerFilter(e.target.value)}
+                  onChange={(e) => {
+                    setCustomerFilter(e.target.value);
+                    setInvoiceTablePage(1);
+                    setReceiptTablePage(1);
+                    setAgeingTablePage(1);
+                  }}
                   className="px-3 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
                 >
                   <option value="ALL">All Customers</option>
@@ -814,7 +1053,12 @@ export default function ReceivablesPage() {
                 {activeTab === 'INVOICES' && (
                   <select
                     value={bucketFilter}
-                    onChange={(e) => setBucketFilter(e.target.value)}
+                    onChange={(e) => {
+                      setBucketFilter(e.target.value);
+                      setInvoiceTablePage(1);
+                      setReceiptTablePage(1);
+                      setAgeingTablePage(1);
+                    }}
                     className="px-3 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
                   >
                     <option value="ALL">All Ageing Buckets</option>
@@ -829,7 +1073,12 @@ export default function ReceivablesPage() {
                 {activeTab === 'RECEIPTS' && (
                   <select
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value)}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value);
+                      setInvoiceTablePage(1);
+                      setReceiptTablePage(1);
+                      setAgeingTablePage(1);
+                    }}
                     className="px-3 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
                   >
                     <option value="ALL">All Statuses</option>
@@ -885,7 +1134,7 @@ export default function ReceivablesPage() {
                         </td>
                       </tr>
                     ) : (
-                      filteredInvoices.map((inv) => (
+                      paginatedReceivableInvoices.map((inv) => (
                         <tr key={inv.id} className="hover:bg-[#edf6f4]/40 transition-colors">
                           <td className="py-3 px-4 font-mono font-bold text-[#173e48]">
                             {inv.invoice_number}
@@ -900,7 +1149,7 @@ export default function ReceivablesPage() {
                             {formatDate(inv.due_date)}
                           </td>
                           <td className="py-3 px-4">
-                            {inv.days_overdue > 0 ? (
+                            {Number(inv.days_overdue) > 0 ? (
                               <span className="font-bold text-[#d75a67]">
                                 {inv.days_overdue} days overdue
                               </span>
@@ -943,24 +1192,14 @@ export default function ReceivablesPage() {
                             {formatINR(inv.balance_due)}
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <div className="flex items-center justify-center gap-1.5">
-                              {/* Requirement 4: Multiple payments on invoice - view payment installments */}
-                              <button
-                                onClick={() => openInvoicePaymentsModal(inv)}
-                                title="View Payments History for this Invoice (Multiple Payments)"
-                                className="px-2 py-1 rounded-md bg-[#f6f8fb] hover:bg-[#edf6f4] text-[#173e48] border border-[#e8edf3] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs"
-                              >
-                                <Clock className="h-3 w-3 text-[#758195]" />
-                                <span>Payments</span>
-                              </button>
-                              <button
-                                onClick={() => openReceiptModalForInvoice(inv)}
-                                title="Settle this invoice"
-                                className="px-2.5 py-1 rounded-md bg-[#173e48] hover:bg-[#2059bd] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-2xs"
-                              >
-                                <Check className="h-3 w-3" /> Settle
-                              </button>
-                            </div>
+                            <button
+                              onClick={() => openInvoicePaymentsModal(inv)}
+                              title="Open Invoice Payments & History"
+                              className="px-3 py-1.5 rounded-lg bg-[#edf6f4] hover:bg-[#173e48] text-[#173e48] hover:text-white border border-[#a3e0ce] hover:border-[#173e48] text-xs font-semibold inline-flex items-center gap-1.5 transition-all shadow-2xs"
+                            >
+                              <Eye size={13} />
+                              <span>View</span>
+                            </button>
                           </td>
                         </tr>
                       ))
@@ -968,6 +1207,19 @@ export default function ReceivablesPage() {
                   </tbody>
                 </table>
               </div>
+              {!loading && (
+                <PaginationControls
+                  page={currentInvoiceTablePage}
+                  pageSize={invoiceTablePageSize}
+                  totalItems={filteredInvoices.length}
+                  itemLabel="invoices"
+                  onPageChange={setInvoiceTablePage}
+                  onPageSizeChange={(pageSize) => {
+                    setInvoiceTablePageSize(pageSize);
+                    setInvoiceTablePage(1);
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -1015,7 +1267,7 @@ export default function ReceivablesPage() {
                         </td>
                       </tr>
                     ) : (
-                      filteredReceipts.map((r) => (
+                      paginatedReceipts.map((r) => (
                         <tr key={r.id} className="hover:bg-[#edf6f4]/40 transition-colors">
                           <td className="py-3 px-4 font-mono font-bold text-[#173e48]">
                             {r.receipt_number}
@@ -1057,50 +1309,14 @@ export default function ReceivablesPage() {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                              {/* View Voucher */}
-                              <button
-                                onClick={() => openVoucherModal(r)}
-                                title="View & Print Payment Voucher"
-                                className="px-2.5 py-1 rounded-md bg-[#f6f8fb] hover:bg-[#edf6f4] text-[#17223a] border border-[#d5e0dd] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
-                              >
-                                <Eye className="h-3 w-3 text-[#758195]" />
-                                <span>View Voucher</span>
-                              </button>
-
-                              {/* Requirement 6: View Complete History & Audit */}
-                              <button
-                                onClick={() => openReceiptHistoryModal(r)}
-                                title="Complete Receipt History & Audit Timeline"
-                                className="px-2.5 py-1 rounded-md bg-[#eef4ff] hover:bg-[#dce9fe] text-[#2769d7] border border-[#bed8fd] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
-                              >
-                                <History className="h-3 w-3 text-[#2769d7]" />
-                                <span>History</span>
-                              </button>
-
-                              {r.status === 'POSTED' && Number(r.unallocated_amount) > 0 && (
-                                <button
-                                  onClick={() => openAdvanceAllocationModal(r)}
-                                  title="Allocate unallocated advance to invoice"
-                                  className="px-2.5 py-1 rounded-md bg-[#edf6f4] hover:bg-[#d0ece7] text-[#173e48] border border-[#9dd4c9] text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs transition-colors"
-                                >
-                                  <ArrowRight className="h-3 w-3 text-[#173e48]" />
-                                  <span>Allocate</span>
-                                </button>
-                              )}
-
-                              {/* Requirement 2: Authorized Reversal */}
-                              {r.status === 'POSTED' && (
-                                <button
-                                  onClick={() => openReverseModal(r)}
-                                  title="Reverse receipt through authorized reversal entry"
-                                  className="px-2.5 py-1 rounded-md bg-[#feecef] hover:bg-[#fbd2d7] text-[#d75a67] border border-[#f5c6cb] text-[11px] font-bold inline-flex items-center gap-1 shadow-2xs transition-colors"
-                                >
-                                  <RotateCcw className="h-3 w-3 text-[#d75a67]" />
-                                  <span>Reverse Receipt</span>
-                                </button>
-                              )}
-                            </div>
+                            <button
+                              onClick={() => openVoucherModal(r)}
+                              title="Open Receipt Voucher & Sessions"
+                              className="px-3 py-1.5 rounded-lg bg-[#edf6f4] hover:bg-[#173e48] text-[#173e48] hover:text-white border border-[#a3e0ce] hover:border-[#173e48] text-xs font-semibold inline-flex items-center gap-1.5 transition-all shadow-2xs"
+                            >
+                              <Eye size={13} />
+                              <span>View</span>
+                            </button>
                           </td>
                         </tr>
                       ))
@@ -1108,6 +1324,19 @@ export default function ReceivablesPage() {
                   </tbody>
                 </table>
               </div>
+              {!loading && (
+                <PaginationControls
+                  page={currentReceiptTablePage}
+                  pageSize={receiptTablePageSize}
+                  totalItems={filteredReceipts.length}
+                  itemLabel="receipts"
+                  onPageChange={setReceiptTablePage}
+                  onPageSizeChange={(pageSize) => {
+                    setReceiptTablePageSize(pageSize);
+                    setReceiptTablePage(1);
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -1156,7 +1385,7 @@ export default function ReceivablesPage() {
                         </td>
                       </tr>
                     ) : (
-                      filteredCustomerAgeing.map((c: any) => (
+                      paginatedCustomerAgeing.map((c) => (
                         <tr key={c.customer_id} className="hover:bg-[#edf6f4]/40 transition-colors">
                           <td className="py-3 px-4 font-bold text-[#17223a]">
                             {c.customer_name}
@@ -1211,6 +1440,19 @@ export default function ReceivablesPage() {
                   </tbody>
                 </table>
               </div>
+              {!loading && (
+                <PaginationControls
+                  page={currentAgeingTablePage}
+                  pageSize={ageingTablePageSize}
+                  totalItems={filteredCustomerAgeing.length}
+                  itemLabel="customers"
+                  onPageChange={setAgeingTablePage}
+                  onPageSizeChange={(pageSize) => {
+                    setAgeingTablePageSize(pageSize);
+                    setAgeingTablePage(1);
+                  }}
+                />
+              )}
             </div>
           )}
 
@@ -1283,7 +1525,7 @@ export default function ReceivablesPage() {
                         CUSTOMER STATEMENT OF ACCOUNT
                       </span>
                       <div className="text-xs text-[#758195] mt-1.5">
-                        Generated: {formatDate(new Date())}
+                        Generated when printed
                       </div>
                     </div>
                   </div>
@@ -1367,7 +1609,7 @@ export default function ReceivablesPage() {
                             </td>
                           </tr>
                         ) : (
-                          tabLedgerData.ledger.map((entry: any, idx: number) => (
+                          tabLedgerData.ledger.map((entry, idx: number) => (
                             <tr key={`${entry.ref_number}-${idx}`} className="hover:bg-[#fbfcfd]">
                               <td className="p-3 text-[#758195]">{formatDate(entry.date)}</td>
                               <td className="p-3">
@@ -1499,11 +1741,20 @@ export default function ReceivablesPage() {
                       type="number"
                       required
                       min="0.01"
+                      max={MAX_RECEIPT_AMOUNT}
                       step="any"
                       placeholder="0.00"
                       value={receiptAmount}
                       onChange={(e) => {
-                        setReceiptAmount(e.target.value);
+                        const amount = e.target.value;
+                        if (Number(amount) > MAX_RECEIPT_AMOUNT) {
+                          setReceiptErrors((previous) => ({
+                            ...previous,
+                            amount: 'Receipt amount cannot exceed ₹5,00,000.',
+                          }));
+                          return;
+                        }
+                        setReceiptAmount(amount);
                         clearReceiptError('amount');
                       }}
                       className={`w-full px-3 py-2 rounded-lg border font-bold text-sm text-[#173e48] focus:ring-1 ${
@@ -1660,7 +1911,7 @@ export default function ReceivablesPage() {
                                   <input
                                     type="number"
                                     min="0"
-                                    max={inv.balance_due}
+                                    max={Number(inv.balance_due)}
                                     step="any"
                                     value={invoiceAllocations[inv.id] || ''}
                                     placeholder="0.00"
@@ -1906,15 +2157,67 @@ export default function ReceivablesPage() {
         {selectedVoucher && (
           <div className="receipt-modal-overlay fixed inset-0 z-50 bg-[#0a2025]/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="receipt-modal-container bg-white rounded-xl max-w-3xl w-full p-6 space-y-6 max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e8edf3]">
-              {/* Top Controls */}
-              <div className="no-print flex items-center justify-between pb-3 border-b border-[#e8edf3]">
-                <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-1 rounded bg-[#173e48] text-white text-[11px] font-bold">
-                    Official Payment Voucher
-                  </span>
-                  <span className="text-xs font-mono font-bold text-[#17223a]">
-                    {selectedVoucher.receipt_number}
-                  </span>
+              {/* Top Controls Bar with 3 Sessions */}
+              <div className="no-print flex items-center justify-between pb-3 border-b border-[#e8edf3] gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {/* Session 1: Payment Voucher */}
+                  <button
+                    onClick={() => setActiveReceiptTab('VOUCHER')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                      activeReceiptTab === 'VOUCHER'
+                        ? 'bg-[#173e48] text-white shadow-xs'
+                        : 'bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
+                    }`}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    <span>1. Payment Voucher</span>
+                  </button>
+
+                  {/* Session 2: Audit & History (Image 2) */}
+                  <button
+                    onClick={async () => {
+                      setActiveReceiptTab('HISTORY');
+                      if (!receiptHistoryData) {
+                        setLoadingReceiptHistory(true);
+                        try {
+                          const res = await api.get(`/receipts/${selectedVoucher.id}/history`);
+                          setReceiptHistoryData(res.data?.data || res.data);
+                        } catch (e) {
+                          console.error(e);
+                        } finally {
+                          setLoadingReceiptHistory(false);
+                        }
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                      activeReceiptTab === 'HISTORY'
+                        ? 'bg-[#173e48] text-white shadow-xs'
+                        : 'bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
+                    }`}
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>2. Audit & History</span>
+                  </button>
+
+                  {/* Session 3: Reverse Receipt (Image 1) */}
+                  <button
+                    onClick={() => {
+                      setActiveReceiptTab('REVERSE');
+                      setSelectedReverseReceipt(selectedVoucher);
+                      setReverseReason('');
+                      setReverseReasonError('');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                      activeReceiptTab === 'REVERSE'
+                        ? 'bg-[#d75a67] text-white shadow-xs'
+                        : selectedVoucher.status === 'REVERSED'
+                        ? 'bg-[#feecef] text-[#d75a67]'
+                        : 'bg-[#fff4df] text-[#c18a2a] hover:bg-[#ffecc7]'
+                    }`}
+                  >
+                    <FileX className="h-3.5 w-3.5" />
+                    <span>3. Reverse Receipt {selectedVoucher.status === 'REVERSED' ? '(Reversed)' : ''}</span>
+                  </button>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1925,14 +2228,15 @@ export default function ReceivablesPage() {
                     className="px-3.5 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#2059bd] text-white text-xs font-semibold flex items-center gap-1.5 shadow-2xs"
                   >
                     <Download className="h-4 w-4" />
-                    <span>Download PDF</span>
+                    <span>PDF</span>
                   </button>
                   <button
                     onClick={printReceipt}
-                    className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] hover:bg-[#edf6f4] text-[#17223a] text-xs font-semibold flex items-center gap-1.5 border border-[#e8edf3]"
+                    disabled={activeReceiptTab !== 'VOUCHER'}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] hover:bg-[#edf6f4] disabled:opacity-50 text-[#17223a] text-xs font-semibold flex items-center gap-1.5 border border-[#e8edf3]"
                   >
                     <Printer className="h-4 w-4 text-[#758195]" />
-                    <span>Print Receipt</span>
+                    <span>Print</span>
                   </button>
                   <button
                     onClick={() => setSelectedVoucher(null)}
@@ -1944,6 +2248,7 @@ export default function ReceivablesPage() {
               </div>
 
               {/* Printable Tax Receipt Voucher Content (Single Page Portrait) */}
+              {activeReceiptTab === 'VOUCHER' && (
               <div
                 id="printable-receipt-voucher"
                 className="p-6 bg-white border border-[#e8edf3] rounded-xl space-y-6 text-xs text-[#17223a]"
@@ -2060,7 +2365,7 @@ export default function ReceivablesPage() {
                             </td>
                           </tr>
                         ) : (
-                          selectedVoucher.allocations.map((alloc: any, idx: number) => (
+                          selectedVoucher.allocations.map((alloc, idx: number) => (
                             <tr key={idx}>
                               <td className="p-2.5 text-[#758195]">{idx + 1}</td>
                               <td className="p-2.5 font-mono font-bold text-[#173e48]">
@@ -2136,6 +2441,224 @@ export default function ReceivablesPage() {
                   </div>
                 </div>
               </div>
+              )}
+
+              {/* Session 2: Receipt History & Audit Trail (Exact Image 2 Layout) */}
+              {activeReceiptTab === 'HISTORY' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between pb-2 border-b border-[#e8edf3]">
+                    <div>
+                      <span className="text-[10px] font-bold text-[#173e48] uppercase tracking-wider">
+                        Receipt History & Audit Trail
+                      </span>
+                      <h3 className="text-base font-bold text-[#17223a]">
+                        Receipt {selectedVoucher.receipt_number}
+                      </h3>
+                    </div>
+                  </div>
+
+                  {loadingReceiptHistory ? (
+                    <div className="py-8 text-center text-xs text-[#758195]">
+                      Loading receipt history and audit logs...
+                    </div>
+                  ) : (
+                    <div className="space-y-4 text-xs">
+                      {/* Summary Box */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 bg-[#fbfcfd] rounded-xl border border-[#e8edf3]">
+                        <div className="space-y-1.5">
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Customer: </span>
+                            <strong className="text-[#17223a]">{selectedVoucher.customer?.name}</strong>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Amount: </span>
+                            <strong className="text-[#1b9e76]">{formatINR(selectedVoucher.amount)}</strong>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Unallocated Advance: </span>
+                            <strong className="text-[#17223a]">{formatINR(selectedVoucher.unallocated_amount)}</strong>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Payment Mode: </span>
+                            <strong className="text-[#17223a]">{selectedVoucher.payment_mode}</strong>
+                          </div>
+                        </div>
+                        <div className="space-y-1.5 sm:text-right">
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Payment Date: </span>
+                            <strong className="text-[#17223a]">{formatDate(selectedVoucher.payment_date)}</strong>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Deposited Account: </span>
+                            <strong className="text-[#17223a]">{selectedVoucher.receiving_account?.account_name || selectedVoucher.receiving_account?.name}</strong>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Status: </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${selectedVoucher.status === 'POSTED' ? 'bg-[#edf6f4] text-[#1b9e76]' : 'bg-[#feecef] text-[#d75a67]'}`}>
+                              {selectedVoucher.status}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#8993a5] uppercase text-[10px] font-bold">Reference / UTR: </span>
+                            <span className="font-mono text-[#17223a]">{selectedVoucher.reference_number || '-'}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Invoices Settled Breakdown */}
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] uppercase font-bold text-[#8993a5]">Invoices Settled:</span>
+                        <div className="border border-[#e8edf3] rounded-lg overflow-hidden">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase text-[10px] font-bold border-b border-[#e8edf3]">
+                              <tr>
+                                <th className="p-2.5">Invoice #</th>
+                                <th className="p-2.5">Due Date</th>
+                                <th className="p-2.5 text-right">Allocated (₹)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#e8edf3]">
+                              {(!selectedVoucher.allocations || selectedVoucher.allocations.length === 0) ? (
+                                <tr>
+                                  <td colSpan={3} className="p-3 text-center text-[#758195]">
+                                    No direct invoice allocations (held as Customer Advance).
+                                  </td>
+                                </tr>
+                              ) : (
+                                selectedVoucher.allocations.map((alloc, i: number) => (
+                                  <tr key={i}>
+                                    <td className="p-2.5 font-mono font-bold text-[#173e48]">
+                                      {alloc.invoice?.invoice_number || alloc.invoice_id}
+                                    </td>
+                                    <td className="p-2.5 text-[#758195]">{formatDate(alloc.invoice?.due_date)}</td>
+                                    <td className="p-2.5 text-right font-bold text-[#1b9e76]">{formatINR(alloc.allocated_amount)}</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      {/* Audit Trail Timeline */}
+                      <div className="space-y-2 pt-2 border-t border-[#e8edf3]">
+                        <span className="text-[10px] uppercase font-bold text-[#8993a5] flex items-center gap-1">
+                          <History className="h-3.5 w-3.5" />
+                          Immutable Audit Trail & Posting Timeline
+                        </span>
+                        <div className="space-y-2">
+                          {(!receiptHistoryData?.audit_logs || receiptHistoryData.audit_logs.length === 0) ? (
+                            <div className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg text-center text-[#758195]">
+                              Initial posting timestamp: {formatDate(selectedVoucher.created_at || selectedVoucher.payment_date)}
+                            </div>
+                          ) : (
+                            receiptHistoryData.audit_logs.map((log, idx: number) => (
+                              <div key={idx} className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg space-y-1 text-xs">
+                                <div className="flex justify-between items-center">
+                                  <span className="font-bold text-[#173e48]">{log.action}</span>
+                                  <span className="text-[#8993a5] text-[10px]">{formatDate(log.created_at)}</span>
+                                </div>
+                                <div className="text-[11px] text-[#758195]">
+                                  User: <span className="text-[#17223a] font-medium">{log.user?.name || log.user?.email || 'CEO Administrator'}</span>
+                                </div>
+                                {log.notes && (
+                                  <div className="text-[11px] text-[#2769d7] italic">Reason / Note: {log.notes}</div>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Session 3: Reverse Receipt (Exact Image 1 Layout) */}
+              {activeReceiptTab === 'REVERSE' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between pb-2 border-b border-[#e8edf3]">
+                    <div>
+                      <span className="text-[10px] font-bold text-[#d75a67] uppercase tracking-wider">
+                        Authorized Reversal
+                      </span>
+                      <h3 className="text-base font-bold text-[#17223a]">
+                        Reverse Receipt {selectedVoucher.receipt_number}
+                      </h3>
+                    </div>
+                  </div>
+
+                  {selectedVoucher.status === 'REVERSED' ? (
+                    <div className="p-4 bg-[#feecef] border border-[#f5c6cb] rounded-xl text-[#842029] space-y-2 text-xs">
+                      <div className="font-bold flex items-center gap-1.5 text-sm">
+                        <XCircle className="h-5 w-5 text-[#d75a67]" />
+                        <span>This Receipt Has Already Been Reversed</span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed">
+                        Reversal transactions have restored unpaid balances to settled invoices, reversed deposited funds from the bank account, and posted a balanced journal entry.
+                      </p>
+                      {selectedVoucher.reversal_reason && (
+                        <div className="pt-2 border-t border-[#f8bcc4] text-[11px]">
+                          <strong>Reversal Reason:</strong> {selectedVoucher.reversal_reason}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <form onSubmit={handleReverseSubmit} className="space-y-4 text-xs">
+                      <div className="p-3.5 bg-[#feecef] border border-[#f5c6cb] rounded-xl text-[#842029] space-y-1">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertTriangle className="h-4 w-4 text-[#d75a67]" />
+                          <span>Warning: Controlled Double-Entry Reversal</span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed">
+                          This will credit <strong>{formatINR(selectedVoucher.amount)}</strong> back to the receiving account,
+                          restore unpaid balances on all settled invoices, and post a balanced reversal journal.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-[#17223a] mb-1">
+                          Reversal Reason <span className="text-[#d75a67]">*</span>
+                        </label>
+                        <textarea
+                          required
+                          rows={3}
+                          placeholder="Provide detailed explanation for this reversal (mandatory for audit compliance)..."
+                          value={reverseReason}
+                          onChange={(e) => {
+                            setReverseReason(e.target.value);
+                            if (reverseReasonError) setReverseReasonError('');
+                          }}
+                          className={`w-full p-2.5 rounded-lg border text-xs focus:ring-1 ${
+                            reverseReasonError
+                              ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                              : 'border-[#e8edf3] focus:ring-[#367b80]'
+                          }`}
+                        />
+                        {reverseReasonError && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{reverseReasonError}</p>}
+                      </div>
+
+                      <div className="pt-3 border-t border-[#e8edf3] flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveReceiptTab('VOUCHER')}
+                          className="px-4 py-2 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold hover:bg-[#edf6f4]/50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={submittingReverse}
+                          className="px-5 py-2 rounded-lg bg-[#d75a67] text-white font-bold hover:bg-[#b02a37] flex items-center gap-1.5 shadow-xs disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-4 w-4" />
+                          <span>{submittingReverse ? 'Reversing...' : 'Confirm & Reverse Receipt'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2197,7 +2720,7 @@ export default function ReceivablesPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#e8edf3]">
-                      {invoicePaymentsList.map((alloc: any, idx: number) => (
+                      {invoicePaymentsList.map((alloc, idx: number) => (
                         <tr key={idx} className="hover:bg-[#fbfcfd]">
                           <td className="p-2.5 font-mono font-bold text-[#173e48]">
                             {alloc.payment?.receipt_number || '-'}
@@ -2314,7 +2837,7 @@ export default function ReceivablesPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#e8edf3]">
-                          {(selectedReceiptForHistory.allocations || []).map((alloc: any, i: number) => (
+                          {(selectedReceiptForHistory.allocations || []).map((alloc, i: number) => (
                             <tr key={i}>
                               <td className="p-2 font-mono font-bold text-[#173e48]">
                                 {alloc.invoice?.invoice_number || alloc.invoice_id}
@@ -2340,7 +2863,7 @@ export default function ReceivablesPage() {
                           No additional audit log entries. Initial posting timestamp: {formatDate(selectedReceiptForHistory.created_at || selectedReceiptForHistory.payment_date)}
                         </div>
                       ) : (
-                        receiptHistoryData.audit_logs.map((log: any, idx: number) => (
+                        receiptHistoryData.audit_logs.map((log, idx: number) => (
                           <div key={idx} className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg space-y-1 text-xs">
                             <div className="flex justify-between items-center">
                               <span className="font-bold text-[#173e48]">{log.action}</span>

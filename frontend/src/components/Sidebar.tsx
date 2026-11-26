@@ -73,7 +73,6 @@ export default function Sidebar() {
   const [isMobileOpen, setIsMobileOpen] = useState(false);
 
   const isAuditPage = pathname === '/audit';
-
   const auditModule = searchParams.get('module') || 'all';
 
   // On Audit Logs, keep the originating module selected.
@@ -117,8 +116,101 @@ export default function Sidebar() {
       return 'Accountant';
     }
 
-    return 'Loading...';
+    return isLoading ? 'Loading...' : 'User';
   };
+
+  const renderNavigation = (mobile = false) => (
+    <nav
+      aria-label="Main navigation"
+      className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-4"
+    >
+      <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-[#8faab0]">
+        Financial Management
+      </div>
+
+      {navItems.map((item) => {
+        const Icon = item.icon;
+
+        const isActive =
+          item.href === '/'
+            ? activePath === '/'
+            : activePath === item.href ||
+              activePath.startsWith(`${item.href}/`);
+
+        return (
+          <Link
+            key={item.name}
+            href={item.href}
+            onClick={() => {
+              if (mobile) setIsMobileOpen(false);
+            }}
+            aria-current={isActive ? 'page' : undefined}
+            className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
+              isActive
+                ? 'bg-[#2a606b] font-semibold text-white shadow-sm'
+                : 'text-[#c8d8d8] hover:bg-[#28606a] hover:text-white'
+            }`}
+          >
+            <Icon
+              className={`h-4 w-4 shrink-0 transition-colors ${
+                isActive
+                  ? 'text-white'
+                  : 'text-[#a9bec0] group-hover:text-white'
+              }`}
+            />
+
+            <span className="min-w-0 flex-1 truncate">
+              {item.name}
+            </span>
+
+            {isActive && (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#d5ad78]" />
+            )}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+
+  const renderUserCard = () => (
+    <div className="shrink-0 border-t border-[#42636b]/50 bg-[#173e48] p-3">
+      <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[#52747a] bg-[#214e58] p-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#d5ad78] text-xs font-black text-[#3d3022]">
+            {user?.name
+              ? user.name.slice(0, 2).toUpperCase()
+              : isLoading
+                ? '...'
+                : '--'}
+          </div>
+
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold text-white">
+              {user?.name || (isLoading ? 'Loading...' : 'User unavailable')}
+            </div>
+
+            <div className="flex items-center gap-1 text-[10px] font-medium text-[#b8ced0]">
+              <ShieldCheck className="h-3 w-3 shrink-0 text-[#d5ad78]" />
+
+              <span className="truncate">
+                {getRoleLabel()}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleLogout}
+          title="Sign out"
+          aria-label="Sign out"
+          className="shrink-0 rounded-md p-1.5 text-[#c8d8d8] transition-colors hover:bg-[#28606a] hover:text-white"
+        >
+          <LogOut className="h-4 w-4" />
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <>
@@ -187,90 +279,10 @@ export default function Sidebar() {
         </div>
 
         {/* Main Navigation */}
-        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-4">
-          <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-[#8faab0]">
-            Financial Management
-          </div>
-
-          {navItems.map((item) => {
-            const Icon = item.icon;
-
-            const isActive =
-              item.href === '/'
-                ? activePath === '/'
-                : activePath === item.href ||
-                  activePath.startsWith(`${item.href}/`);
-
-            return (
-              <Link
-                key={item.name}
-                href={item.href}
-                onClick={() => setIsMobileOpen(false)}
-                aria-current={isActive ? 'page' : undefined}
-                className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
-                  isActive
-                    ? 'bg-[#2a606b] font-semibold text-white shadow-sm'
-                    : 'text-[#c8d8d8] hover:bg-[#28606a] hover:text-white'
-                }`}
-              >
-                <Icon
-                  className={`h-4 w-4 shrink-0 transition-colors ${
-                    isActive
-                      ? 'text-white'
-                      : 'text-[#a9bec0] group-hover:text-white'
-                  }`}
-                />
-
-                <span className="min-w-0 flex-1 truncate">
-                  {item.name}
-                </span>
-
-                {isActive && (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#d5ad78]" />
-                )}
-              </Link>
-            );
-          })}
-        </nav>
+        {renderNavigation(true)}
 
         {/* User Card */}
-        <div className="shrink-0 border-t border-[#42636b]/50 bg-[#173e48] p-3">
-          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[#52747a] bg-[#214e58] p-2.5">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#d5ad78] text-xs font-black text-[#3d3022]">
-                {user?.name
-                  ? user.name.slice(0, 2).toUpperCase()
-                  : isLoading
-                    ? '...'
-                    : '--'}
-              </div>
-
-              <div className="min-w-0">
-                <div className="truncate text-xs font-semibold text-white">
-                  {user?.name || (isLoading ? 'Loading...' : 'User unavailable')}
-                </div>
-
-                <div className="flex items-center gap-1 text-[10px] font-medium text-[#b8ced0]">
-                  <ShieldCheck className="h-3 w-3 shrink-0 text-[#d5ad78]" />
-
-                  <span className="truncate">
-                    {getRoleLabel()}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleLogout}
-              title="Sign out"
-              aria-label="Sign out"
-              className="shrink-0 rounded-md p-1.5 text-[#c8d8d8] transition-colors hover:bg-[#28606a] hover:text-white"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
+        {renderUserCard()}
       </aside>
     </>
   );
