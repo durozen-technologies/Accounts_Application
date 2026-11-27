@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import axios from "axios";
 import Sidebar from "../../../components/Sidebar";
 import Header from "../../../components/Header";
 import { formatINR } from "../../../lib/format";
@@ -48,6 +49,17 @@ interface LineItem {
 const MAX_UNIT_PRICE = 500000;
 const HSN_SAC_ERROR = "HSN/SAC must contain exactly 6 digits.";
 const QUANTITY_ERROR = "Quantity must be between 1 and 100.";
+const QUANTITY_MAX_ERROR = "Quantity cannot exceed 100.";
+
+const getHsnSacError = (value: string) => {
+  if (!value) return "";
+  if (/\p{L}/u.test(value)) return "Letters are not allowed in HSN/SAC; enter numbers only.";
+  if (/\s/u.test(value)) return "Spaces are not allowed in HSN/SAC.";
+  if (/[^0-9]/u.test(value)) return "Special characters are not allowed in HSN/SAC.";
+  if (value.length > 6) return "HSN/SAC cannot exceed 6 digits.";
+  if (value.length !== 6) return HSN_SAC_ERROR;
+  return "";
+};
 
 const INDIAN_STATES = [
   { code: "33", name: "Tamil Nadu" },
@@ -132,10 +144,23 @@ export default function NewInvoicePage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    api.get("/customers").then((res) => {
-      const custs = res.data.data || [];
-      setCustomers(custs);
-    });
+    let active = true;
+    api.get("/customers")
+      .then((res) => {
+        if (active) setCustomers(res.data.data || []);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        if (axios.isAxiosError(err) && !err.response) {
+          setFormError("Unable to connect to the server. Check that the backend API is running and try again.");
+          return;
+        }
+        const requestError = typeof err === "object" && err !== null ? err as ApiError : {};
+        setFormError(requestError.response?.data?.error?.message || "Unable to load customers.");
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleCustomerChange = (custId: string) => {
@@ -197,6 +222,33 @@ export default function NewInvoicePage() {
   };
 
   const updateItem = (idx: number, field: keyof LineItem, val: LineItem[keyof LineItem]) => {
+    if (field === "hsn_sac") {
+      const hsnValue = typeof val === "string" ? val : String(val);
+      const hsnError = getHsnSacError(hsnValue);
+      const updated = [...items];
+      updated[idx] = {
+        ...updated[idx],
+        hsn_sac: hsnValue.replace(/\D/g, "").slice(0, 6),
+      };
+      setItems(updated);
+      setErrors((prev) => {
+        const copy = { ...prev };
+        const errorKey = `item_${idx}_hsn_sac`;
+        delete copy[errorKey];
+        if (hsnError) copy[errorKey] = hsnError;
+        return copy;
+      });
+      return;
+    }
+
+    if (field === "quantity" && Number(val) > 100) {
+      setErrors((prev) => ({
+        ...prev,
+        [`item_${idx}_quantity`]: QUANTITY_MAX_ERROR,
+      }));
+      return;
+    }
+
     if (field === "unit_price" && Number(val) > MAX_UNIT_PRICE) {
       setErrors((prev) => ({
         ...prev,
@@ -213,9 +265,6 @@ export default function NewInvoicePage() {
       const errorKey = `item_${idx}_${field}`;
       delete copy[errorKey];
 
-      if (field === "hsn_sac" && (typeof val !== "string" || !/^\d{6}$/.test(val))) {
-        copy[errorKey] = HSN_SAC_ERROR;
-      }
       if (
         field === "quantity" &&
         (val === "" ||
@@ -349,16 +398,20 @@ export default function NewInvoicePage() {
         if (!itm.description || !itm.description.trim()) {
           errs[`item_${idx}_description`] = `Please enter a description for line item #${idx + 1}.`;
         }
-        if (!/^\d{6}$/.test(itm.hsn_sac)) {
-          errs[`item_${idx}_hsn_sac`] = HSN_SAC_ERROR;
+        const hsnError = getHsnSacError(itm.hsn_sac);
+        if (hsnError) {
+          errs[`item_${idx}_hsn_sac`] = hsnError;
         }
         const quantity = Number(itm.quantity);
         const unitPrice = Number(itm.unit_price);
         const lineSubtotal = quantity * unitPrice;
         const discountPercent = Number(itm.discount_percent) || 0;
         const discountAmount = Number(itm.discount_amount) || 0;
-        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
-          errs[`item_${idx}_quantity`] = QUANTITY_ERROR;
+        const quantityErrorKey = `item_${idx}_quantity`;
+        if (errors[quantityErrorKey] === QUANTITY_MAX_ERROR) {
+          errs[quantityErrorKey] = QUANTITY_MAX_ERROR;
+        } else if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+          errs[quantityErrorKey] = QUANTITY_ERROR;
         }
         if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
           errs[`item_${idx}_unit_price`] = `Please enter a rate greater than zero for line item #${idx + 1}.`;
@@ -772,34 +825,17 @@ export default function NewInvoicePage() {
                   const inputClass =
                     "h-8 min-w-0 w-full rounded-lg border border-[#dfe5e4] bg-white px-1.5 text-[11px] text-[#17223a] outline-none transition focus:border-[#367b80] focus:ring-2 focus:ring-[#367b80]/15";
 
-                  const itemErrors = [
-                    errors[`item_${idx}_description`],
-                    errors[`item_${idx}_hsn_sac`],
-                    errors[`item_${idx}_quantity`],
-                    errors[`item_${idx}_unit_price`],
-                    errors[`item_${idx}_discount_percent`],
-                    errors[`item_${idx}_cess_rate`],
-                    errors[`item_${idx}_tax_rate`],
-                  ].filter(Boolean);
-
                   return (
                     <section
                       key={idx}
                       className="space-y-3 rounded-xl border border-[#e8edf3] bg-white p-3 shadow-xs sm:p-4"
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                          Line item {idx + 1}
-                        </div>
-                        {itemErrors.length > 0 && (
-                          <div className="text-[11px] text-[#d75a67] font-medium">
-                            {itemErrors.join(" • ")}
-                          </div>
-                        )}
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                        Line item {idx + 1}
                       </div>
 
                       <div className="overflow-x-auto pb-1">
-                        <div className="grid w-full min-w-[610px] grid-cols-[minmax(120px,1.2fr)_minmax(64px,0.85fr)_minmax(48px,0.65fr)_minmax(64px,0.85fr)_minmax(76px,0.95fr)_minmax(52px,0.65fr)_minmax(54px,0.7fr)_minmax(52px,0.65fr)_28px] items-end gap-1.5">
+                        <div className="grid w-full min-w-[610px] grid-cols-[minmax(120px,1.2fr)_minmax(64px,0.85fr)_minmax(48px,0.65fr)_minmax(64px,0.85fr)_minmax(76px,0.95fr)_minmax(52px,0.65fr)_minmax(54px,0.7fr)_minmax(52px,0.65fr)_28px] items-start gap-1.5">
                           <div className="min-w-0">
                             <label
                               htmlFor={`invoice-item-${idx}-description`}
@@ -822,13 +858,18 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_description`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_description`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
                               htmlFor={`invoice-item-${idx}-hsn`}
                               className={labelClass}
                             >
-                              HSN/SAC <span className="text-[#d75a67]">*</span>
+                              HSN/SAC
                             </label>
                             <input
                               id={`invoice-item-${idx}-hsn`}
@@ -836,7 +877,6 @@ export default function NewInvoicePage() {
                               value={itm.hsn_sac}
                               placeholder="998314"
                               inputMode="numeric"
-                              pattern="[0-9]{6}"
                               onChange={(e) =>
                                 updateItem(idx, "hsn_sac", e.target.value)
                               }
@@ -941,6 +981,11 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_unit_price`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_unit_price`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -997,7 +1042,11 @@ export default function NewInvoicePage() {
                                     : Number(e.target.value),
                                 )
                               }
-                              className={`${inputClass} px-0.5 font-semibold`}
+                              className={`${inputClass} px-0.5 font-semibold ${
+                                errors[`item_${idx}_tax_rate`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             >
                               <option value="">Select</option>
                               <option value="18">18%</option>
@@ -1006,6 +1055,11 @@ export default function NewInvoicePage() {
                               <option value="28">28%</option>
                               <option value="0">0%</option>
                             </select>
+                            {errors[`item_${idx}_tax_rate`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_tax_rate`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label

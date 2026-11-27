@@ -304,6 +304,7 @@ const inputClass =
 const labelClass = 'block text-xs font-bold text-[#17223a] mb-1';
 
 const money = (value: Amount) => formatINR(Number(value || 0));
+const customerNameError = 'Customer name can contain letters and spaces only.';
 
 const getErrorMessage = (err: unknown) => {
   const requestError = typeof err === 'object' && err !== null ? err as ApiError : {};
@@ -402,7 +403,7 @@ export default function CustomersPage() {
   }, []);
 
   // --------------------------------------------------
-  // FORM HELPERS & STRICT VALIDATION (SRS 4.2)
+  // FORM HELPERS & STRICT VALIDATION
   // --------------------------------------------------
   const validateForm = (currentForm = form) => {
     const errors: { [key: string]: string } = {};
@@ -410,6 +411,8 @@ export default function CustomersPage() {
     // 1. Customer Name (Mandatory)
     if (!currentForm.name || !currentForm.name.trim()) {
       errors.name = 'Please enter the customer name.';
+    } else if (/[^\p{L}\p{M} ]/u.test(currentForm.name)) {
+      errors.name = customerNameError;
     }
 
     // 2. Mobile Number (Mandatory, strictly 10 digits starting with 6-9, duplicate check)
@@ -529,11 +532,16 @@ export default function CustomersPage() {
 
   const updateForm = (field: keyof CustomerForm, value: string) => {
     let cleanVal = value;
+    const hasInvalidNameCharacters =
+      field === 'name' && /[^\p{L}\p{M} ]/u.test(value);
     const updated: CustomerForm = {
       ...form,
     };
 
-    if (field === 'mobile') {
+    if (field === 'name') {
+      cleanVal = value.replace(/[^\p{L}\p{M} ]/gu, '');
+      updated[field] = cleanVal;
+    } else if (field === 'mobile') {
       cleanVal = value.replace(/\D/g, '').slice(0, 10);
       updated[field] = cleanVal;
     } else if (field === 'gstin') {
@@ -559,7 +567,10 @@ export default function CustomersPage() {
     setForm(updated);
     setFormError('');
 
-    if (touched[field]) {
+    if (hasInvalidNameCharacters) {
+      setTouched((prev) => ({ ...prev, name: true }));
+      setFieldErrors((prev) => ({ ...prev, name: customerNameError }));
+    } else if (touched[field]) {
       const errs = validateForm(updated);
       setFieldErrors(errs);
     }
@@ -1087,7 +1098,7 @@ export default function CustomersPage() {
         <Header
           eyebrow="CLIENT DIRECTORY & FINANCIAL CONTROL"
           title="Customer Management"
-          subtitle="Section 4.2 Customer Profiles, GST Validation, Invoices, Receipts, Derived Ledger, and Receivables Ageing"
+          subtitle="Customer Profiles, GST Validation, Invoices, Receipts, Derived Ledger, and Receivables Ageing"
         />
 
         <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto w-full">
@@ -2022,7 +2033,7 @@ export default function CustomersPage() {
               <div className="p-5 border-b border-[#e8edf3] flex justify-between items-center">
                 <div>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                    SRS 4.2 Customer Master
+                    Customer Master
                   </span>
                   <h3 className="text-base font-bold text-[#17223a] mt-0.5">
                     {editingCustomer ? 'Edit Customer Entity' : 'Add New Customer'}

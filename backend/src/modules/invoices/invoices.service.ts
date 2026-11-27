@@ -611,7 +611,7 @@ export class InvoicesService {
       }
 
       const hsnSac = item.hsn_sac ?? item.hsn_sac_code ?? '';
-      if (typeof hsnSac !== 'string' || !/^\d{6}$/.test(hsnSac)) {
+      if (hsnSac !== '' && (typeof hsnSac !== 'string' || !/^\d{6}$/.test(hsnSac))) {
         throw new BadRequestException('HSN/SAC must contain exactly 6 digits.');
       }
 

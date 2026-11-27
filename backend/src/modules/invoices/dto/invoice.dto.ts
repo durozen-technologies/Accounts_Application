@@ -15,6 +15,7 @@ import {
   Max,
   Min,
   Validate,
+  ValidateIf,
   ValidateNested,
   ValidationArguments,
   ValidatorConstraint,
@@ -48,11 +49,12 @@ export class InvoiceItemDto {
   @IsString()
   description: string;
 
+  @ValidateIf((_item, value) => value !== undefined && value !== null && value !== '')
   @IsString()
   @Matches(/^\d{6}$/, {
     message: 'HSN/SAC must contain exactly 6 digits.',
   })
-  hsn_sac: string;
+  hsn_sac?: string;
 
   @Type(() => Number)
   @IsInt({ message: 'Quantity must be between 1 and 100.' })
