@@ -216,11 +216,28 @@ export class PayablesService {
         );
       }
 
-      const count = await manager.count(VendorPayment);
+      let paymentNumber = dto.payment_number?.trim();
 
-      const paymentNumber =
-        dto.payment_number ||
-        `VPAY/${fy.name}/${String(count + 1).padStart(5, '0')}`;
+      if (!paymentNumber) {
+        await manager.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          [`accounts_software_vendor_payment_sequence:${fy.id}`],
+        );
+
+        const sequenceResult = await manager
+          .getRepository(VendorPayment)
+          .createQueryBuilder('payment')
+          .select(
+            `COALESCE(MAX(CAST(SUBSTRING(payment.payment_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+            'sequence',
+          )
+          .where('payment.financial_year_id = :fyId', { fyId: fy.id })
+          .andWhere(`payment.payment_number ~ '[0-9]+$'`)
+          .getRawOne();
+
+        const sequence = Number(sequenceResult?.sequence || 0) + 1;
+        paymentNumber = `VPAY/${fy.name}/${String(sequence).padStart(5, '0')}`;
+      }
 
       const duplicate = await manager.findOne(VendorPayment, {
         where: { payment_number: paymentNumber },
@@ -576,6 +593,31 @@ export class PayablesService {
       journal_entry_id: result.journal_entry_id,
       available_advance: result.available_advance,
       bill_outstanding: result.bill_outstanding,
+    };
+  }
+
+  async getSummary() {
+    const ageing = await this.getPayablesAgeing();
+    const advances = await this.getVendorAdvanceBalances();
+    const paymentCounts = await this.paymentRepository
+      .createQueryBuilder('payment')
+      .select('COUNT(*)', 'payment_count')
+      .addSelect(
+        `COALESCE(SUM(CASE WHEN payment.status = 'POSTED' THEN payment.amount ELSE 0 END), 0)`,
+        'posted_payments',
+      )
+      .getRawOne();
+
+    return {
+      total_outstanding: ageing.total_outstanding,
+      vendors_with_dues: ageing.vendors_count,
+      outstanding_bills: ageing.bills_count,
+      payment_count: Number(paymentCounts?.payment_count || 0),
+      posted_payments: this.round(
+        Number(paymentCounts?.posted_payments || 0),
+      ),
+      total_vendor_advances: advances.total_vendor_advances,
+      vendors_with_advances: advances.vendors_count,
     };
   }
 

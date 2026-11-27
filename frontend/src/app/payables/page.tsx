@@ -1,4 +1,3 @@
-
 'use client';
 
 import React, { useEffect, useState } from 'react';
@@ -206,6 +205,14 @@ export default function PayablesPage() {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
 
+  // Active payments pagination
+  const [activeCurrentPage, setActiveCurrentPage] = useState(1);
+  const [activeItemsPerPage, setActiveItemsPerPage] = useState(10);
+
+  // Reversed payments pagination
+  const [reversedCurrentPage, setReversedCurrentPage] = useState(1);
+  const [reversedItemsPerPage, setReversedItemsPerPage] = useState(10);
+
   const [vendorId, setVendorId] = useState('');
   const [amount, setAmount] = useState('');
   const [accountId, setAccountId] = useState('');
@@ -258,6 +265,10 @@ export default function PayablesPage() {
       setAgeing(extractAgeing(ageingRes.data));
       setAdvanceSummary(extractAdvanceSummary(advanceRes.data));
 
+      // Reset both pagination sections after refreshing data
+      setActiveCurrentPage(1);
+      setReversedCurrentPage(1);
+
       if (bankList.length > 0) {
         setAccountId((prev) => prev || bankList[0].id);
       }
@@ -285,6 +296,34 @@ export default function PayablesPage() {
 
   const activePayments = payments.filter((p) => p.status !== 'REVERSED');
   const reversedPayments = payments.filter((p) => p.status === 'REVERSED');
+
+  // Active payments pagination calculation
+  const activeTotalPages = Math.max(
+    1,
+    Math.ceil(activePayments.length / activeItemsPerPage),
+  );
+
+  const activeStartIndex =
+    (activeCurrentPage - 1) * activeItemsPerPage;
+
+  const paginatedActivePayments = activePayments.slice(
+    activeStartIndex,
+    activeStartIndex + activeItemsPerPage,
+  );
+
+  // Reversed payments pagination calculation
+  const reversedTotalPages = Math.max(
+    1,
+    Math.ceil(reversedPayments.length / reversedItemsPerPage),
+  );
+
+  const reversedStartIndex =
+    (reversedCurrentPage - 1) * reversedItemsPerPage;
+
+  const paginatedReversedPayments = reversedPayments.slice(
+    reversedStartIndex,
+    reversedStartIndex + reversedItemsPerPage,
+  );
 
   const vendorUnpaidBills = bills.filter(
     (b) => b.vendor_id === vendorId && Number(b.balance_due) > 0,
@@ -775,20 +814,40 @@ export default function PayablesPage() {
             )}
           </section>
 
-          <div className="flex items-center justify-between gap-3">
+          {/* Vendor Payment Register heading and its own rows selector */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-bold text-[#17223a]">
               Vendor Payment Register
             </h2>
-            <button
-              onClick={() => {
-                setError('');
-                setShowModal(true);
-              }}
-              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-xs"
-            >
-              <PlusCircle className="h-4 w-4" />
-              <span>Record Vendor Payment</span>
-            </button>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 text-xs text-[#758195]">
+                <span>Rows per page:</span>
+                <select
+                  value={activeItemsPerPage}
+                  onChange={(e) => {
+                    setActiveItemsPerPage(Number(e.target.value));
+                    setActiveCurrentPage(1);
+                  }}
+                  className="rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-xs text-[#17223a]"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+              </div>
+
+              <button
+                onClick={() => {
+                  setError('');
+                  setShowModal(true);
+                }}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-xs"
+              >
+                <PlusCircle className="h-4 w-4" />
+                <span>Record Vendor Payment</span>
+              </button>
+            </div>
           </div>
 
           {(error || reverseError) && !showModal && (
@@ -807,6 +866,7 @@ export default function PayablesPage() {
             </div>
           )}
 
+          {/* Active Vendor Payments table */}
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -836,17 +896,80 @@ export default function PayablesPage() {
                       </td>
                     </tr>
                   ) : (
-                    renderPaymentRows(activePayments)
+                    renderPaymentRows(paginatedActivePayments)
                   )}
                 </tbody>
               </table>
             </div>
+
+            {!loading && activePayments.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8edf3] px-4 py-3 text-xs">
+                <span className="text-[#758195]">
+                  Showing {activeStartIndex + 1}–
+                  {Math.min(
+                    activeStartIndex + activeItemsPerPage,
+                    activePayments.length,
+                  )}{' '}
+                  of {activePayments.length}
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={activeCurrentPage === 1}
+                    onClick={() =>
+                      setActiveCurrentPage((page) => Math.max(1, page - 1))
+                    }
+                    className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+
+                  <span className="whitespace-nowrap text-[#17223a]">
+                    Page {activeCurrentPage} of {activeTotalPages}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={activeCurrentPage >= activeTotalPages}
+                    onClick={() =>
+                      setActiveCurrentPage((page) =>
+                        Math.min(activeTotalPages, page + 1),
+                      )
+                    }
+                    className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
+          {/* Reversed Payments History with separate pagination */}
           <div className="space-y-3">
-            <h2 className="text-sm font-bold text-[#17223a]">
-              Reversed Payments History
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-bold text-[#17223a]">
+                Reversed Payments History
+              </h2>
+
+              <div className="flex items-center gap-2 text-xs text-[#758195]">
+                <span>Rows per page:</span>
+                <select
+                  value={reversedItemsPerPage}
+                  onChange={(e) => {
+                    setReversedItemsPerPage(Number(e.target.value));
+                    setReversedCurrentPage(1);
+                  }}
+                  className="rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-xs text-[#17223a]"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+              </div>
+            </div>
+
             <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-sm">
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -873,11 +996,56 @@ export default function PayablesPage() {
                         </td>
                       </tr>
                     ) : (
-                      renderPaymentRows(reversedPayments, true)
+                      renderPaymentRows(paginatedReversedPayments, true)
                     )}
                   </tbody>
                 </table>
               </div>
+
+              {!loading && reversedPayments.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8edf3] px-4 py-3 text-xs">
+                  <span className="text-[#758195]">
+                    Showing {reversedStartIndex + 1}–
+                    {Math.min(
+                      reversedStartIndex + reversedItemsPerPage,
+                      reversedPayments.length,
+                    )}{' '}
+                    of {reversedPayments.length}
+                  </span>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={reversedCurrentPage === 1}
+                      onClick={() =>
+                        setReversedCurrentPage((page) =>
+                          Math.max(1, page - 1),
+                        )
+                      }
+                      className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Previous
+                    </button>
+
+                    <span className="whitespace-nowrap text-[#17223a]">
+                      Page {reversedCurrentPage} of {reversedTotalPages}
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={reversedCurrentPage >= reversedTotalPages}
+                      onClick={() =>
+                        setReversedCurrentPage((page) =>
+                          Math.min(reversedTotalPages, page + 1),
+                        )
+                      }
+                      className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

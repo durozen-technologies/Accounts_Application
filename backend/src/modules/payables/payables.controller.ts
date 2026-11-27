@@ -37,6 +37,16 @@ export class PayablesController {
     };
   }
 
+  @Get('summary')
+  async getSummary() {
+    const data = await this.payablesService.getSummary();
+    return {
+      success: true,
+      message: 'Payables summary retrieved successfully',
+      data,
+    };
+  }
+
     // ============================================
   // VENDOR ADVANCE BALANCES
   // ============================================

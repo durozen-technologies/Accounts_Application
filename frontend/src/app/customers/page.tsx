@@ -31,6 +31,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Calendar,
+  type LucideIcon,
 } from 'lucide-react';
 
 export const INDIAN_STATES = [
@@ -96,6 +97,123 @@ type SortColumn =
   | 'status'
   | 'created_at';
 
+type MoneyValue = number | string | null | undefined;
+
+type Customer = {
+  id: string;
+  customer_code?: string | null;
+  name: string;
+  business_name?: string | null;
+  contact_person?: string | null;
+  mobile?: string | null;
+  email?: string | null;
+  gstin?: string | null;
+  billing_address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  state_code?: string | null;
+  opening_balance?: MoneyValue;
+  total_invoiced?: MoneyValue;
+  total_received?: MoneyValue;
+  outstanding_balance?: MoneyValue;
+  status?: string | null;
+  created_at?: string | null;
+};
+
+type CustomerInvoice = {
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  due_date?: string | null;
+  taxable_amount?: MoneyValue;
+  gst_amount?: MoneyValue;
+  total_amount?: MoneyValue;
+  amount_received?: MoneyValue;
+  remaining_amount?: MoneyValue;
+  balance_due?: MoneyValue;
+  status?: string | null;
+};
+
+type CustomerPayment = {
+  receipt_number?: string | null;
+  payment_date?: string | null;
+  payment_mode?: string | null;
+  receiving_account_name?: string | null;
+  reference_number?: string | null;
+  amount?: MoneyValue;
+  allocated_amount?: MoneyValue;
+  unallocated_amount?: MoneyValue;
+  status?: string | null;
+};
+
+type CustomerCreditNote = {
+  credit_note_number?: string | null;
+  credit_note_date?: string | null;
+  original_invoice_number?: string | null;
+  reason?: string | null;
+  taxable_amount?: MoneyValue;
+  gst_amount?: MoneyValue;
+  total_credit_amount?: MoneyValue;
+  status?: string | null;
+};
+
+type CustomerLedgerEntry = {
+  date: string;
+  type: string;
+  ref_number?: string | null;
+  description?: string | null;
+  debit: MoneyValue;
+  credit: MoneyValue;
+  running_balance: MoneyValue;
+};
+
+type CustomerAgeingInvoice = {
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  due_date?: string | null;
+  days_overdue?: number | null;
+  total_amount?: MoneyValue;
+  balance_due?: MoneyValue;
+  bucket?: string | null;
+};
+
+type CustomerLedger = {
+  summary?: {
+    opening_balance?: MoneyValue;
+    total_invoiced?: MoneyValue;
+    total_credit_notes?: MoneyValue;
+    total_paid?: MoneyValue;
+    outstanding_balance?: MoneyValue;
+    unallocated_advances?: MoneyValue;
+    last_transaction_date?: string | null;
+  };
+  ageing?: {
+    current?: MoneyValue;
+    days1_30?: MoneyValue;
+    days31_60?: MoneyValue;
+    days61_90?: MoneyValue;
+    above90?: MoneyValue;
+    invoices?: CustomerAgeingInvoice[];
+  };
+  invoices?: CustomerInvoice[];
+  payments?: CustomerPayment[];
+  credit_notes?: CustomerCreditNote[];
+  ledger?: CustomerLedgerEntry[];
+};
+
+type CustomerPayload = {
+  name: string;
+  business_name?: string;
+  contact_person?: string;
+  mobile: string;
+  email?: string;
+  gstin?: string;
+  billing_address: string;
+  city: string;
+  state: string;
+  state_code: string;
+  opening_balance?: number;
+};
+
 const EMPTY_FORM = {
   name: '',
   businessName: '',
@@ -115,16 +233,33 @@ const inputClass =
 
 const labelClass = 'block text-xs font-bold text-[#17223a] mb-1';
 
-const money = (value: any) => formatINR(Number(value || 0));
+const money = (value: MoneyValue) => formatINR(Number(value || 0));
 
-const getErrorMessage = (err: any) =>
-  err.response?.data?.error?.message ||
-  err.response?.data?.message ||
-  err.message ||
-  'Something went wrong. Please try again.';
+const getErrorMessage = (err: unknown) => {
+  if (typeof err !== 'object' || err === null) {
+    return 'Something went wrong. Please try again.';
+  }
+
+  const error = err as {
+    response?: {
+      data?: {
+        error?: { message?: unknown };
+        message?: unknown;
+      };
+    };
+    message?: unknown;
+  };
+  const message = [
+    error.response?.data?.error?.message,
+    error.response?.data?.message,
+    error.message,
+  ].find((candidate): candidate is string => typeof candidate === 'string');
+
+  return message || 'Something went wrong. Please try again.';
+};
 
 export default function CustomersPage() {
-  const [customers, setCustomers] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Search & Filters
@@ -143,7 +278,7 @@ export default function CustomersPage() {
 
   // Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [editingCustomer, setEditingCustomer] = useState<any | null>(null);
+  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   // Form State
@@ -155,8 +290,8 @@ export default function CustomersPage() {
   const [showStateDropdown, setShowStateDropdown] = useState(false);
 
   // Customer Profile State
-  const [profileCustomer, setProfileCustomer] = useState<any | null>(null);
-  const [customerLedger, setCustomerLedger] = useState<any | null>(null);
+  const [profileCustomer, setProfileCustomer] = useState<Customer | null>(null);
+  const [customerLedger, setCustomerLedger] = useState<CustomerLedger | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileTab, setProfileTab] = useState<ProfileTab>('OVERVIEW');
@@ -169,12 +304,20 @@ export default function CustomersPage() {
   // --------------------------------------------------
   // LOAD CUSTOMERS
   // --------------------------------------------------
+  const fetchCustomers = async (): Promise<Customer[]> => {
+    const res = await api.get('/customers');
+    const result = res.data?.data as
+      | Customer[]
+      | { customers?: Customer[] }
+      | null
+      | undefined;
+    return Array.isArray(result) ? result : result?.customers || [];
+  };
+
   const loadCustomers = async () => {
     setLoading(true);
     try {
-      const res = await api.get('/customers');
-      const result = res.data?.data;
-      setCustomers(Array.isArray(result) ? result : result?.customers || []);
+      setCustomers(await fetchCustomers());
     } catch (err) {
       console.error('Customer loading error:', err);
       setCustomers([]);
@@ -184,7 +327,22 @@ export default function CustomersPage() {
   };
 
   useEffect(() => {
-    loadCustomers();
+    let active = true;
+    fetchCustomers()
+      .then((result) => {
+        if (active) setCustomers(result);
+      })
+      .catch((err: unknown) => {
+        console.error('Customer loading error:', err);
+        if (active) setCustomers([]);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // --------------------------------------------------
@@ -367,7 +525,7 @@ export default function CustomersPage() {
     setShowCreateModal(true);
   };
 
-  const openEditCustomer = (customer: any) => {
+  const openEditCustomer = (customer: Customer) => {
     setEditingCustomer(customer);
     const loaded = {
       name: customer.name || '',
@@ -420,7 +578,7 @@ export default function CustomersPage() {
     setSubmitting(true);
     setFormError('');
 
-    const payload: any = {
+    const payload: CustomerPayload = {
       name: form.name.trim(),
       business_name: form.businessName.trim() || undefined,
       contact_person: form.contactPerson.trim() || undefined,
@@ -446,7 +604,7 @@ export default function CustomersPage() {
       setShowCreateModal(false);
       resetForm();
       await loadCustomers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg = getErrorMessage(err);
       setFormError(msg);
       if (msg.toLowerCase().includes('mobile')) {
@@ -465,7 +623,7 @@ export default function CustomersPage() {
   // --------------------------------------------------
   // CUSTOMER PROFILE & LEDGER
   // --------------------------------------------------
-  const openCustomerProfile = async (customer: any) => {
+  const openCustomerProfile = async (customer: Customer) => {
     setProfileCustomer(customer);
     setCustomerLedger(null);
     setProfileTab('OVERVIEW');
@@ -477,8 +635,8 @@ export default function CustomersPage() {
 
     try {
       const res = await api.get(`/customers/${customer.id}/ledger`);
-      setCustomerLedger(res.data?.data || null);
-    } catch (err: any) {
+      setCustomerLedger((res.data?.data as CustomerLedger | null | undefined) ?? null);
+    } catch (err: unknown) {
       console.error('Customer ledger error:', err);
       setProfileError(getErrorMessage(err));
     } finally {
@@ -532,27 +690,30 @@ export default function CustomersPage() {
 
   const sortedCustomers = useMemo(() => {
     return [...filteredCustomers].sort((a, b) => {
-      let valA: any = a[sortColumn];
-      let valB: any = b[sortColumn];
-
       if (
         ['opening_balance', 'total_invoiced', 'total_received', 'outstanding_balance'].includes(
           sortColumn,
         )
       ) {
-        valA = Number(valA || 0);
-        valB = Number(valB || 0);
-      } else if (sortColumn === 'created_at') {
-        valA = new Date(valA || 0).getTime();
-        valB = new Date(valB || 0).getTime();
-      } else {
-        valA = String(valA || '').toLowerCase();
-        valB = String(valB || '').toLowerCase();
+        const valA = Number(a[sortColumn] || 0);
+        const valB = Number(b[sortColumn] || 0);
+        if (valA < valB) return sortDirection === 'ASC' ? -1 : 1;
+        if (valA > valB) return sortDirection === 'ASC' ? 1 : -1;
+        return 0;
       }
 
-      if (valA < valB) return sortDirection === 'ASC' ? -1 : 1;
-      if (valA > valB) return sortDirection === 'ASC' ? 1 : -1;
-      return 0;
+      if (sortColumn === 'created_at') {
+        const valA = new Date(a.created_at || 0).getTime();
+        const valB = new Date(b.created_at || 0).getTime();
+        if (valA < valB) return sortDirection === 'ASC' ? -1 : 1;
+        if (valA > valB) return sortDirection === 'ASC' ? 1 : -1;
+        return 0;
+      }
+
+      const valA = String(a[sortColumn] || '').toLowerCase();
+      const valB = String(b[sortColumn] || '').toLowerCase();
+      const comparison = valA.localeCompare(valB);
+      return sortDirection === 'ASC' ? comparison : -comparison;
     });
   }, [filteredCustomers, sortColumn, sortDirection]);
 
@@ -658,18 +819,17 @@ export default function CustomersPage() {
     0,
   );
 
-  const ledger = customerLedger || {};
-  const summary = ledger.summary || {};
-  const ageing = ledger.ageing || {};
+  const summary = customerLedger?.summary ?? {};
+  const ageing = customerLedger?.ageing ?? {};
 
-  const invoices = ledger.invoices || [];
-  const payments = ledger.payments || [];
-  const creditNotes = ledger.credit_notes || [];
-  const rawLedgerRows = ledger.ledger || [];
+  const invoices = customerLedger?.invoices ?? [];
+  const payments = customerLedger?.payments ?? [];
+  const creditNotes = customerLedger?.credit_notes ?? [];
+  const rawLedgerRows = useMemo(() => customerLedger?.ledger ?? [], [customerLedger]);
 
   // Filtered Ledger Rows by Date & FY
   const filteredLedgerRows = useMemo(() => {
-    return rawLedgerRows.filter((row: any) => {
+    return rawLedgerRows.filter((row) => {
       const rowDate = new Date(row.date).getTime();
       if (ledgerStartDate && rowDate < new Date(ledgerStartDate).getTime()) {
         return false;
@@ -697,7 +857,7 @@ export default function CustomersPage() {
   const tabs: {
     id: ProfileTab;
     label: string;
-    icon: any;
+    icon: LucideIcon;
     count?: number;
   }[] = [
     { id: 'OVERVIEW', label: 'Overview', icon: User },
@@ -1353,7 +1513,7 @@ export default function CustomersPage() {
                         'Remaining Amount',
                         'Status',
                       ]}
-                      rows={invoices.map((inv: any) => [
+                      rows={invoices.map((inv) => [
                         inv.invoice_number || '-',
                         formatDate(inv.invoice_date),
                         formatDate(inv.due_date),
@@ -1383,7 +1543,7 @@ export default function CustomersPage() {
                         'Unallocated Amount',
                         'Status',
                       ]}
-                      rows={payments.map((p: any) => [
+                      rows={payments.map((p) => [
                         p.receipt_number || '-',
                         formatDate(p.payment_date),
                         p.payment_mode || '-',
@@ -1412,7 +1572,7 @@ export default function CustomersPage() {
                         'Total Credit Amount',
                         'Status',
                       ]}
-                      rows={creditNotes.map((cn: any) => [
+                      rows={creditNotes.map((cn) => [
                         cn.credit_note_number || '-',
                         formatDate(cn.credit_note_date),
                         cn.original_invoice_number || '-',
@@ -1453,8 +1613,8 @@ export default function CustomersPage() {
                           'Status',
                         ]}
                         rows={invoices
-                          .filter((inv: any) => Number(inv.remaining_amount || inv.balance_due || 0) > 0)
-                          .map((inv: any) => [
+                          .filter((inv) => Number(inv.remaining_amount || inv.balance_due || 0) > 0)
+                          .map((inv) => [
                             inv.invoice_number || '-',
                             formatDate(inv.invoice_date),
                             formatDate(inv.due_date),
@@ -1543,7 +1703,7 @@ export default function CustomersPage() {
                                 </td>
                               </tr>
                             ) : (
-                              filteredLedgerRows.map((row: any, idx: number) => (
+                              filteredLedgerRows.map((row, idx: number) => (
                                 <tr key={idx} className="hover:bg-[#edf6f4]/40">
                                   <td className="p-3 text-center text-[#758195] font-mono whitespace-nowrap text-xs">{formatDate(row.date)}</td>
                                   <td className="p-3 text-center whitespace-nowrap">
@@ -1562,10 +1722,10 @@ export default function CustomersPage() {
                                   <td className="p-3 font-mono font-bold text-[#173e48]">{row.ref_number}</td>
                                   <td className="p-3 text-[#17223a]">{row.description}</td>
                                   <td className="p-3 text-right font-medium text-[#17223a]">
-                                    {row.debit > 0 ? money(row.debit) : '-'}
+                                    {Number(row.debit || 0) > 0 ? money(row.debit) : '-'}
                                   </td>
                                   <td className="p-3 text-right font-medium text-[#1b9e76]">
-                                    {row.credit > 0 ? money(row.credit) : '-'}
+                                    {Number(row.credit || 0) > 0 ? money(row.credit) : '-'}
                                   </td>
                                   <td className="p-3 text-right font-bold text-[#173e48]">
                                     {money(row.running_balance)}
@@ -1609,11 +1769,13 @@ export default function CustomersPage() {
                           'Balance Due',
                           'Ageing Category',
                         ]}
-                        rows={(ageing.invoices || []).map((inv: any) => [
+                        rows={(ageing.invoices || []).map((inv) => [
                           inv.invoice_number,
                           formatDate(inv.invoice_date),
                           formatDate(inv.due_date),
-                          inv.days_overdue > 0 ? `${inv.days_overdue} days` : 'Current',
+                          Number(inv.days_overdue || 0) > 0
+                            ? `${inv.days_overdue} days`
+                            : 'Current',
                           money(inv.total_amount),
                           money(inv.balance_due),
                           inv.bucket?.replace(/_/g, ' ') || 'CURRENT',
@@ -2023,7 +2185,7 @@ export default function CustomersPage() {
 }
 
 // Reusable Helper Components
-function InfoCard({ title, value, icon }: { title: string; value: any; icon: React.ReactNode }) {
+function InfoCard({ title, value, icon }: { title: string; value: React.ReactNode; icon: React.ReactNode }) {
   return (
     <div className="bg-white border border-[#e8edf3] rounded-xl p-3.5 shadow-xs">
       <div className="flex items-center justify-between text-[#8993a5]">
@@ -2035,7 +2197,7 @@ function InfoCard({ title, value, icon }: { title: string; value: any; icon: Rea
   );
 }
 
-function Detail({ label, value }: { label: string; value: any }) {
+function Detail({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div>
       <p className="text-[10px] text-[#8993a5] font-semibold uppercase">{label}</p>
@@ -2044,7 +2206,7 @@ function Detail({ label, value }: { label: string; value: any }) {
   );
 }
 
-function AgeingCard({ title, value, color }: { title: string; value: any; color: string }) {
+function AgeingCard({ title, value, color }: { title: string; value: MoneyValue; color: string }) {
   return (
     <div className="bg-[#f6f8fb] border border-[#e8edf3] rounded-xl p-3 text-center">
       <p className="text-[10px] font-bold text-[#8993a5]">{title}</p>
@@ -2061,7 +2223,7 @@ function TransactionTable({
 }: {
   title: string;
   columns: string[];
-  rows: any[][];
+  rows: React.ReactNode[][];
   empty: string;
 }) {
   return (

@@ -58,6 +58,19 @@ export class VendorsController {
     };
   }
 
+  // GET VENDOR SUMMARY
+  // Keep this route before @Get(':id')
+  @Get('summary')
+  async getSummary(): Promise<any> {
+    const data = await this.vendorsService.getSummary();
+
+    return {
+      success: true,
+      message: 'Vendor summary retrieved successfully',
+      data,
+    };
+  }
+
   // GET SINGLE VENDOR
   @Get(':id')
   async findOne(@Param('id') id: string): Promise<any> {

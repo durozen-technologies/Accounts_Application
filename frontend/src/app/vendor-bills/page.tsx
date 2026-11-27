@@ -1,4 +1,3 @@
-
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -16,6 +15,10 @@ import {
   Pencil,
   Plus,
   Trash2,
+  FileText,
+  Receipt,
+  CreditCard,
+  Wallet,
 } from 'lucide-react';
 
 interface Vendor {
@@ -23,6 +26,7 @@ interface Vendor {
   name: string;
   state?: string;
   state_code?: string;
+  gstin?: string;
 }
 
 interface Account {
@@ -91,6 +95,13 @@ interface BillItemForm {
   tax_rate: string;
 }
 
+interface BillSummary {
+  total_bills: number;
+  draft_bills: number;
+  posted_bills: number;
+  total_outstanding: number;
+}
+
 function getErrorMessage(err: unknown, fallback: string): string {
   const responseData = axios.isAxiosError<ApiErrorResponse>(err)
     ? err.response?.data
@@ -156,6 +167,12 @@ export default function VendorBillsPage() {
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
+  const [summary, setSummary] = useState<BillSummary>({
+    total_bills: 0,
+    draft_bills: 0,
+    posted_bills: 0,
+    total_outstanding: 0,
+  });
 
   const [showModal, setShowModal] = useState(false);
   const [modalMode, setModalMode] = useState<'create' | 'edit'>('create');
@@ -165,6 +182,7 @@ export default function VendorBillsPage() {
   const [viewLoading, setViewLoading] = useState(false);
 
   const [editingBillId, setEditingBillId] = useState<string | null>(null);
+  const [editingBillNumber, setEditingBillNumber] = useState('');
 
   const [vendorId, setVendorId] = useState('');
   const [vendorBillNumber, setVendorBillNumber] = useState('');
@@ -183,22 +201,49 @@ export default function VendorBillsPage() {
   const [postingId, setPostingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Pagination state - added only for pagination
+  const [currentPage, setCurrentPage] = useState(1);
+  const [itemsPerPage, setItemsPerPage] = useState(10);
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(bills.length / itemsPerPage),
+  );
+
+  const startIndex = (currentPage - 1) * itemsPerPage;
+
+  const paginatedBills = bills.slice(
+    startIndex,
+    startIndex + itemsPerPage,
+  );
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setPageError('');
 
     try {
-      const [billRes, vendRes, accRes] = await Promise.all([
+      const [billRes, vendRes, accRes, summaryRes] = await Promise.all([
         api.get('/vendor-bills'),
         api.get('/vendors'),
         api.get('/accounts'),
+        api.get('/vendor-bills/summary'),
       ]);
 
       const billData = getResponseData<VendorBill[]>(billRes);
       const vendorData = getResponseData<Vendor[]>(vendRes);
       const accountData = getResponseData<Account[]>(accRes);
+      const summaryData = getResponseData<Partial<BillSummary>>(summaryRes);
 
       setBills(Array.isArray(billData) ? billData : []);
+      setSummary({
+        total_bills: Number(summaryData?.total_bills || 0),
+        draft_bills: Number(summaryData?.draft_bills || 0),
+        posted_bills:
+          Number(summaryData?.posted_bills || 0) +
+          Number((summaryData as { partially_paid_bills?: number }).partially_paid_bills || 0),
+        total_outstanding: Number(summaryData?.total_outstanding || 0),
+      });
+      setCurrentPage(1);
 
       const vendorList = Array.isArray(vendorData) ? vendorData : [];
       setVendors(vendorList);
@@ -257,6 +302,7 @@ export default function VendorBillsPage() {
     setStatus('DRAFT');
     setItems([createEmptyItem(accounts[0]?.id || '')]);
     setEditingBillId(null);
+    setEditingBillNumber('');
     setError('');
   };
 
@@ -271,6 +317,7 @@ export default function VendorBillsPage() {
 
     setShowModal(false);
     setEditingBillId(null);
+    setEditingBillNumber('');
     setError('');
   };
 
@@ -430,12 +477,13 @@ export default function VendorBillsPage() {
 
         window.alert('Draft vendor bill updated successfully.');
       } else {
-        await api.post('/vendor-bills', payload);
+        const response = await api.post('/vendor-bills', payload);
+        const savedBill = getResponseData<VendorBill>(response);
 
         window.alert(
           status === 'POSTED'
-            ? 'Vendor purchase bill posted successfully!'
-            : 'Vendor purchase bill saved as draft.',
+            ? `Vendor purchase bill posted successfully.\nInternal Bill #: ${savedBill?.bill_number || 'Generated automatically'}`
+            : `Vendor purchase bill saved as draft.\nInternal Bill #: ${savedBill?.bill_number || 'Generated automatically'}`,
         );
       }
 
@@ -499,6 +547,7 @@ export default function VendorBillsPage() {
       }
 
       setEditingBillId(bill.id);
+      setEditingBillNumber(bill.bill_number || '');
       setVendorId(bill.vendor_id || bill.vendor?.id || '');
       setVendorBillNumber(bill.vendor_bill_number || '');
       setBillDate(getDateInputValue(bill.bill_date));
@@ -625,13 +674,31 @@ export default function VendorBillsPage() {
               </p>
             </div>
 
-            <button
-              onClick={openRecordModal}
-              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-sm"
-            >
-              <PlusCircle className="h-4 w-4" />
-              Record Purchase Bill
-            </button>
+            <div className="flex items-center gap-3 justify-end">
+              <div className="flex items-center gap-2 text-xs text-[#758195]">
+                <span>Rows per page:</span>
+                <select
+                  value={itemsPerPage}
+                  onChange={(e) => {
+                    setItemsPerPage(Number(e.target.value));
+                    setCurrentPage(1);
+                  }}
+                  className="border border-[#e8edf3] rounded-lg px-2 py-2 text-[#17223a] bg-white"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+              </div>
+
+              <button
+                onClick={openRecordModal}
+                className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] transition-colors shadow-sm"
+              >
+                <PlusCircle className="h-4 w-4" />
+                Record Purchase Bill
+              </button>
+            </div>
           </div>
 
           {pageError && (
@@ -645,6 +712,48 @@ export default function VendorBillsPage() {
               </button>
             </div>
           )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-[#8993a5]">Total Bills</p>
+                <FileText className="h-5 w-5 text-[#367b80]" />
+              </div>
+              <p className="text-2xl font-bold text-[#17223a] mt-2">
+                {loading ? '...' : summary.total_bills}
+              </p>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-[#8993a5]">Draft Bills</p>
+                <Receipt className="h-5 w-5 text-amber-600" />
+              </div>
+              <p className="text-2xl font-bold text-amber-600 mt-2">
+                {loading ? '...' : summary.draft_bills}
+              </p>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-[#8993a5]">Posted / Partial</p>
+                <CreditCard className="h-5 w-5 text-[#1b9e76]" />
+              </div>
+              <p className="text-2xl font-bold text-[#1b9e76] mt-2">
+                {loading ? '...' : summary.posted_bills}
+              </p>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-[#8993a5]">Total Outstanding</p>
+                <Wallet className="h-5 w-5 text-[#c18a2a]" />
+              </div>
+              <p className="text-xl font-bold text-[#c18a2a] mt-2">
+                {loading ? '...' : formatINR(summary.total_outstanding)}
+              </p>
+            </div>
+          </div>
 
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
@@ -679,7 +788,7 @@ export default function VendorBillsPage() {
                       </td>
                     </tr>
                   ) : (
-                    bills.map((bill) => (
+                    paginatedBills.map((bill) => (
                       <tr
                         key={bill.id}
                         className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -790,6 +899,45 @@ export default function VendorBillsPage() {
                 </tbody>
               </table>
             </div>
+
+            {/* Pagination controls - added only for pagination */}
+            {!loading && bills.length > 0 && (
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-[#e8edf3] text-xs">
+                <span className="text-[#758195]">
+                  Showing {startIndex + 1}–
+                  {Math.min(startIndex + itemsPerPage, bills.length)} of{' '}
+                  {bills.length}
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={currentPage === 1}
+                    onClick={() =>
+                      setCurrentPage((page) => Math.max(1, page - 1))
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#e8edf3] disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+
+                  <span className="text-[#17223a]">
+                    Page {currentPage} of {totalPages}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={currentPage >= totalPages}
+                    onClick={() =>
+                      setCurrentPage((page) => Math.min(totalPages, page + 1))
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#e8edf3] disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -836,7 +984,7 @@ export default function VendorBillsPage() {
                       <option value="">Select vendor</option>
                       {vendors.map((vendor) => (
                         <option key={vendor.id} value={vendor.id}>
-                          {vendor.name} ({vendor.state || '-'})
+                          {vendor.name} ({vendor.gstin || '-'} / {vendor.state || '-'})
                         </option>
                       ))}
                     </select>
@@ -855,6 +1003,17 @@ export default function VendorBillsPage() {
                       className={`${inputClass} font-mono`}
                     />
                   </div>
+                </div>
+
+                <div className="rounded-lg border border-[#dfe7ec] bg-[#f8fafb] px-3 py-2">
+                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#8993a5]">
+                    Internal Bill #
+                  </p>
+                  <p className="mt-0.5 font-mono text-xs font-bold text-[#173e48]">
+                    {modalMode === 'edit'
+                      ? editingBillNumber
+                      : 'Generated automatically after save'}
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
