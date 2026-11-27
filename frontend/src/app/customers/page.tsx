@@ -2152,6 +2152,7 @@ export default function CustomersPage() {
                       <p className="text-[10px] text-[#8993a5] mt-1">
                         Format: name@domain.com — exactly one @ required.
                       </p>
+                    
                     )}
                   </div>
                 </div>

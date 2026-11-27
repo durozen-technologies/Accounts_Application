@@ -610,9 +610,14 @@ export class InvoicesService {
         throw new BadRequestException(`Line item #${i + 1} must have a description.`);
       }
 
+      const hsnSac = item.hsn_sac ?? item.hsn_sac_code ?? '';
+      if (typeof hsnSac !== 'string' || !/^\d{6}$/.test(hsnSac)) {
+        throw new BadRequestException('HSN/SAC must contain exactly 6 digits.');
+      }
+
       const qty = Number(item.quantity);
-      if (!Number.isFinite(qty) || qty <= 0) {
-        throw new BadRequestException(`Line item #${i + 1} quantity must be greater than zero.`);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
+        throw new BadRequestException('Quantity must be between 1 and 100.');
       }
 
       const rate = Number(item.unit_price);
@@ -636,8 +641,8 @@ export class InvoicesService {
       if (!Number.isFinite(fixedDiscount) || fixedDiscount < 0) {
         throw new BadRequestException(`Line item #${i + 1} discount amount must be a valid non-negative amount.`);
       }
-      if (discountPct < 0 || discountPct > 100) {
-        throw new BadRequestException(`Line item #${i + 1} discount percentage must be between 0 and 100.`);
+      if (discountPct < 0 || discountPct > 20) {
+        throw new BadRequestException('Discount must be between 0% and 20%.');
       }
 
       let lineDiscount = 0;
@@ -658,8 +663,8 @@ export class InvoicesService {
       }
 
       const cessRate = item.cess_rate === undefined ? 0 : Number(item.cess_rate);
-      if (!Number.isFinite(cessRate) || cessRate < 0) {
-        throw new BadRequestException(`Line item #${i + 1} cess rate must be a valid non-negative percentage.`);
+      if (!Number.isFinite(cessRate) || cessRate < 0 || cessRate > 20) {
+        throw new BadRequestException('Cess must be between 0% and 20%.');
       }
 
       let cgst = 0;
@@ -688,7 +693,7 @@ export class InvoicesService {
       totalTaxable += taxableVal;
       itemsToSave.push({
         description: item.description || item.item_description || 'Item',
-        hsn_sac: item.hsn_sac || item.hsn_sac_code || '',
+        hsn_sac: hsnSac,
         quantity: qty,
         unit: item.unit || 'NOS',
         unit_price: rate,
@@ -708,7 +713,12 @@ export class InvoicesService {
 
     const invoiceDiscount =
       dto.discount_amount === undefined ? 0 : Number(dto.discount_amount);
-    if (!Number.isFinite(invoiceDiscount) || invoiceDiscount < 0 || invoiceDiscount > totalTaxable) {
+    if (!Number.isFinite(invoiceDiscount) || invoiceDiscount < 0 || invoiceDiscount > 20) {
+      throw new BadRequestException(
+        'Invoice-level additional discount must be between ₹0 and ₹20.',
+      );
+    }
+    if (invoiceDiscount > totalTaxable) {
       throw new BadRequestException('Invoice discount must be non-negative and cannot exceed the taxable value.');
     }
 
@@ -796,9 +806,9 @@ export class InvoicesService {
     if (
       Number.isNaN(invoiceDate.getTime()) ||
       Number.isNaN(dueDate.getTime()) ||
-      dueDate < invoiceDate
+      dueDate.toISOString().slice(0, 10) <= invoiceDate.toISOString().slice(0, 10)
     ) {
-      throw new BadRequestException('Due Date cannot be earlier than Invoice Date.');
+      throw new BadRequestException('Due Date must be later than Invoice Date.');
     }
     if (!dto.place_of_supply) {
       throw new BadRequestException('Place of Supply is mandatory.');
@@ -900,9 +910,9 @@ export class InvoicesService {
     if (
       Number.isNaN(invoiceDate.getTime()) ||
       Number.isNaN(dueDate.getTime()) ||
-      dueDate < invoiceDate
+      dueDate.toISOString().slice(0, 10) <= invoiceDate.toISOString().slice(0, 10)
     ) {
-      throw new BadRequestException('Due Date cannot be earlier than Invoice Date.');
+      throw new BadRequestException('Due Date must be later than Invoice Date.');
     }
 
     const existingLineDiscount = (invoice.items || []).reduce(
