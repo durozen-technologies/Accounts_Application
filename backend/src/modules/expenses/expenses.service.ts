@@ -327,6 +327,37 @@ export class ExpensesService {
     return this.categoryRepository.save(category);
   }
 
+  async getSummary() {
+    const summary = await this.expenseRepository
+      .createQueryBuilder('expense')
+      .select('COUNT(*)', 'total_expenses')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE expense.status = 'DRAFT')`,
+        'draft_expenses',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE expense.status = 'POSTED')`,
+        'posted_expenses',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE expense.status = 'REVERSED')`,
+        'reversed_expenses',
+      )
+      .addSelect(
+        `COALESCE(SUM(expense.total_amount), 0)`,
+        'total_amount',
+      )
+      .getRawOne();
+
+    return {
+      total_expenses: Number(summary?.total_expenses || 0),
+      draft_expenses: Number(summary?.draft_expenses || 0),
+      posted_expenses: Number(summary?.posted_expenses || 0),
+      reversed_expenses: Number(summary?.reversed_expenses || 0),
+      total_amount: this.round(Number(summary?.total_amount || 0)),
+    };
+  }
+
   async findAll() {
     return this.expenseRepository.find({
       relations: [
@@ -563,9 +594,25 @@ export class ExpensesService {
         }
       }
 
-      const count = await manager.count(Expense);
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`accounts_software_expense_sequence:${fy.id}`],
+      );
+
+      const sequenceResult = await manager
+        .getRepository(Expense)
+        .createQueryBuilder('expense')
+        .select(
+          `COALESCE(MAX(CAST(SUBSTRING(expense.expense_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+          'sequence',
+        )
+        .where('expense.financial_year_id = :fyId', { fyId: fy.id })
+        .andWhere(`expense.expense_number ~ '[0-9]+$'`)
+        .getRawOne();
+
+      const sequence = Number(sequenceResult?.sequence || 0) + 1;
       const expenseNumber =
-        `EXP/${fy.name}/${String(count + 1).padStart(4, '0')}`;
+        `EXP/${fy.name}/${String(sequence).padStart(4, '0')}`;
 
       const expense = manager.create(Expense, {
         expense_number: expenseNumber,

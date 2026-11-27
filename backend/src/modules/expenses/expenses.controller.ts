@@ -35,6 +35,11 @@ export class ExpensesController {
     return this.expensesService.findFixedAssets();
   }
 
+  @Get('summary')
+  getSummary() {
+    return this.expensesService.getSummary();
+  }
+
   @Get('fixed-assets/:assetId')
   findFixedAsset(@Param('assetId') assetId: string) {
     return this.expensesService.findFixedAssetById(assetId);

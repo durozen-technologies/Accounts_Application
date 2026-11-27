@@ -103,8 +103,14 @@ export class VendorsService {
     return `${year}-${month}-${day}`;
   }
 
-  private async generateVendorCode(): Promise<string> {
-    const latestVendor = await this.vendorRepository
+  // ==========================================
+  // AUTOMATIC VENDOR CODE GENERATION
+  // ==========================================
+
+  private async generateVendorCode(
+    repository: Repository<Vendor> = this.vendorRepository,
+  ): Promise<string> {
+    const latestVendor = await repository
       .createQueryBuilder('vendor')
       .where("vendor.vendor_code LIKE 'VEN-%'")
       .orderBy('vendor.vendor_code', 'DESC')
@@ -115,11 +121,17 @@ export class VendorsService {
       : 0;
 
     if (!Number.isSafeInteger(latestNumber) || latestNumber < 0) {
-      throw new ConflictException('Unable to generate vendor code.');
+      throw new ConflictException(
+        'Unable to generate vendor code.',
+      );
     }
 
     return `VEN-${String(latestNumber + 1).padStart(5, '0')}`;
   }
+
+  // ==========================================
+  // DUPLICATE MOBILE VALIDATION
+  // ==========================================
 
   private async checkDuplicateMobile(
     mobile: string | undefined,
@@ -140,6 +152,10 @@ export class VendorsService {
       );
     }
   }
+
+  // ==========================================
+  // DUPLICATE GSTIN VALIDATION
+  // ==========================================
 
   private async checkDuplicateGstin(
     gstin: string | undefined,
@@ -177,27 +193,47 @@ export class VendorsService {
     await this.checkDuplicateMobile(mobile);
     await this.checkDuplicateGstin(gstin);
 
-    const vendorCode = await this.generateVendorCode();
+    const savedVendor = await this.dataSource.transaction(
+      async (manager) => {
+        /*
+         * PostgreSQL transaction-level advisory lock.
+         * This prevents two simultaneous requests from
+         * generating the same VEN number.
+         */
+        await manager.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          ['accounts_software_vendor_code_sequence'],
+        );
 
-    const vendor = this.vendorRepository.create({
-      ...createVendorDto,
-      mobile,
-      gstin: gstin || undefined,
-      vendor_code: vendorCode,
-      city: createVendorDto.city?.trim() || '',
-      bank_ifsc: createVendorDto.bank_ifsc?.trim().toUpperCase(),
-      bank_verification_status:
-        createVendorDto.bank_name &&
-        createVendorDto.bank_account_number &&
-        createVendorDto.bank_ifsc
-          ? 'PENDING'
-          : 'NOT_SUBMITTED',
-      bank_verified_by_id: null,
-      bank_verified_at: null,
-      bank_verification_notes: null,
-    });
+        const vendorRepo = manager.getRepository(Vendor);
 
-    const savedVendor = await this.vendorRepository.save(vendor);
+        const vendorCode = await this.generateVendorCode(
+          vendorRepo,
+        );
+
+        const vendor = vendorRepo.create({
+          ...createVendorDto,
+          mobile,
+          gstin: gstin || undefined,
+          vendor_code: vendorCode,
+          city: createVendorDto.city?.trim() || '',
+          bank_ifsc: createVendorDto.bank_ifsc
+            ?.trim()
+            .toUpperCase(),
+          bank_verification_status:
+            createVendorDto.bank_name &&
+            createVendorDto.bank_account_number &&
+            createVendorDto.bank_ifsc
+              ? 'PENDING'
+              : 'NOT_SUBMITTED',
+          bank_verified_by_id: null,
+          bank_verified_at: null,
+          bank_verification_notes: null,
+        });
+
+        return vendorRepo.save(vendor);
+      },
+    );
 
     await this.auditService.log({
       user_id: userId,
@@ -208,6 +244,81 @@ export class VendorsService {
     });
 
     return savedVendor;
+  }
+
+  // ==========================================
+  // VENDOR SUMMARY
+  // ==========================================
+
+  async getSummary() {
+    const vendorCounts = await this.vendorRepository
+      .createQueryBuilder('vendor')
+      .select('COUNT(*)', 'total_vendors')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE vendor.status = 'ACTIVE')`,
+        'active_vendors',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE vendor.status = 'INACTIVE')`,
+        'inactive_vendors',
+      )
+      .getRawOne();
+
+    const openingResult = await this.vendorRepository
+      .createQueryBuilder('vendor')
+      .select(
+        'COALESCE(SUM(vendor.opening_balance), 0)',
+        'opening_balance',
+      )
+      .getRawOne();
+
+    const billOutstandingResult = await this.billRepository
+      .createQueryBuilder('bill')
+      .select(
+        `COALESCE(
+          SUM(
+            CASE
+              WHEN bill.balance_due IS NOT NULL
+                THEN bill.balance_due
+              ELSE
+                bill.total_amount - COALESCE(bill.amount_paid, 0)
+            END
+          ),
+          0
+        )`,
+        'total_outstanding',
+      )
+      .where('bill.status IN (:...statuses)', {
+        statuses: ['POSTED', 'PARTIALLY_PAID'],
+      })
+      .getRawOne();
+
+    const paymentResult = await this.paymentRepository
+      .createQueryBuilder('payment')
+      .select('COALESCE(SUM(payment.amount), 0)', 'total_paid')
+      .where('payment.status = :status', { status: 'POSTED' })
+      .getRawOne();
+
+    const debitNoteResult = await this.debitNoteRepository
+      .createQueryBuilder('note')
+      .select('COALESCE(SUM(note.total_amount), 0)', 'total_debit_notes')
+      .where('note.status = :status', { status: 'POSTED' })
+      .getRawOne();
+
+    const totalOutstanding =
+      Number(openingResult?.opening_balance || 0) +
+      Number(billOutstandingResult?.total_outstanding || 0) -
+      Number(paymentResult?.total_paid || 0) -
+      Number(debitNoteResult?.total_debit_notes || 0);
+
+    return {
+      total_vendors: Number(vendorCounts?.total_vendors || 0),
+      active_vendors: Number(vendorCounts?.active_vendors || 0),
+      inactive_vendors: Number(vendorCounts?.inactive_vendors || 0),
+      total_outstanding: this.round(
+        Math.max(0, totalOutstanding),
+      ),
+    };
   }
 
   // ==========================================
@@ -268,7 +379,9 @@ export class VendorsService {
       ...(gstin !== undefined ? { gstin } : {}),
       ...(updateVendorDto.bank_ifsc !== undefined
         ? {
-            bank_ifsc: updateVendorDto.bank_ifsc.trim().toUpperCase(),
+            bank_ifsc: updateVendorDto.bank_ifsc
+              .trim()
+              .toUpperCase(),
           }
         : {}),
     };
@@ -361,20 +474,6 @@ export class VendorsService {
   // DELETE VENDOR + RELATED RECORDS + AUDIT
   // ==========================================
 
-  /**
-   * Permanently deletes:
-   * - Vendor
-   * - Vendor bills
-   * - Vendor bill items
-   * - Vendor payments
-   * - Vendor payment allocations
-   * - Vendor debit notes
-   *
-   * IMPORTANT:
-   * Journal entries and journal entry lines are NEVER deleted or modified.
-   * Their source_id values are retained as historical references.
-   */
-
   async remove(id: string, userId: string) {
     const deletion = await this.dataSource.transaction(
       async (manager) => {
@@ -390,7 +489,6 @@ export class VendorsService {
 
         const journalRepo = manager.getRepository(JournalEntry);
 
-        // 1. Lock and verify vendor.
         const vendor = await vendorRepo.findOne({
           where: { id },
           lock: { mode: 'pessimistic_write' },
@@ -402,17 +500,14 @@ export class VendorsService {
           );
         }
 
-        // Capture audit snapshot before deletion.
         const vendorSnapshot = this.createAuditSnapshot(vendor);
 
-        // 2. Load and lock all bills belonging to this vendor.
         const bills = await billRepo.find({
           where: { vendor_id: id },
           select: ['id', 'journal_entry_id'],
           lock: { mode: 'pessimistic_write' },
         });
 
-        // 3. Load and lock all payments belonging to this vendor.
         const payments = await paymentRepo.find({
           where: { vendor_id: id },
           select: ['id', 'journal_entry_id'],
@@ -429,7 +524,6 @@ export class VendorsService {
         const paymentIds = payments.map((payment) => payment.id);
         const debitNoteIds = debitNotes.map((note) => note.id);
 
-        // 4. Collect journal IDs directly referenced by bills/payments.
         const directJournalIds = [
           ...new Set(
             [
@@ -442,8 +536,6 @@ export class VendorsService {
           ),
         ];
 
-        // 5. Find every related journal by direct journal ID
-        // OR by source_type + source_id.
         const journalConditions: string[] = [];
         const journalParameters: Record<string, any> = {};
 
@@ -451,7 +543,6 @@ export class VendorsService {
           journalConditions.push(
             'journal.id IN (:...directJournalIds)',
           );
-
           journalParameters.directJournalIds = directJournalIds;
         }
 
@@ -465,7 +556,6 @@ export class VendorsService {
 
           journalParameters.billSourceType =
             JournalSourceType.VENDOR_BILL;
-
           journalParameters.billSourceIds = billIds;
         }
 
@@ -479,7 +569,6 @@ export class VendorsService {
 
           journalParameters.paymentSourceType =
             JournalSourceType.VENDOR_PAYMENT;
-
           journalParameters.paymentSourceIds = paymentIds;
         }
 
@@ -493,7 +582,6 @@ export class VendorsService {
 
           journalParameters.debitNoteSourceType =
             JournalSourceType.VENDOR_DEBIT_NOTE;
-
           journalParameters.debitNoteSourceIds = debitNoteIds;
         }
 
@@ -512,7 +600,6 @@ export class VendorsService {
           preservedJournalCount = linkedJournals.length;
         }
 
-        // 6. Delete allocations belonging to this vendor's payments.
         let deletedPaymentAllocations = 0;
 
         if (paymentIds.length > 0) {
@@ -523,7 +610,6 @@ export class VendorsService {
           deletedPaymentAllocations += result.affected ?? 0;
         }
 
-        // 7. Delete allocations belonging to this vendor's bills.
         if (billIds.length > 0) {
           const result = await allocationRepo.delete({
             bill_id: In(billIds),
@@ -532,7 +618,6 @@ export class VendorsService {
           deletedPaymentAllocations += result.affected ?? 0;
         }
 
-        // 8. Delete vendor bill items.
         let deletedBillItems = 0;
 
         if (billIds.length > 0) {
@@ -543,7 +628,6 @@ export class VendorsService {
           deletedBillItems = result.affected ?? 0;
         }
 
-        // 9. Delete vendor payments.
         let deletedPayments = 0;
 
         if (paymentIds.length > 0) {
@@ -554,7 +638,6 @@ export class VendorsService {
           deletedPayments = result.affected ?? 0;
         }
 
-        // 10. Delete vendor debit notes before their referenced bills.
         let deletedDebitNotes = 0;
 
         if (debitNoteIds.length > 0) {
@@ -565,7 +648,6 @@ export class VendorsService {
           deletedDebitNotes = result.affected ?? 0;
         }
 
-        // 11. Delete vendor bills.
         let deletedBills = 0;
 
         if (billIds.length > 0) {
@@ -576,10 +658,8 @@ export class VendorsService {
           deletedBills = result.affected ?? 0;
         }
 
-        // 12. Delete vendor last.
         await vendorRepo.delete({ id });
 
-        // 13. Journal entries and their lines are deliberately untouched.
         return {
           vendorSnapshot,
 
@@ -608,15 +688,12 @@ export class VendorsService {
       },
     );
 
-    // Audit only after the deletion transaction successfully commits.
     await this.auditService.log({
       user_id: userId,
       action: 'DELETE_VENDOR',
       entity_type: 'VENDOR',
       entity_id: id,
-
       old_values: deletion.vendorSnapshot,
-
       new_values: {
         status: 'DELETED',
         message: 'Vendor and related records deleted',
@@ -806,7 +883,6 @@ export class VendorsService {
       if (outstanding <= 0) continue;
 
       const dueDate = this.normalizeDate(bill.due_date);
-
       const due = new Date(`${dueDate}T00:00:00`);
 
       const diffDays = Math.floor(

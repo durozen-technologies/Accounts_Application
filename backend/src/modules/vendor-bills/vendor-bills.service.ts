@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
@@ -105,10 +105,29 @@ export class VendorBillsService {
     return fy;
   }
 
-  private async generateBillNumber(fyName: string) {
-    const count = await this.billRepository.count();
+  private async generateBillNumber(
+    manager: EntityManager,
+    fyId: string,
+    fyName: string,
+  ) {
+    await manager.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      [`accounts_software_vendor_bill_sequence:${fyId}`],
+    );
 
-    return `DZT/PUR/${fyName}/${String(count + 1).padStart(4, '0')}`;
+    const result = await manager
+      .getRepository(VendorBill)
+      .createQueryBuilder('bill')
+      .select(
+        `COALESCE(MAX(CAST(SUBSTRING(bill.bill_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+        'sequence',
+      )
+      .where('bill.financial_year_id = :fyId', { fyId })
+      .andWhere(`bill.bill_number ~ '[0-9]+$'`)
+      .getRawOne();
+
+    const sequence = Number(result?.sequence || 0) + 1;
+    return `DZT/PUR/${fyName}/${String(sequence).padStart(4, '0')}`;
   }
 
   // CREATE VENDOR BILL
@@ -254,7 +273,7 @@ export class VendorBillsService {
     );
 
     const bill = this.billRepository.create({
-      bill_number: await this.generateBillNumber(fy.name),
+      bill_number: '',
       vendor_id: vendor.id,
       vendor_bill_number: supplierNumber,
       bill_date: billDate,
@@ -274,7 +293,35 @@ export class VendorBillsService {
       items,
     });
 
-    const saved = await this.billRepository.save(bill);
+    const saved = await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`accounts_software_vendor_supplier_invoice:${dto.vendor_id}:${supplierNumber}`],
+      );
+
+      const duplicateInTransaction = await manager
+        .getRepository(VendorBill)
+        .findOne({
+          where: {
+            vendor_id: dto.vendor_id,
+            vendor_bill_number: supplierNumber,
+          },
+        });
+
+      if (duplicateInTransaction && !dto.override_duplicate) {
+        throw new ConflictException(
+          'This supplier bill number already exists for this vendor.',
+        );
+      }
+
+      bill.bill_number = await this.generateBillNumber(
+        manager,
+        fy.id,
+        fy.name,
+      );
+
+      return manager.getRepository(VendorBill).save(bill);
+    });
 
     // Audit successful bill creation.
     await this.auditService.log({
@@ -313,6 +360,44 @@ export class VendorBillsService {
   }
 
   // LIST VENDOR BILLS
+  async getSummary() {
+    const counts = await this.billRepository
+      .createQueryBuilder('bill')
+      .select('COUNT(*)', 'total_bills')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'DRAFT')`,
+        'draft_bills',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'POSTED')`,
+        'posted_bills',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'PARTIALLY_PAID')`,
+        'partially_paid_bills',
+      )
+      .addSelect(
+        `COALESCE(SUM(bill.total_amount), 0)`,
+        'total_amount',
+      )
+      .addSelect(
+        `COALESCE(SUM(CASE WHEN bill.status IN ('POSTED', 'PARTIALLY_PAID') THEN bill.balance_due ELSE 0 END), 0)`,
+        'total_outstanding',
+      )
+      .getRawOne();
+
+    return {
+      total_bills: Number(counts?.total_bills || 0),
+      draft_bills: Number(counts?.draft_bills || 0),
+      posted_bills: Number(counts?.posted_bills || 0),
+      partially_paid_bills: Number(counts?.partially_paid_bills || 0),
+      total_amount: this.round(Number(counts?.total_amount || 0)),
+      total_outstanding: this.round(
+        Number(counts?.total_outstanding || 0),
+      ),
+    };
+  }
+
   async findAll(query?: any) {
     const qb = this.billRepository
       .createQueryBuilder('bill')

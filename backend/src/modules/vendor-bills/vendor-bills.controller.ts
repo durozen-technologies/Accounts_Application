@@ -58,6 +58,16 @@ export class VendorBillsController {
     };
   }
 
+  @Get('summary')
+  async getSummary() {
+    const data = await this.vendorBillsService.getSummary();
+    return {
+      success: true,
+      message: 'Vendor bill summary retrieved successfully',
+      data,
+    };
+  }
+
   // GET SINGLE VENDOR BILL
   @Get(':id')
   async findOne(
