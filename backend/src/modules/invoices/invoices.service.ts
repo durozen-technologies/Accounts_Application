@@ -499,7 +499,7 @@ export class InvoicesService {
         ['IFSC Code:', 'HDFC0001234'],
         ['Branch:', 'Anna Salai, Chennai'],
       ];
-      const totalsHeight = 28 + totals.length * 12;
+      const totalsHeight = 20 + totals.length * 10;
       const sectionHeight = Math.max(94, totalsHeight);
       if (y + sectionHeight > bottom - 62) {
         doc.addPage();
@@ -522,7 +522,7 @@ export class InvoicesService {
           .text(value, left + 100, lineY, { width: halfWidth - 110, align: 'right', ellipsis: true });
       });
       totals.forEach(([label, value, color], index) => {
-        const lineY = y + 10 + index * 12;
+        const lineY = y + 8 + index * 10;
         doc.font(label === 'Invoice Total:' || label === 'Balance Due:' ? 'Helvetica-Bold' : 'Helvetica')
           .fontSize(7.3)
           .fillColor(colors.muted)
@@ -530,7 +530,7 @@ export class InvoicesService {
         doc.font('Helvetica-Bold').fontSize(7.3).fillColor(color || colors.ink)
           .text(value, totalsX + halfWidth - 110, lineY, { width: 100, align: 'right' });
       });
-      y += sectionHeight + 10;
+      y += sectionHeight + 6;
 
       for (const [label, value] of [
         ['Customer Notes:', invoice.notes],

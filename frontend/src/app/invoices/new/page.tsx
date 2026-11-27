@@ -458,6 +458,15 @@ export default function NewInvoicePage() {
       return;
     }
 
+    if (
+      postImmediately &&
+      !window.confirm(
+        "Post this invoice? This assigns a unique statutory financial-year invoice number and posts double-entry journal transactions into the ledger.",
+      )
+    ) {
+      return;
+    }
+
     setSubmitting(true);
     setFormError("");
     try {
