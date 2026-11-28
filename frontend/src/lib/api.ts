@@ -101,7 +101,11 @@ let isHandlingUnauthorized = false;
 api.interceptors.response.use(
   (response) => response,
 
-  (error) => {
+  (error: unknown) => {
+    if (!axios.isAxiosError(error)) {
+      return Promise.reject(error);
+    }
+
     const status = error.response?.status;
     const requestUrl = error.config?.url || '';
 
@@ -126,7 +130,7 @@ api.interceptors.response.use(
 
       useAuthStore.getState().setUser(null);
 
-      window.location.replace('/login');
+      window.location.replace('/login?session=expired');
     }
 
     return Promise.reject(error);
