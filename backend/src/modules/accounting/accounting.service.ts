@@ -23,6 +23,8 @@ import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 
+import { AuditService } from '../audit/audit.service';
+
 export interface PostJournalDto {
   narration?: string;
   posting_date: Date;
@@ -52,7 +54,34 @@ export class AccountingService {
     private readonly lineRepository: Repository<JournalEntryLine>,
 
     private readonly dataSource: DataSource,
+
+    private readonly auditService: AuditService,
   ) {}
+
+  private dateOnly(value: Date | string): string {
+    return value instanceof Date
+      ? value.toISOString().slice(0, 10)
+      : String(value).slice(0, 10);
+  }
+
+  private validatePostingDate(
+    postingDate: Date,
+    financialYear: FinancialYear,
+  ): void {
+    if (Number.isNaN(postingDate.getTime())) {
+      throw new BadRequestException('Invalid journal posting date');
+    }
+
+    const date = this.dateOnly(postingDate);
+    const startDate = this.dateOnly(financialYear.start_date);
+    const endDate = this.dateOnly(financialYear.end_date);
+
+    if (date < startDate || date > endDate) {
+      throw new BadRequestException(
+        `Journal posting date must fall within financial year ${financialYear.name}`,
+      );
+    }
+  }
 
   // ==========================================
   // CHART OF ACCOUNTS
@@ -87,6 +116,8 @@ export class AccountingService {
 
   async createAccount(
     data: Partial<ChartOfAccounts>,
+    userId?: string,
+    ipAddress?: string,
   ): Promise<ChartOfAccounts> {
     const existing = await this.coaRepository.findOne({
       where: { code: data.code },
@@ -98,9 +129,28 @@ export class AccountingService {
       );
     }
 
-    const account = this.coaRepository.create(data);
+    return this.dataSource.transaction(async (manager) => {
+      const account = manager.create(ChartOfAccounts, data);
 
-    return this.coaRepository.save(account);
+      const savedAccount = await manager.save(
+        ChartOfAccounts,
+        account,
+      );
+
+      await this.auditService.log(
+        {
+          user_id: userId || null,
+          action: 'CREATE',
+          entity_type: 'CHART_OF_ACCOUNT',
+          entity_id: savedAccount.id,
+          new_values: savedAccount,
+          ip_address: ipAddress || null,
+        },
+        manager,
+      );
+
+      return savedAccount;
+    });
   }
 
   // ==========================================
@@ -110,8 +160,8 @@ export class AccountingService {
   async postJournalEntry(
     dto: PostJournalDto,
     transactionManager?: EntityManager,
+    auditContext?: { ip_address?: string | null },
   ): Promise<JournalEntry> {
-    // Validate journal lines.
     if (!dto.lines || dto.lines.length < 2) {
       throw new BadRequestException(
         'A journal entry must contain at least two lines',
@@ -147,7 +197,6 @@ export class AccountingService {
       totalCredit += credit;
     }
 
-    // Compare amounts in paise to avoid floating-point differences.
     const debitPaise = Math.round(totalDebit * 100);
     const creditPaise = Math.round(totalCredit * 100);
 
@@ -160,7 +209,6 @@ export class AccountingService {
     const execute = async (
       manager: EntityManager,
     ): Promise<JournalEntry> => {
-      // Idempotency check inside the transaction.
       if (dto.idempotency_key) {
         const existing = await manager.findOne(JournalEntry, {
           where: {
@@ -174,27 +222,31 @@ export class AccountingService {
         }
       }
 
-      // Use the supplied financial year or find the active one.
-      let financialYearId = dto.financial_year_id;
+      const financialYear = await manager.findOne(FinancialYear, {
+        where: dto.financial_year_id
+          ? { id: dto.financial_year_id }
+          : { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-      if (!financialYearId) {
-        const activeFinancialYear = await manager.findOne(
-          FinancialYear,
-          {
-            where: {
-              status: FinancialYearStatus.ACTIVE,
-            },
-          },
-        );
-
-        financialYearId = activeFinancialYear?.id;
-
-        if (!financialYearId) {
-          throw new BadRequestException(
-            'No active financial year found',
-          );
+      if (!financialYear) {
+        if (dto.financial_year_id) {
+          throw new NotFoundException('Financial year not found');
         }
+
+        throw new BadRequestException('No active financial year found');
       }
+
+      if (financialYear.status !== FinancialYearStatus.ACTIVE) {
+        throw new BadRequestException(
+          `Financial year ${financialYear.name} is closed and cannot accept postings`,
+        );
+      }
+
+      const postingDate = dto.posting_date
+        ? new Date(dto.posting_date)
+        : new Date();
+      this.validatePostingDate(postingDate, financialYear);
 
       const count = await manager.count(JournalEntry);
 
@@ -207,9 +259,9 @@ export class AccountingService {
           dto.source_type || JournalSourceType.MANUAL,
         source_id: dto.source_id || null,
         narration: dto.narration,
-        posting_date: dto.posting_date || new Date(),
+        posting_date: postingDate,
         status: JournalStatus.POSTED,
-        financial_year_id: financialYearId,
+        financial_year_id: financialYear.id,
         created_by_id: dto.created_by_id,
         idempotency_key: dto.idempotency_key,
       });
@@ -243,15 +295,25 @@ export class AccountingService {
         );
       }
 
+      await this.auditService.log(
+        {
+          user_id: dto.created_by_id || null,
+          action: 'POST',
+          entity_type: 'JOURNAL_ENTRY',
+          entity_id: result.id,
+          new_values: result,
+          ip_address: auditContext?.ip_address || null,
+        },
+        manager,
+      );
+
       return result;
     };
 
-    // Reuse an existing transaction when supplied.
     if (transactionManager) {
       return execute(transactionManager);
     }
 
-    // Otherwise create a new transaction.
     return this.dataSource.transaction(execute);
   }
 
@@ -264,6 +326,7 @@ export class AccountingService {
     userId: string,
     reason: string,
     transactionManager?: EntityManager,
+    ipAddress?: string,
   ): Promise<JournalEntry> {
     if (!reason?.trim()) {
       throw new BadRequestException(
@@ -274,7 +337,6 @@ export class AccountingService {
     const execute = async (
       manager: EntityManager,
     ): Promise<JournalEntry> => {
-      // Lock the original journal entry during reversal.
       const entry = await manager.findOne(JournalEntry, {
         where: { id },
         relations: ['lines'],
@@ -288,6 +350,24 @@ export class AccountingService {
           'Journal entry not found',
         );
       }
+
+      const financialYear = await manager.findOne(FinancialYear, {
+        where: { id: entry.financial_year_id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!financialYear) {
+        throw new NotFoundException('Financial year not found');
+      }
+
+      if (financialYear.status !== FinancialYearStatus.ACTIVE) {
+        throw new BadRequestException(
+          `Journal entries in closed financial year ${financialYear.name} cannot be reversed`,
+        );
+      }
+
+      const reversalDate = new Date();
+      this.validatePostingDate(reversalDate, financialYear);
 
       if (entry.status === JournalStatus.REVERSED) {
         throw new BadRequestException(
@@ -312,7 +392,7 @@ export class AccountingService {
         source_id: entry.source_id,
         narration:
           `Reversal of ${entry.entry_number}: ${reason.trim()}`,
-        posting_date: new Date(),
+        posting_date: reversalDate,
         status: JournalStatus.POSTED,
         reversal_of_id: entry.id,
         financial_year_id: entry.financial_year_id,
@@ -324,7 +404,6 @@ export class AccountingService {
         reversalEntry,
       );
 
-      // Reverse the original debit and credit amounts.
       const reversedLines = entry.lines.map((line) =>
         manager.create(JournalEntryLine, {
           journal_entry_id: savedReversal.id,
@@ -339,7 +418,6 @@ export class AccountingService {
         reversedLines,
       );
 
-      // Mark the original journal as reversed.
       entry.status = JournalStatus.REVERSED;
       entry.reversed_by_id = savedReversal.id;
 
@@ -357,6 +435,37 @@ export class AccountingService {
           'Reversal journal entry could not be retrieved',
         );
       }
+
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'REVERSE',
+          entity_type: 'JOURNAL_ENTRY',
+          entity_id: entry.id,
+          old_values: {
+            status: JournalStatus.POSTED,
+          },
+          new_values: {
+            status: JournalStatus.REVERSED,
+            reversal_entry_id: savedReversal.id,
+            reason: reason.trim(),
+          },
+          ip_address: ipAddress || null,
+        },
+        manager,
+      );
+
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'CREATE_REVERSAL',
+          entity_type: 'JOURNAL_ENTRY',
+          entity_id: savedReversal.id,
+          new_values: result,
+          ip_address: ipAddress || null,
+        },
+        manager,
+      );
 
       return result;
     };
@@ -412,6 +521,10 @@ export class AccountingService {
     startDate?: string,
     endDate?: string,
     financialYearId?: string,
+    auditContext?: {
+      user_id: string;
+      ip_address?: string | null;
+    },
   ) {
     const account = await this.getAccountById(accountId);
 
@@ -458,8 +571,6 @@ export class AccountingService {
       const debit = Number(line.debit);
       const credit = Number(line.credit);
 
-      // Assets and Expenses increase with debit.
-      // Liabilities, Equity and Income increase with credit.
       if (
         ['ASSET', 'EXPENSE'].includes(
           account.account_type,
@@ -482,11 +593,30 @@ export class AccountingService {
       };
     });
 
-    return {
+    const ledgerResult = {
       account,
       closing_balance: runningBalance,
       transactions: items,
     };
+
+    if (auditContext) {
+      await this.auditService.log({
+        user_id: auditContext.user_id,
+        action: 'VIEW',
+        entity_type: 'GENERAL_LEDGER',
+        entity_id: account.id,
+        new_values: {
+          account_code: account.code,
+          account_name: account.name,
+          start_date: startDate || null,
+          end_date: endDate || null,
+          financial_year_id: financialYearId || null,
+        },
+        ip_address: auditContext.ip_address || null,
+      });
+    }
+
+    return ledgerResult;
   }
 
   // ==========================================

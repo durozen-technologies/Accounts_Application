@@ -96,14 +96,16 @@ export class AuditController {
       'employees',
       'payroll',
       'reports',
+      'accounting',
+      'journals',
+      'chart_of_accounts',
+      'general_ledger',
       'all',
     ];
 
-    if (
-      !allowedModules.includes(normalized as AuditModule)
-    ) {
+    if (!allowedModules.includes(normalized as AuditModule)) {
       throw new BadRequestException(
-        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, all',
+        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, accounting, journals, chart_of_accounts, general_ledger, all',
       );
     }
 
@@ -114,11 +116,9 @@ export class AuditController {
   //
   // CEO:
   // - Can see all users' activities.
-  // - Can optionally filter by userId.
   //
   // Accountant:
   // - Can only see their own activities.
-  // - Client-supplied userId is ignored.
   //
   // Module:
   // - customers
@@ -128,6 +128,10 @@ export class AuditController {
   // - employees
   // - payroll
   // - reports
+  // - accounting
+  // - journals
+  // - chart_of_accounts
+  // - general_ledger
   // - all
 
   @Get()
@@ -216,9 +220,6 @@ export class AuditController {
       );
     }
 
-    // Never trust an Accountant-supplied userId.
-    // Always use the authenticated user's ID.
-
     const effectiveUserId =
       role === Role.ACCOUNTANT
         ? authenticatedUserId
@@ -237,9 +238,6 @@ export class AuditController {
   }
 
   // GET /api/v1/audit/entity/:entityType/:entityId
-  //
-  // CEO: complete entity history.
-  // Accountant: only their own activity for this entity.
 
   @Get('entity/:entityType/:entityId')
   @Roles(Role.CEO, Role.ACCOUNTANT)

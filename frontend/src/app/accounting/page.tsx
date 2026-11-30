@@ -239,6 +239,7 @@ export default function AccountingPage() {
     } catch (err: any) {
       alert(
         err.response?.data?.error?.message ||
+          err.response?.data?.message ||
           'Failed to reverse journal',
       );
     }

@@ -19,6 +19,7 @@ import {
 
 import { UserStatus } from '../../shared/enums/user-status.enum';
 import { Role } from '../../shared/enums/role.enum';
+import { ReversalPage } from '../../shared/enums/reversal-page.enum';
 
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -45,6 +46,7 @@ export class UsersService {
       email: user.email,
       role: user.role,
       status: user.status,
+      reversal_page_permissions: user.reversal_page_permissions,
     };
   }
 
@@ -92,6 +94,17 @@ export class UsersService {
       ip_address: ipAddress ?? null,
     });
 
+    if (
+      adminId &&
+      savedUser.role === Role.ACCOUNTANT &&
+      savedUser.status === UserStatus.ACTIVE
+    ) {
+      await this.notificationsService.notifyOtherRoleSafely(adminId, {
+        type: 'ACCOUNTANT_CREATED',
+        message: `Accountant account ${savedUser.name} has been created.`,
+      });
+    }
+
     return savedUser;
   }
 
@@ -110,6 +123,7 @@ export class UsersService {
         'last_login_at',
         'created_at',
         'updated_at',
+        'reversal_page_permissions',
       ],
       order: { created_at: 'DESC' },
     });
@@ -204,6 +218,125 @@ export class UsersService {
     });
 
     return updatedUser;
+  }
+
+  async updateReversalPagePermissions(
+    accountantId: string,
+    permissions: Record<ReversalPage, boolean>,
+    adminId: string,
+    ipAddress?: string,
+  ): Promise<{
+    message: string;
+    reversal_page_permissions: Record<ReversalPage, boolean>;
+  }> {
+    if (
+      !permissions ||
+      typeof permissions !== 'object' ||
+      Array.isArray(permissions)
+    ) {
+      throw new BadRequestException(
+        'Invalid reversal page permissions.',
+      );
+    }
+
+    const validPages = Object.values(ReversalPage);
+
+    for (const page of validPages) {
+      if (typeof permissions[page] !== 'boolean') {
+        throw new BadRequestException(
+          `Permission for ${page} must be true or false.`,
+        );
+      }
+    }
+
+    if (
+      Object.keys(permissions).some(
+        (key) => !validPages.includes(key as ReversalPage),
+      )
+    ) {
+      throw new BadRequestException(
+        'Invalid reversal page provided.',
+      );
+    }
+
+    const accountant = await this.findById(accountantId);
+
+    if (!accountant) {
+      throw new NotFoundException('Accountant not found.');
+    }
+
+    if (accountant.role !== Role.ACCOUNTANT) {
+      throw new BadRequestException(
+        'Reversal permissions can only be assigned to an Accountant.',
+      );
+    }
+
+    const oldPermissions = accountant.reversal_page_permissions;
+    const updatedPermissions = Object.fromEntries(
+      validPages.map((page) => [page, permissions[page]]),
+    ) as Record<ReversalPage, boolean>;
+    const changedPages = validPages.filter(
+      (page) => oldPermissions?.[page] !== updatedPermissions[page],
+    );
+
+    accountant.reversal_page_permissions = updatedPermissions;
+    const updatedAccountant =
+      await this.userRepository.save(accountant);
+
+    const pageNames: Record<ReversalPage, string> = {
+      [ReversalPage.JOURNAL_ENTRIES]: 'Journal Entries',
+      [ReversalPage.INVOICES]: 'Invoices',
+      [ReversalPage.EXPENSES]: 'Expenses',
+      [ReversalPage.RECEIVABLES]: 'Receivables',
+      [ReversalPage.PAYABLES]: 'Payables',
+      [ReversalPage.VENDOR_BILLS]: 'Vendor Bills',
+    };
+
+    for (const page of changedPages) {
+      const granted = updatedPermissions[page];
+
+      await this.auditService.log({
+        user_id: adminId,
+        action: granted
+          ? 'REVERSAL_PERMISSION_GRANTED'
+          : 'REVERSAL_PERMISSION_REVOKED',
+        entity_type: 'REVERSAL_PERMISSION',
+        entity_id: accountantId,
+        old_values: {
+          page,
+          permitted: oldPermissions?.[page] ?? false,
+        },
+        new_values: {
+          page,
+          permitted: granted,
+        },
+        ip_address: ipAddress ?? null,
+      });
+
+      try {
+        await this.notificationsService.createNotification({
+          user_id: updatedAccountant.id,
+          type: granted
+            ? 'REVERSAL_PERMISSION_ENABLED'
+            : 'REVERSAL_PERMISSION_DISABLED',
+          message: granted
+            ? `The CEO has enabled your journal entry reversal permission for ${pageNames[page]}. You can now reverse journal entries on this page.`
+            : `The CEO has disabled your journal entry reversal permission for ${pageNames[page]}. You can no longer reverse journal entries on this page.`,
+        });
+      } catch (error) {
+        console.error(
+          '[NOTIFICATION] Failed to create reversal permission notification:',
+          error,
+        );
+        throw error;
+      }
+    }
+
+    return {
+      message: 'Accountant reversal permissions updated successfully.',
+      reversal_page_permissions:
+        updatedAccountant.reversal_page_permissions,
+    };
   }
 
   // ==========================================
@@ -430,6 +563,11 @@ export class UsersService {
         sessions_invalidated: true,
       },
       ip_address: ipAddress ?? null,
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(adminId, {
+      type: 'ACCOUNTANT_REACTIVATED',
+      message: `Accountant account ${updatedAccountant.name} has been reactivated.`,
     });
 
     return updatedAccountant;

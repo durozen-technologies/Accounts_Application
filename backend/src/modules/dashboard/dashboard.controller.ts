@@ -13,6 +13,7 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 
 import { Roles } from '../auth/decorators/roles.decorator';
 import { Role } from '../../shared/enums/role.enum';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.CEO, Role.ACCOUNTANT)
@@ -24,11 +25,13 @@ export class DashboardController {
 
   @Get('summary')
   getSummary(
+    @CurrentUser() user: { role: Role },
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('financialYearId') financialYearId?: string,
   ) {
     return this.dashboardService.getSummary(
+      user.role,
       startDate,
       endDate,
       financialYearId,

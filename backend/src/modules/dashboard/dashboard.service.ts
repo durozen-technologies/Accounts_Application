@@ -16,6 +16,7 @@ import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
+import { Role } from '../../shared/enums/role.enum';
 
 interface AgeingDocument {
   due_date: Date | string;
@@ -51,6 +52,7 @@ export class DashboardService {
   // ==========================================
 
   async getSummary(
+    role: Role,
     startDate?: string,
     endDate?: string,
     financialYearId?: string,
@@ -187,16 +189,20 @@ export class DashboardService {
 
     // 5. GST Position
 
-    const gstReport =
-      await this.gstService.getGstr3bReport(
-        startDate,
-        endDate,
-      );
+    let netGstPayable: number | undefined;
 
-    const netGstPayable =
-      Number(
-        gstReport?.net_tax_position?.total_net_payable,
-      ) || 0;
+    if (role === Role.CEO) {
+      const gstReport =
+        await this.gstService.getGstr3bReport(
+          startDate,
+          endDate,
+        );
+
+      netGstPayable =
+        Number(
+          gstReport?.net_tax_position?.total_net_payable,
+        ) || 0;
+    }
 
     // 6. Salary Payable Account (2200)
 
@@ -266,7 +272,9 @@ export class DashboardService {
 
       salary_payable: Number(salaryPayable.toFixed(2)),
 
-      net_gst_payable: netGstPayable,
+      ...(netGstPayable !== undefined && {
+        net_gst_payable: netGstPayable,
+      }),
 
       currency: 'INR',
     };

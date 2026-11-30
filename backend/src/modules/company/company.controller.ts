@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 
 import { CompanyService } from './company.service';
+import { CreateFinancialYearDto } from '../financial-years/dto/create-financial-year.dto';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -71,7 +72,7 @@ export class CompanyController {
   @Post('financial-years')
   @Roles(Role.CEO)
   createFinancialYear(
-    @Body() data: any,
+    @Body() data: CreateFinancialYearDto,
     @Req() req: any,
   ) {
     return this.companyService.createFinancialYear(

@@ -111,7 +111,11 @@ export class InvoicesService {
 
   private validateDateWithinFinancialYear(
     value: string | Date | null | undefined,
-    fieldName: 'Invoice Date' | 'Due Date' | 'Supply Date',
+    fieldName:
+      | 'Invoice Date'
+      | 'Due Date'
+      | 'Supply Date'
+      | 'Credit Note Date',
     financialYear: FinancialYear,
   ): void {
     const date = this.toDateOnly(value);
@@ -1272,7 +1276,11 @@ export class InvoicesService {
     }
 
     const activeFy = await this.companyService.getActiveFinancialYear();
-    const fyName = activeFy ? activeFy.name : '2026-27';
+    if (!activeFy) {
+      throw new BadRequestException('No active financial year found');
+    }
+
+    const fyName = activeFy.name;
 
     const taxableAmount = Number(dto.taxable_amount);
     const cgstAmount = Number(dto.cgst_amount);
@@ -1284,6 +1292,11 @@ export class InvoicesService {
     if (Number.isNaN(creditNoteDate.getTime())) {
       throw new BadRequestException('A valid credit note date is required.');
     }
+    this.validateDateWithinFinancialYear(
+      creditNoteDate,
+      'Credit Note Date',
+      activeFy,
+    );
 
     if (
       [taxableAmount, cgstAmount, sgstAmount, igstAmount, cessAmount, totalAmount]
@@ -1309,7 +1322,7 @@ export class InvoicesService {
       // 1. Generate sequential Credit Note statutory number
       const cnCount = await manager
         .createQueryBuilder(CreditNote, 'cn')
-        .where('cn.financial_year_id = :fyId', { fyId: invoice.financial_year_id })
+        .where('cn.financial_year_id = :fyId', { fyId: activeFy.id })
         .getCount();
 
       const creditNoteNumber = `DZT/CN/${fyName}/${String(cnCount + 1).padStart(4, '0')}`;
@@ -1376,7 +1389,7 @@ export class InvoicesService {
         posting_date: creditNoteDate,
         source_type: JournalSourceType.CREDIT_NOTE,
         source_id: invoice.id,
-        financial_year_id: invoice.financial_year_id,
+        financial_year_id: activeFy.id,
         created_by_id: userId,
         lines: journalLines,
       }, manager);
@@ -1397,8 +1410,8 @@ export class InvoicesService {
       creditNote.cess_amount = cessAmount;
       creditNote.total_amount = totalAmount;
       creditNote.status = 'POSTED';
-      creditNote.financial_year_id = invoice.financial_year_id;
-      creditNote.financial_year = { id: invoice.financial_year_id } as any;
+      creditNote.financial_year_id = activeFy.id;
+      creditNote.financial_year = { id: activeFy.id } as any;
       creditNote.journal_entry_id = journalEntry?.id || null;
       if (journalEntry) creditNote.journal_entry = { id: journalEntry.id } as any;
       creditNote.created_by_id = userId;

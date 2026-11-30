@@ -1,6 +1,7 @@
 
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
@@ -9,6 +10,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, IsNull } from 'typeorm';
 
 import { Notification } from './entities/notification.entity';
+import { User } from '../users/entities/user.entity';
+import { Role } from '../../shared/enums/role.enum';
+import { UserStatus } from '../../shared/enums/user-status.enum';
 
 export interface CreateNotificationDto {
   user_id: string;
@@ -18,9 +22,14 @@ export interface CreateNotificationDto {
 
 @Injectable()
 export class NotificationsService {
+  private readonly logger = new Logger(NotificationsService.name);
+
   constructor(
     @InjectRepository(Notification)
     private readonly notificationRepository: Repository<Notification>,
+
+    @InjectRepository(User)
+    private readonly userRepository: Repository<User>,
   ) {}
 
   // Create notification for a specific user.
@@ -44,6 +53,97 @@ export class NotificationsService {
     });
 
     return this.notificationRepository.save(notification);
+  }
+
+  async createNotificationSafely(
+    data: CreateNotificationDto,
+  ): Promise<void> {
+    try {
+      await this.createNotification(data);
+    } catch (error) {
+      this.logger.error(
+        `Failed to create notification for user ${data.user_id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
+  }
+
+  async notifyOtherRoleSafely(
+    actorId: string,
+    data: Omit<CreateNotificationDto, 'user_id'> & {
+      deduplicate?: boolean;
+    },
+  ): Promise<void> {
+    try {
+      const actor = await this.userRepository.findOne({
+        where: { id: actorId },
+        select: { id: true, role: true },
+      });
+
+      if (!actor) {
+        throw new NotFoundException('Acting user not found.');
+      }
+
+      const recipientRole =
+        actor.role === Role.CEO ? Role.ACCOUNTANT : Role.CEO;
+      const recipients = await this.userRepository.find({
+        where: {
+          role: recipientRole,
+          status: UserStatus.ACTIVE,
+        },
+        select: { id: true },
+      });
+      const otherUsers = recipients.filter(
+        (recipient) => recipient.id !== actorId,
+      );
+
+      if (otherUsers.length === 0) {
+        this.logger.warn(
+          `No ${recipientRole} notification recipient found for actor ${actorId}.`,
+        );
+        return;
+      }
+
+      await Promise.all(
+        otherUsers.map(async (recipient) => {
+          const type = data.type || 'INFO';
+          const message = data.message.trim();
+          const { deduplicate, ...notificationData } = data;
+
+          if (deduplicate) {
+            const existing =
+              await this.notificationRepository.findOne({
+                where: {
+                  user_id: recipient.id,
+                  type,
+                  message,
+                },
+                select: { id: true },
+              });
+
+            if (existing) {
+              return;
+            }
+          }
+
+          await this.createNotificationSafely({
+            ...notificationData,
+            type,
+            message,
+            user_id: recipient.id,
+          });
+        }),
+      );
+    } catch (error) {
+      this.logger.error(
+        `Failed to resolve notification recipient for actor ${actorId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
   }
 
   // Get notifications belonging to the logged-in user.

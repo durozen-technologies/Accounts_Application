@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 
 import { ExpensesService } from './expenses.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { EmployeeReimbursementService } from './employee-reimbursement.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -21,6 +22,7 @@ import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { CreateExpenseCategoryDto } from './dto/create-expense-category.dto';
 import { CreateExpensePaymentDto } from './dto/create-expense-payment.dto';
+import { ExpenseStatus } from '../../shared/enums/expense-status.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('expenses')
@@ -28,6 +30,7 @@ export class ExpensesController {
   constructor(
     private readonly expensesService: ExpensesService,
     private readonly reimbursementService: EmployeeReimbursementService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Get('fixed-assets')
@@ -61,11 +64,19 @@ export class ExpensesController {
   }
 
   @Post()
-  create(
+  async create(
     @Body() dto: CreateExpenseDto,
     @CurrentUser() user: any,
   ) {
-    return this.expensesService.createExpense(dto, user.id);
+    const expense = await this.expensesService.createExpense(dto, user.id);
+    if (expense.status === ExpenseStatus.POSTED) {
+      await this.notificationsService.notifyOtherRoleSafely(user.id, {
+        type: 'EXPENSE_POSTED',
+        deduplicate: true,
+        message: `Expense ${expense.expense_number || expense.id} has been posted successfully.`,
+      });
+    }
+    return expense;
   }
 
   @Post(':id/payments')
@@ -143,24 +154,36 @@ export class ExpensesController {
   }
 
   @Post(':id/post')
-  post(
+  async post(
     @Param('id') id: string,
     @CurrentUser() user: any,
   ) {
-    return this.expensesService.postExpense(id, user.id);
+    const expense = await this.expensesService.postExpense(id, user.id);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'EXPENSE_POSTED',
+      deduplicate: true,
+      message: `Expense ${expense.expense_number || expense.id} has been posted successfully.`,
+    });
+    return expense;
   }
 
   @Post(':id/reverse')
-  reverse(
+  async reverse(
     @Param('id') id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: any,
   ) {
-    return this.expensesService.reverseExpense(
+    const expense = await this.expensesService.reverseExpense(
       id,
       reason || '',
       user.id,
     );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'EXPENSE_REVERSED',
+      deduplicate: true,
+      message: `Expense ${expense.expense_number || expense.id} has been reversed.`,
+    });
+    return expense;
   }
 
   @Delete(':id')

@@ -24,6 +24,8 @@ export default function AuthGuard({
     (route) =>
       pathname === route || pathname.startsWith(`${route}/`),
   );
+  const isGstRoute =
+    pathname === '/gst' || pathname.startsWith('/gst/');
 
   useEffect(() => {
     void checkAuth();
@@ -37,13 +39,30 @@ export default function AuthGuard({
     }
   }, [isPublicRoute, isChecked, isLoading, user, router]);
 
+  useEffect(() => {
+    if (
+      isGstRoute &&
+      isChecked &&
+      !isLoading &&
+      user &&
+      user.role !== 'CEO'
+    ) {
+      router.replace('/');
+    }
+  }, [isGstRoute, isChecked, isLoading, user, router]);
+
   // Public pages are accessible without authentication.
   if (isPublicRoute) {
     return <>{children}</>;
   }
 
   // Do not display protected pages before authentication is verified.
-  if (!isChecked || isLoading || !user) {
+  if (
+    !isChecked ||
+    isLoading ||
+    !user ||
+    (isGstRoute && user.role !== 'CEO')
+  ) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb]">
         <p className="text-sm text-gray-500">

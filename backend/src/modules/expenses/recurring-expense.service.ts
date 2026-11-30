@@ -1,10 +1,15 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { DataSource, LessThanOrEqual } from 'typeorm';
+import {
+  DataSource,
+  LessThanOrEqual,
+  MoreThanOrEqual,
+} from 'typeorm';
 
 import { Expense, RecurringFrequency } from './entities/expense.entity';
 import { ExpenseStatus } from '../../shared/enums/expense-status.enum';
 import { ExpenseType } from '../../shared/enums/expense-type.enum';
+import { FinancialYear } from '../company/entities/financial-year.entity';
 
 @Injectable()
 export class RecurringExpenseService {
@@ -124,6 +129,20 @@ export class RecurringExpenseService {
           continue;
         }
 
+        const financialYear = await manager.findOne(FinancialYear, {
+          where: {
+            start_date: LessThanOrEqual(dueDate),
+            end_date: MoreThanOrEqual(dueDate),
+          },
+        });
+
+        if (!financialYear) {
+          this.logger.error(
+            `Cannot generate recurring expense ${template.expense_number}: no financial year covers ${dueDate.toISOString().slice(0, 10)}.`,
+          );
+          continue;
+        }
+
         const nextDate = this.getNextDate(
           dueDate,
           template.recurring_frequency,
@@ -172,7 +191,7 @@ export class RecurringExpenseService {
             is_fixed_asset: false,
             fixed_asset_account_id: null,
             journal_entry_id: null,
-            financial_year_id: template.financial_year_id,
+            financial_year_id: financialYear.id,
             created_by_id: template.created_by_id,
           });
 

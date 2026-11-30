@@ -62,6 +62,7 @@ const auditModulePaths: Record<string, string> = {
   employees: '/payroll',
   payroll: '/payroll',
   reports: '/reports',
+  accounting: '/accounting',
 };
 
 export default function Sidebar() {
@@ -128,47 +129,49 @@ export default function Sidebar() {
         Financial Management
       </div>
 
-      {navItems.map((item) => {
-        const Icon = item.icon;
+      {navItems
+        .filter((item) => item.href !== '/gst' || user?.role === 'CEO')
+        .map((item) => {
+          const Icon = item.icon;
 
-        const isActive =
-          item.href === '/'
-            ? activePath === '/'
-            : activePath === item.href ||
-              activePath.startsWith(`${item.href}/`);
+          const isActive =
+            item.href === '/'
+              ? activePath === '/'
+              : activePath === item.href ||
+                activePath.startsWith(`${item.href}/`);
 
-        return (
-          <Link
-            key={item.name}
-            href={item.href}
-            onClick={() => {
-              if (mobile) setIsMobileOpen(false);
-            }}
-            aria-current={isActive ? 'page' : undefined}
-            className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
-              isActive
-                ? 'bg-[#2a606b] font-semibold text-white shadow-sm'
-                : 'text-[#c8d8d8] hover:bg-[#28606a] hover:text-white'
-            }`}
-          >
-            <Icon
-              className={`h-4 w-4 shrink-0 transition-colors ${
+          return (
+            <Link
+              key={item.name}
+              href={item.href}
+              onClick={() => {
+                if (mobile) setIsMobileOpen(false);
+              }}
+              aria-current={isActive ? 'page' : undefined}
+              className={`group flex items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
                 isActive
-                  ? 'text-white'
-                  : 'text-[#a9bec0] group-hover:text-white'
+                  ? 'bg-[#2a606b] font-semibold text-white shadow-sm'
+                  : 'text-[#c8d8d8] hover:bg-[#28606a] hover:text-white'
               }`}
-            />
+            >
+              <Icon
+                className={`h-4 w-4 shrink-0 transition-colors ${
+                  isActive
+                    ? 'text-white'
+                    : 'text-[#a9bec0] group-hover:text-white'
+                }`}
+              />
 
-            <span className="min-w-0 flex-1 truncate">
-              {item.name}
-            </span>
+              <span className="min-w-0 flex-1 truncate">
+                {item.name}
+              </span>
 
-            {isActive && (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#d5ad78]" />
-            )}
-          </Link>
-        );
-      })}
+              {isActive && (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#d5ad78]" />
+              )}
+            </Link>
+          );
+        })}
     </nav>
   );
 

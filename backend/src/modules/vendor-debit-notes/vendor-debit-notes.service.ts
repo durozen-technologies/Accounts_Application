@@ -13,6 +13,8 @@ import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { AccountingService } from '../accounting/accounting.service';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 
 @Injectable()
 export class VendorDebitNotesService {
@@ -65,6 +67,31 @@ export class VendorDebitNotesService {
 
       const ratio = amount / billTotal;
 
+      const noteDate = new Date(dto.note_date);
+
+      if (Number.isNaN(noteDate.getTime())) {
+        throw new BadRequestException('A valid debit note date is required');
+      }
+
+      const financialYear = await manager.findOne(FinancialYear, {
+        where: { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!financialYear) {
+        throw new BadRequestException('No active financial year found');
+      }
+
+      const noteDateOnly = noteDate.toISOString().slice(0, 10);
+      const startDate = String(financialYear.start_date).slice(0, 10);
+      const endDate = String(financialYear.end_date).slice(0, 10);
+
+      if (noteDateOnly < startDate || noteDateOnly > endDate) {
+        throw new BadRequestException(
+          `Debit note date must fall within active financial year ${financialYear.name}`,
+        );
+      }
+
       const taxableAmount = Number(
         (Number(bill.taxable_amount) * ratio).toFixed(2),
       );
@@ -81,14 +108,14 @@ export class VendorDebitNotesService {
         (Number(bill.igst_amount) * ratio).toFixed(2),
       );
 
-      const year = new Date(dto.note_date).getFullYear();
+      const year = noteDate.getFullYear();
       const count = await manager.count(VendorDebitNote);
 
       const note = manager.create(VendorDebitNote, {
         note_number: `VDN/${year}/${String(count + 1).padStart(5, '0')}`,
         vendor_id: bill.vendor_id,
         bill_id: bill.id,
-        note_date: new Date(dto.note_date),
+        note_date: noteDate,
         reason: dto.reason,
         taxable_amount: taxableAmount,
         cgst_amount: cgstAmount,
@@ -97,7 +124,7 @@ export class VendorDebitNotesService {
         total_amount: amount,
         status: 'DRAFT',
         journal_entry_id: null,
-        financial_year_id: bill.financial_year_id,
+        financial_year_id: financialYear.id,
         created_by_id: userId,
       });
 

@@ -5,7 +5,6 @@ import {
   Calendar,
   Clock,
   ClipboardList,
-  ChevronDown,
 } from 'lucide-react';
 
 import Link from 'next/link';
@@ -33,17 +32,21 @@ export default function Header({
 
   const {
     financialYears,
-    selectedFinancialYear,
     isLoading,
     fetchFinancialYears,
-    selectFinancialYear,
   } = useFinancialYearStore();
 
+  // Always fetch the latest Financial Year information.
   useEffect(() => {
-    if (financialYears.length === 0) {
-      fetchFinancialYears();
+    if (user && financialYears.length === 0) {
+      void fetchFinancialYears();
     }
-  }, [financialYears.length, fetchFinancialYears]);
+  }, [user, financialYears.length, fetchFinancialYears]);
+
+  // Always display the actual active FY, not a historical dashboard selection.
+  const activeFinancialYear = financialYears.find(
+    (year) => year.status === 'ACTIVE',
+  );
 
   const isAuditPage = pathname === '/audit';
 
@@ -75,6 +78,13 @@ export default function Header({
 
     if (pageContext.includes('expense')) {
       return 'expenses';
+    }
+
+    if (
+      pageContext.includes('accounting') ||
+      pageContext.includes('general ledger')
+    ) {
+      return 'accounting';
     }
 
     if (
@@ -119,6 +129,7 @@ export default function Header({
     employees: '/payroll',
     payroll: '/payroll',
     reports: '/reports',
+    accounting: '/accounting',
   };
 
   const requestedReturnTo = searchParams.get('returnTo');
@@ -157,31 +168,21 @@ export default function Header({
 
       {/* Header Actions */}
       <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2 md:gap-3">
-        {/* Financial Year Selector */}
-        <div className="relative hidden items-center sm:flex">
-          <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#173e48]" />
 
-          <select
-            value={selectedFinancialYear?.id || ''}
-            onChange={(e) => selectFinancialYear(e.target.value)}
-            disabled={isLoading || financialYears.length === 0}
-            aria-label="Select financial year"
-            className="h-8 max-w-[150px] appearance-none rounded-full border border-[#c8ddfb] bg-[#edf6f4] py-1 pl-8 pr-7 text-[10px] font-semibold text-[#173e48] outline-none transition hover:border-[#173e48] focus:ring-2 focus:ring-[#c8ddfb] disabled:cursor-not-allowed disabled:opacity-60 sm:max-w-[165px] sm:text-xs"
-          >
-            {financialYears.length === 0 && (
-              <option value="">
-                {isLoading ? 'Loading...' : 'No financial year'}
-              </option>
-            )}
+        {/* Active Financial Year - Display Only */}
+        <div
+          className="hidden items-center gap-2 rounded-full border border-[#c8ddfb] bg-[#edf6f4] px-3 py-2 sm:flex"
+          title="Currently active financial year"
+        >
+          <Calendar className="h-3.5 w-3.5 shrink-0 text-[#173e48]" />
 
-            {financialYears.map((year) => (
-              <option key={year.id} value={year.id}>
-                {year.name} ({year.status})
-              </option>
-            ))}
-          </select>
-
-          <ChevronDown className="pointer-events-none absolute right-2 h-3 w-3 text-[#173e48]" />
+          <span className="whitespace-nowrap text-[10px] font-bold text-[#173e48] sm:text-xs">
+            {activeFinancialYear
+              ? `${activeFinancialYear.name} (Active)`
+              : isLoading
+                ? 'Loading...'
+                : 'No Active FY'}
+          </span>
         </div>
 
         {/* Currency & Timezone */}

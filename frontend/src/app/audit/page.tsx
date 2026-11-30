@@ -70,6 +70,10 @@ type AuditModule =
   | 'employees'
   | 'payroll'
   | 'reports'
+  | 'accounting'
+  | 'journals'
+  | 'chart_of_accounts'
+  | 'general_ledger'
   | 'all';
 
 const initialPagination: Pagination = {
@@ -79,8 +83,6 @@ const initialPagination: Pagination = {
   totalPages: 0,
 };
 
-// Module to entity mapping.
-// Entity names must match backend audit entity_type values.
 const moduleEntityTypes: Record<AuditModule, string[]> = {
   customers: [
     'CUSTOMER',
@@ -110,13 +112,35 @@ const moduleEntityTypes: Record<AuditModule, string[]> = {
   ],
 
   payroll: [
+    'PAYROLL',
     'PAYROLL_RUN',
     'PAYROLL_ITEM',
+    'MONTHLY_PAYROLL',
     'SALARY_PAYMENT',
   ],
 
   reports: [
     'FINANCIAL_REPORT',
+  ],
+
+  accounting: [
+    'CHART_OF_ACCOUNT',
+    'JOURNAL_ENTRY',
+    'REVERSAL_PERMISSION',
+    'GENERAL_LEDGER',
+  ],
+
+  journals: [
+    'JOURNAL_ENTRY',
+    'REVERSAL_PERMISSION',
+  ],
+
+  chart_of_accounts: [
+    'CHART_OF_ACCOUNT',
+  ],
+
+  general_ledger: [
+    'GENERAL_LEDGER',
   ],
 
   all: [],
@@ -130,10 +154,13 @@ const moduleLabels: Record<AuditModule, string> = {
   employees: 'Employee Management',
   payroll: 'Monthly Payroll',
   reports: 'Executive Financial Reports',
+  accounting: 'Accounting Engine & General Ledger',
+  journals: 'Journal Entries',
+  chart_of_accounts: 'Chart of Accounts',
+  general_ledger: 'General Ledger',
   all: 'All System Activities',
 };
 
-// Action groups displayed in the action filter.
 const actionGroups = [
   {
     label: 'Authentication & User Management',
@@ -217,6 +244,18 @@ const actionGroups = [
     ],
   },
   {
+    label: 'Accounting Engine & General Ledger',
+    actions: [
+      'CREATE',
+      'POST',
+      'REVERSE',
+      'CREATE_REVERSAL',
+      'REVERSAL_PERMISSION_GRANTED',
+      'REVERSAL_PERMISSION_REVOKED',
+      'VIEW',
+    ],
+  },
+  {
     label: 'Employee Management',
     actions: [
       'CREATE_EMPLOYEE',
@@ -240,7 +279,6 @@ const actionGroups = [
   },
 ];
 
-// Actions belonging to each module.
 const moduleActions: Record<AuditModule, string[]> = {
   customers: [
     'CREATE_CUSTOMER',
@@ -307,6 +345,32 @@ const moduleActions: Record<AuditModule, string[]> = {
     'EXPORT_REPORT',
   ],
 
+  journals: [
+    'POST',
+    'REVERSE',
+    'CREATE_REVERSAL',
+    'REVERSAL_PERMISSION_GRANTED',
+    'REVERSAL_PERMISSION_REVOKED',
+  ],
+
+  accounting: [
+    'CREATE',
+    'POST',
+    'REVERSE',
+    'CREATE_REVERSAL',
+    'REVERSAL_PERMISSION_GRANTED',
+    'REVERSAL_PERMISSION_REVOKED',
+    'VIEW',
+  ],
+
+  chart_of_accounts: [
+    'CREATE',
+  ],
+
+  general_ledger: [
+    'VIEW',
+  ],
+
   all: [],
 };
 
@@ -325,10 +389,15 @@ const entityTypes = [
   'EXPENSE',
   'EXPENSE_PAYMENT',
   'EMPLOYEE',
+  'PAYROLL',
   'PAYROLL_RUN',
   'PAYROLL_ITEM',
+  'MONTHLY_PAYROLL',
   'SALARY_PAYMENT',
   'FINANCIAL_REPORT',
+  'JOURNAL_ENTRY',
+  'CHART_OF_ACCOUNT',
+  'GENERAL_LEDGER',
 ];
 
 export default function AuditPage() {
@@ -344,6 +413,10 @@ export default function AuditPage() {
     'employees',
     'payroll',
     'reports',
+    'accounting',
+    'journals',
+    'chart_of_accounts',
+    'general_ledger',
     'all',
   ];
 
@@ -380,14 +453,12 @@ export default function AuditPage() {
 
   const allowedEntityTypes = moduleEntityTypes[module];
 
-  // Restore authenticated user.
   useEffect(() => {
     if (!authLoading && !user) {
       void checkAuth();
     }
   }, [authLoading, user, checkAuth]);
 
-  // Reset filters when module changes.
   useEffect(() => {
     setAction('');
     setEntityType('');
@@ -403,7 +474,6 @@ export default function AuditPage() {
     }));
   }, [module]);
 
-  // Load users for the CEO's user filter.
   useEffect(() => {
     const fetchUsers = async () => {
       if (user?.role !== 'CEO') {
@@ -456,7 +526,6 @@ export default function AuditPage() {
     void fetchUsers();
   }, [user?.role]);
 
-  // Fetch audit records.
   const fetchAuditLogs = useCallback(
     async (page = 1) => {
       setLoading(true);
@@ -473,7 +542,6 @@ export default function AuditPage() {
           params.action = action;
         }
 
-        // Prevent selecting an entity outside the current module.
         if (entityType) {
           if (
             module !== 'all' &&
@@ -485,7 +553,6 @@ export default function AuditPage() {
           }
         }
 
-        // Only CEO can select another user's audit records.
         if (user?.role === 'CEO' && userId) {
           params.userId = userId;
         }
@@ -531,7 +598,6 @@ export default function AuditPage() {
     ],
   );
 
-  // Load records after authentication and module selection.
   useEffect(() => {
     if (authLoading || !user || !isAuthorized) {
       return;
@@ -540,7 +606,6 @@ export default function AuditPage() {
     void fetchAuditLogs(1);
   }, [authLoading, user, isAuthorized, fetchAuditLogs]);
 
-  // Search current page records.
   const filteredRecords = useMemo(() => {
     const term = search.trim().toLowerCase();
 
@@ -672,7 +737,6 @@ export default function AuditPage() {
 
         <div className="mx-auto max-w-[1600px] space-y-5 p-3 sm:p-5 lg:p-7">
 
-          {/* Page Heading */}
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
             <div>
               <div className="flex items-center gap-2">
@@ -704,7 +768,6 @@ export default function AuditPage() {
             </button>
           </div>
 
-          {/* Summary */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="rounded-xl border border-[#e8edf3] bg-white p-4 shadow-sm">
               <div className="flex items-center justify-between">
@@ -782,7 +845,6 @@ export default function AuditPage() {
             </div>
           </div>
 
-          {/* Filters */}
           <section className="rounded-xl border border-[#e8edf3] bg-white p-4 shadow-sm">
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -804,7 +866,6 @@ export default function AuditPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
 
-              {/* Action Filter */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Action
@@ -818,13 +879,22 @@ export default function AuditPage() {
                   <option value="">All Actions</option>
 
                   {actionGroups
-                    .filter((group) =>
-                      module === 'all'
-                        ? true
-                        : group.actions.some((item) =>
-                            moduleActions[module].includes(item),
-                          ),
-                    )
+                    .filter((group) => {
+                      if (module === 'all') {
+                        return true;
+                      }
+
+                      if (module === 'accounting') {
+                        return (
+                          group.label ===
+                          'Accounting Engine & General Ledger'
+                        );
+                      }
+
+                      return group.actions.some((item) =>
+                        moduleActions[module].includes(item),
+                      );
+                    })
                     .map((group) => (
                       <optgroup key={group.label} label={group.label}>
                         {group.actions
@@ -845,7 +915,6 @@ export default function AuditPage() {
                 </select>
               </div>
 
-              {/* Entity Type Filter */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Entity Type
@@ -869,7 +938,6 @@ export default function AuditPage() {
                 </select>
               </div>
 
-              {/* User Filter - CEO only */}
               {user.role === 'CEO' && (
                 <div>
                   <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
@@ -892,7 +960,6 @@ export default function AuditPage() {
                 </div>
               )}
 
-              {/* Start Date */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   Start Date
@@ -907,7 +974,6 @@ export default function AuditPage() {
                 />
               </div>
 
-              {/* End Date */}
               <div>
                 <label className="mb-1 block text-[10px] font-semibold text-[#758195]">
                   End Date
@@ -945,7 +1011,6 @@ export default function AuditPage() {
             </div>
           </section>
 
-          {/* Audit Table */}
           <section className="overflow-hidden rounded-xl border border-[#e8edf3] bg-white shadow-sm">
             <div className="flex items-center justify-between border-b border-[#edf0f4] px-4 py-3">
               <div>
@@ -1077,7 +1142,6 @@ export default function AuditPage() {
               </table>
             </div>
 
-            {/* Pagination */}
             <div className="flex flex-col items-center justify-between gap-3 border-t border-[#edf0f4] px-4 py-3 sm:flex-row">
               <p className="text-[10px] text-[#758195]">
                 Page {pagination.page} of {pagination.totalPages || 1}
@@ -1112,7 +1176,6 @@ export default function AuditPage() {
         </div>
       </main>
 
-      {/* Audit Detail Modal */}
       {selectedRecord && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-3 backdrop-blur-sm"
@@ -1231,15 +1294,18 @@ export default function AuditPage() {
                 </div>
               ))}
 
-              <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                  IP Address
-                </p>
+              {/* IP address is hidden for UPDATE and VIEW actions */}
+              {!['UPDATE', 'VIEW'].includes(selectedRecord.action) && (
+                <div>
+                  <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                    IP Address
+                  </p>
 
-                <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
-                  {selectedRecord.ip_address || '—'}
-                </p>
-              </div>
+                  <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
+                    {selectedRecord.ip_address || '—'}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         </div>
