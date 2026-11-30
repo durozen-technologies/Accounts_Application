@@ -360,6 +360,8 @@ export default function CustomersPage() {
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileTab, setProfileTab] = useState<ProfileTab>('OVERVIEW');
+  const [receivablesPage, setReceivablesPage] = useState(1);
+  const [receivablesPageSize, setReceivablesPageSize] = useState(10);
 
   // Ledger Date & Financial Year Filters
   const [ledgerStartDate, setLedgerStartDate] = useState('');
@@ -856,6 +858,7 @@ export default function CustomersPage() {
     setProfileCustomer(customer);
     setCustomerLedger(null);
     setProfileTab('OVERVIEW');
+    setReceivablesPage(1);
     setProfileError('');
     setLedgerLoading(true);
     setLedgerStartDate('');
@@ -1046,6 +1049,12 @@ export default function CustomersPage() {
   const invoices = ledger.invoices || [];
   const payments = ledger.payments || [];
   const creditNotes = ledger.credit_notes || [];
+  const ageingInvoices = ageing.invoices || [];
+  const receivablesTotalPages = Math.max(1, Math.ceil(ageingInvoices.length / receivablesPageSize));
+  const paginatedAgeingInvoices = ageingInvoices.slice(
+    (receivablesPage - 1) * receivablesPageSize,
+    receivablesPage * receivablesPageSize,
+  );
   const rawLedgerRows = ledger.ledger || EMPTY_LEDGER_ROWS;
 
   // Filtered Ledger Rows by Date & FY
@@ -1083,11 +1092,11 @@ export default function CustomersPage() {
   }[] = [
     { id: 'OVERVIEW', label: '1. Overview', icon: User },
     { id: 'INVOICES', label: '2. Invoices', icon: FileText, count: invoices.length },
-    { id: 'RECEIPTS', label: '3. Receipts', icon: Receipt, count: payments.length },
-    { id: 'CREDIT_NOTES', label: '4. Credit Notes', icon: CreditCard, count: creditNotes.length },
-    { id: 'OUTSTANDING', label: '5. Outstanding', icon: Wallet },
-    { id: 'LEDGER', label: '6. Customer Ledger', icon: BookOpen, count: rawLedgerRows.length },
-    { id: 'AGEING', label: '7. Receivables Ageing', icon: Clock },
+    { id: 'AGEING', label: '3. Receivables Ageing', icon: Clock, count: ageingInvoices.length },
+    { id: 'RECEIPTS', label: '4. Receipts', icon: Receipt, count: payments.length },
+    { id: 'CREDIT_NOTES', label: '5. Credit Notes', icon: CreditCard, count: creditNotes.length },
+    { id: 'OUTSTANDING', label: '6. Outstanding', icon: Wallet },
+    { id: 'LEDGER', label: '7. Customer Ledger', icon: BookOpen, count: rawLedgerRows.length },
   ];
 
   return (
@@ -1975,7 +1984,7 @@ export default function CustomersPage() {
                     </div>
                   )}
 
-                  {/* TAB 7: RECEIVABLES AGEING */}
+                  {/* TAB 3: RECEIVABLES AGEING */}
                   {profileTab === 'AGEING' && (
                     <div className="space-y-4">
                       <div>
@@ -1993,6 +2002,31 @@ export default function CustomersPage() {
                         <AgeingCard title="Above 90 Days Overdue" value={ageing.above90} color="text-[#d75a67]" />
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 text-[#758195]">
+                          <label htmlFor="receivables-page-size">Rows per page:</label>
+                          <select
+                            id="receivables-page-size"
+                            value={receivablesPageSize}
+                            onChange={(e) => {
+                              setReceivablesPageSize(Number(e.target.value));
+                              setReceivablesPage(1);
+                            }}
+                            className="rounded border border-[#e8edf3] bg-white px-2 py-1 text-xs font-semibold text-[#17223a]"
+                          >
+                            <option value={4}>4</option>
+                            <option value={10}>10</option>
+                            <option value={20}>20</option>
+                            <option value={30}>30</option>
+                          </select>
+                          <span>
+                            Showing {ageingInvoices.length === 0 ? 0 : (receivablesPage - 1) * receivablesPageSize + 1}
+                            {'–'}
+                            {Math.min(receivablesPage * receivablesPageSize, ageingInvoices.length)} of {ageingInvoices.length}
+                          </span>
+                        </div>
+                      </div>
+
                       {/* Invoice-wise Ageing Table */}
                       <TransactionTable
                         title="Invoice-wise Overdue Analysis"
@@ -2005,7 +2039,7 @@ export default function CustomersPage() {
                           'Balance Due',
                           'Ageing Category',
                         ]}
-                        rows={(ageing.invoices || []).map((inv) => [
+                        rows={paginatedAgeingInvoices.map((inv) => [
                           inv.invoice_number,
                           formatDate(inv.invoice_date),
                           formatDate(inv.due_date),
@@ -2016,6 +2050,31 @@ export default function CustomersPage() {
                         ])}
                         empty="No overdue invoices for this customer."
                       />
+                      <div className="flex justify-end gap-2 border-t border-[#e8edf3] pt-3 text-xs">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={receivablesPage === 1}
+                            onClick={() => setReceivablesPage((page) => Math.max(1, page - 1))}
+                            className="rounded border border-[#e8edf3] px-2.5 py-1 font-semibold text-[#17223a] hover:bg-[#f6f8fb] disabled:opacity-40"
+                          >
+                            Previous
+                          </button>
+                          <span className="text-[#758195]">
+                            Page {receivablesPage} of {receivablesTotalPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={receivablesPage === receivablesTotalPages}
+                            onClick={() =>
+                              setReceivablesPage((page) => Math.min(receivablesTotalPages, page + 1))
+                            }
+                            className="rounded border border-[#e8edf3] px-2.5 py-1 font-semibold text-[#17223a] hover:bg-[#f6f8fb] disabled:opacity-40"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -21,7 +21,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@tailwindcss/turbopack": "4.3.3",
+    "@tailwindcss/postcss": "4.3.3",
     "@types/node": "^22.13.9",
     "@types/react": "^19",
     "@types/react-dom": "^19",
