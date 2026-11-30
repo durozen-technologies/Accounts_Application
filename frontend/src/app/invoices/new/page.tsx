@@ -25,6 +25,12 @@ interface Customer {
   state_code?: string | number;
 }
 
+interface ActiveFinancialYear {
+  name: string;
+  start_date: string;
+  end_date: string;
+}
+
 interface ApiError {
   response?: {
     data?: {
@@ -50,6 +56,34 @@ const MAX_UNIT_PRICE = 500000;
 const HSN_SAC_ERROR = "HSN/SAC must contain exactly 6 digits.";
 const QUANTITY_ERROR = "Quantity must be between 1 and 100.";
 const QUANTITY_MAX_ERROR = "Quantity cannot exceed 100.";
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const dateOnly = (value: string) => value.slice(0, 10);
+
+const formatFinancialYearDate = (value: string) => {
+  const [year, month, day] = dateOnly(value).split("-");
+  return `${day}-${MONTH_NAMES[Number(month) - 1]}-${year}`;
+};
+
+const financialYearDateError = (
+  fieldName: "Invoice Date" | "Due Date" | "Supply Date",
+  value: string,
+  financialYear: ActiveFinancialYear,
+) => {
+  const date = dateOnly(value);
+  const startDate = dateOnly(financialYear.start_date);
+  const endDate = dateOnly(financialYear.end_date);
+  if (date < startDate || date > endDate) {
+    return `${fieldName} must be within the active Financial Year (${formatFinancialYearDate(financialYear.start_date)} to ${formatFinancialYearDate(financialYear.end_date)}).`;
+  }
+  return "";
+};
+
+const shiftDate = (value: string, days: number) => {
+  const date = new Date(`${dateOnly(value)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
 
 const getHsnSacError = (value: string) => {
   if (!value) return "";
@@ -114,6 +148,8 @@ const GST_UNITS = [
 export default function NewInvoicePage() {
   const router = useRouter();
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [activeFinancialYear, setActiveFinancialYear] = useState<ActiveFinancialYear | null>(null);
+  const [activeFinancialYearError, setActiveFinancialYearError] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
   const [dueDate, setDueDate] = useState("");
@@ -158,6 +194,20 @@ export default function NewInvoicePage() {
         const requestError = typeof err === "object" && err !== null ? err as ApiError : {};
         setFormError(requestError.response?.data?.error?.message || "Unable to load customers.");
       });
+    api.get("/company/financial-years/active")
+      .then((res) => {
+        if (!active) return;
+        const financialYear = res.data?.data as ActiveFinancialYear | null;
+        if (!financialYear?.start_date || !financialYear?.end_date) {
+          setActiveFinancialYearError("No active Financial Year is configured.");
+          return;
+        }
+        setActiveFinancialYear(financialYear);
+        setActiveFinancialYearError("");
+      })
+      .catch(() => {
+        if (active) setActiveFinancialYearError("Unable to load the active Financial Year.");
+      });
     return () => {
       active = false;
     };
@@ -177,6 +227,17 @@ export default function NewInvoicePage() {
   };
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
+  const financialYearStart = activeFinancialYear
+    ? dateOnly(activeFinancialYear.start_date)
+    : undefined;
+  const financialYearEnd = activeFinancialYear
+    ? dateOnly(activeFinancialYear.end_date)
+    : undefined;
+  const invoiceDateDueMinimum = invoiceDate ? shiftDate(invoiceDate, 1) : financialYearStart;
+  const dueDateMinimum =
+    financialYearStart && invoiceDateDueMinimum && invoiceDateDueMinimum < financialYearStart
+      ? financialYearStart
+      : invoiceDateDueMinimum;
   // Inter-state supply if Place of Supply is not Tamil Nadu (Code 33)
   const isInterState = placeOfSupply !== "Tamil Nadu";
 
@@ -292,6 +353,10 @@ export default function NewInvoicePage() {
 
   const dueDateError = (invoiceDateValue: string, dueDateValue: string) => {
     if (!dueDateValue) return "Please enter the due date.";
+    if (activeFinancialYear) {
+      const rangeError = financialYearDateError("Due Date", dueDateValue, activeFinancialYear);
+      if (rangeError) return rangeError;
+    }
     if (invoiceDateValue && dueDateValue <= invoiceDateValue) {
       return "Due Date must be later than Invoice Date.";
     }
@@ -379,13 +444,24 @@ export default function NewInvoicePage() {
     if (!selectedCustomerId) {
       errs.customer_id = "Please select a customer.";
     }
+    if (!activeFinancialYear) {
+      errs.financial_year = activeFinancialYearError || "No active Financial Year is configured.";
+    }
     if (!invoiceDate) {
       errs.invoice_date = "Please enter the invoice date.";
+    } else if (activeFinancialYear) {
+      const dateError = financialYearDateError("Invoice Date", invoiceDate, activeFinancialYear);
+      if (dateError) errs.invoice_date = dateError;
     }
     if (!dueDate) {
       errs.due_date = "Please enter the due date.";
-    } else if (invoiceDate && dueDate <= invoiceDate) {
-      errs.due_date = "Due Date must be later than Invoice Date.";
+    } else {
+      const dateError = dueDateError(invoiceDate, dueDate);
+      if (dateError) errs.due_date = dateError;
+    }
+    if (supplyDate && activeFinancialYear) {
+      const dateError = financialYearDateError("Supply Date", supplyDate, activeFinancialYear);
+      if (dateError) errs.supply_date = dateError;
     }
     if (!placeOfSupply) {
       errs.place_of_supply = "Please select the place of supply.";
@@ -529,10 +605,10 @@ export default function NewInvoicePage() {
         />
 
         <div className="mx-auto w-full max-w-6xl space-y-6 p-4 sm:p-6">
-          {formError && (
+          {(formError || activeFinancialYearError) && (
             <div className="p-4 bg-[#feecef] border border-[#f5c6cb] rounded-lg text-[#d75a67] text-xs font-semibold flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>{formError}</span>
+              <span>{formError || activeFinancialYearError}</span>
             </div>
           )}
 
@@ -629,14 +705,33 @@ export default function NewInvoicePage() {
                   type="date"
                   required
                   value={invoiceDate}
+                  min={financialYearStart}
+                  max={financialYearEnd}
                   onChange={(e) => {
                     const value = e.target.value;
                     setInvoiceDate(value);
+                    const nextSupplyDate = supplyDate || value;
                     if (!supplyDate) setSupplyDate(value);
                     setErrors((prev) => {
                       const copy = { ...prev };
-                      if (value) delete copy.invoice_date;
-                      else copy.invoice_date = "Please enter the invoice date.";
+                      if (!value) {
+                        copy.invoice_date = "Please enter the invoice date.";
+                      } else {
+                        const invoiceDateRangeError = activeFinancialYear
+                          ? financialYearDateError("Invoice Date", value, activeFinancialYear)
+                          : "";
+                        if (invoiceDateRangeError) copy.invoice_date = invoiceDateRangeError;
+                        else delete copy.invoice_date;
+                      }
+                      if (nextSupplyDate && activeFinancialYear && !supplyDate) {
+                        const supplyDateRangeError = financialYearDateError(
+                          "Supply Date",
+                          nextSupplyDate,
+                          activeFinancialYear,
+                        );
+                        if (supplyDateRangeError) copy.supply_date = supplyDateRangeError;
+                        else delete copy.supply_date;
+                      }
                       const dateError = dueDateError(value, dueDate);
                       if (dateError) copy.due_date = dateError;
                       else delete copy.due_date;
@@ -664,6 +759,8 @@ export default function NewInvoicePage() {
                   type="date"
                   required
                   value={dueDate}
+                  min={dueDateMinimum}
+                  max={financialYearEnd}
                   onChange={(e) => {
                     const value = e.target.value;
                     setDueDate(value);
@@ -698,12 +795,35 @@ export default function NewInvoicePage() {
                 <input
                   type="date"
                   value={supplyDate}
-                  onChange={(e) => setSupplyDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  min={financialYearStart}
+                  max={financialYearEnd}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setSupplyDate(value);
+                    setErrors((prev) => {
+                      const copy = { ...prev };
+                      const dateError = value && activeFinancialYear
+                        ? financialYearDateError("Supply Date", value, activeFinancialYear)
+                        : "";
+                      if (dateError) copy.supply_date = dateError;
+                      else delete copy.supply_date;
+                      return copy;
+                    });
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.supply_date
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 />
                 <span className="text-[10px] text-[#8993a5]">
                   Date when services/goods were delivered
                 </span>
+                {errors.supply_date && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.supply_date}
+                  </span>
+                )}
               </div>
 
               <div>

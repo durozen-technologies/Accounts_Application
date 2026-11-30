@@ -13,6 +13,7 @@ import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity'
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { FinancialYear } from '../company/entities/financial-year.entity';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
@@ -41,6 +42,31 @@ export class ReceivablesService {
     private readonly auditService: AuditService,
     private readonly dataSource: DataSource,
   ) {}
+
+  private toDateOnly(value: string | Date | null | undefined): string | null {
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  }
+
+  private formatFinancialYearDate(value: string | Date): string {
+    const dateOnly = this.toDateOnly(value);
+    if (!dateOnly) return 'Invalid date';
+    const [year, month, day] = dateOnly.split('-');
+    const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(month) - 1];
+    return `${day}-${monthName}-${year}`;
+  }
+
+  private validateReceiptDate(paymentDate: string | Date, financialYear: FinancialYear): void {
+    const date = this.toDateOnly(paymentDate);
+    const startDate = this.toDateOnly(financialYear.start_date);
+    const endDate = this.toDateOnly(financialYear.end_date);
+    if (!date || !startDate || !endDate || date < startDate || date > endDate) {
+      throw new BadRequestException(
+        `Receipt Date must be within the active Financial Year (${this.formatFinancialYearDate(financialYear.start_date)} to ${this.formatFinancialYearDate(financialYear.end_date)}).`,
+      );
+    }
+  }
 
   async findAll(customerId?: string): Promise<CustomerPayment[]> {
     const where: any = {};
@@ -155,6 +181,7 @@ export class ReceivablesService {
 
     const activeFy = await this.companyService.getActiveFinancialYear();
     if (!activeFy) throw new BadRequestException('No active financial year found');
+    this.validateReceiptDate(paymentDate, activeFy);
 
     const receivingAccount = await this.bankAccountRepository.findOne({
       where: { id: dto.receiving_account_id },
@@ -243,12 +270,13 @@ export class ReceivablesService {
     try {
       paymentId = await this.dataSource.transaction(async (manager) => {
       const lockedFinancialYear = await manager.findOne(FinancialYear, {
-        where: { id: activeFy.id },
+        where: { status: FinancialYearStatus.ACTIVE },
         lock: { mode: 'pessimistic_write' },
       });
       if (!lockedFinancialYear) {
         throw new BadRequestException('Active financial year not found');
       }
+      this.validateReceiptDate(paymentDate, lockedFinancialYear);
 
       const lockedReceivingAccount = await manager.findOne(CashBankAccount, {
         where: { id: receivingAccount.id },

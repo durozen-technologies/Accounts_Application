@@ -17,6 +17,8 @@ import { AuditService } from '../audit/audit.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 import { INDIAN_STATES } from '../customers/constants/indian-states.constant';
 import {
   CreateCreditNoteDto,
@@ -91,6 +93,35 @@ export class InvoicesService {
       throw new BadRequestException('Company State Code is required to determine GST applicability.');
     }
     return state.code !== companyStateCode;
+  }
+
+  private toDateOnly(value: string | Date | null | undefined): string | null {
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  }
+
+  private formatFinancialYearDate(value: string | Date): string {
+    const dateOnly = this.toDateOnly(value);
+    if (!dateOnly) return 'Invalid date';
+    const [year, month, day] = dateOnly.split('-');
+    const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(month) - 1];
+    return `${day}-${monthName}-${year}`;
+  }
+
+  private validateDateWithinFinancialYear(
+    value: string | Date | null | undefined,
+    fieldName: 'Invoice Date' | 'Due Date' | 'Supply Date',
+    financialYear: FinancialYear,
+  ): void {
+    const date = this.toDateOnly(value);
+    const startDate = this.toDateOnly(financialYear.start_date);
+    const endDate = this.toDateOnly(financialYear.end_date);
+    if (!date || !startDate || !endDate || date < startDate || date > endDate) {
+      throw new BadRequestException(
+        `${fieldName} must be within the active Financial Year (${this.formatFinancialYearDate(financialYear.start_date)} to ${this.formatFinancialYearDate(financialYear.end_date)}).`,
+      );
+    }
   }
 
   async findAll(): Promise<Invoice[]> {
@@ -805,8 +836,7 @@ export class InvoicesService {
     const dueDate = new Date(dto.due_date);
     if (
       Number.isNaN(invoiceDate.getTime()) ||
-      Number.isNaN(dueDate.getTime()) ||
-      dueDate.toISOString().slice(0, 10) <= invoiceDate.toISOString().slice(0, 10)
+      Number.isNaN(dueDate.getTime())
     ) {
       throw new BadRequestException('Due Date must be later than Invoice Date.');
     }
@@ -816,6 +846,12 @@ export class InvoicesService {
 
     const activeFy = await this.companyService.getActiveFinancialYear();
     if (!activeFy) throw new BadRequestException('No active financial year found');
+    this.validateDateWithinFinancialYear(dto.invoice_date, 'Invoice Date', activeFy);
+    this.validateDateWithinFinancialYear(dto.due_date, 'Due Date', activeFy);
+    this.validateDateWithinFinancialYear(dto.supply_date || dto.invoice_date, 'Supply Date', activeFy);
+    if (this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)) {
+      throw new BadRequestException('Due Date must be later than Invoice Date.');
+    }
 
     const customer = await this.customerRepository.findOne({ where: { id: dto.customer_id } });
     if (!customer) throw new BadRequestException('Customer not found');
@@ -905,13 +941,22 @@ export class InvoicesService {
       customer.state,
       companySettings.state_code,
     );
+    const activeFy = await this.companyService.getActiveFinancialYear();
+    if (!activeFy) throw new BadRequestException('No active financial year found');
+
     const invoiceDate = dto.invoice_date ? new Date(dto.invoice_date) : new Date(invoice.invoice_date);
     const dueDate = dto.due_date ? new Date(dto.due_date) : new Date(invoice.due_date);
     if (
       Number.isNaN(invoiceDate.getTime()) ||
-      Number.isNaN(dueDate.getTime()) ||
-      dueDate.toISOString().slice(0, 10) <= invoiceDate.toISOString().slice(0, 10)
+      Number.isNaN(dueDate.getTime())
     ) {
+      throw new BadRequestException('Due Date must be later than Invoice Date.');
+    }
+    const supplyDate = dto.supply_date ? new Date(dto.supply_date) : invoice.supply_date || invoiceDate;
+    this.validateDateWithinFinancialYear(invoiceDate, 'Invoice Date', activeFy);
+    this.validateDateWithinFinancialYear(dueDate, 'Due Date', activeFy);
+    this.validateDateWithinFinancialYear(supplyDate, 'Supply Date', activeFy);
+    if (this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)) {
       throw new BadRequestException('Due Date must be later than Invoice Date.');
     }
 
@@ -944,7 +989,8 @@ export class InvoicesService {
     invoice.customer_id = customer.id;
     invoice.invoice_date = invoiceDate;
     invoice.due_date = dueDate;
-    invoice.supply_date = dto.supply_date ? new Date(dto.supply_date) : invoice.supply_date;
+    invoice.supply_date = supplyDate;
+    invoice.financial_year_id = activeFy.id;
     invoice.place_of_supply = placeOfSupply;
     invoice.is_reverse_charge = normalizedDto.is_reverse_charge;
     invoice.subtotal = calculated.subtotal;
@@ -1008,7 +1054,7 @@ export class InvoicesService {
   }
 
   /**
-   * Post Invoice -> Assign official unique statutory financial-year number (DZT/INV/2026-27/0001)
+   * Post Invoice -> Assign official unique statutory financial-year number
    * and post balanced double-entry Journal Entry into ledger.
    */
   async postInvoice(id: string, userId: string): Promise<Invoice> {
@@ -1020,10 +1066,13 @@ export class InvoicesService {
       throw new BadRequestException('Only DRAFT invoices can be posted');
     }
 
-    const activeFy = await this.companyService.getActiveFinancialYear();
-    const fyName = activeFy ? activeFy.name : '2026-27';
-
     return this.dataSource.transaction(async (manager) => {
+      const activeFy = await manager.findOne(FinancialYear, {
+        where: { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!activeFy) throw new BadRequestException('No active financial year found');
+
       const lockedInvoice = await manager.findOne(Invoice, {
         where: { id },
         relations: ['customer'],
@@ -1040,14 +1089,23 @@ export class InvoicesService {
       }
       invoice = lockedInvoice;
 
-      // 1. Generate sequential official invoice number e.g. DZT/INV/2026-27/0001
+      this.validateDateWithinFinancialYear(invoice.invoice_date, 'Invoice Date', activeFy);
+      this.validateDateWithinFinancialYear(invoice.due_date, 'Due Date', activeFy);
+      this.validateDateWithinFinancialYear(
+        invoice.supply_date || invoice.invoice_date,
+        'Supply Date',
+        activeFy,
+      );
+
+      // 1. Generate a sequence while holding the active FY row lock.
       const count = await manager
         .createQueryBuilder(Invoice, 'inv')
         .where('inv.status != :status', { status: InvoiceStatus.DRAFT })
-        .andWhere('inv.financial_year_id = :fyId', { fyId: invoice.financial_year_id })
+        .andWhere('inv.financial_year_id = :fyId', { fyId: activeFy.id })
         .getCount();
 
-      const statutoryNumber = `DZT/INV/${fyName}/${String(count + 1).padStart(4, '0')}`;
+      const statutoryNumber = `DZT/INV/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
+      invoice.financial_year_id = activeFy.id;
 
       // 2. Fetch Control Accounts
       const arAccount = await this.accountingService.getAccountByCode('1100'); // Accounts Receivable
