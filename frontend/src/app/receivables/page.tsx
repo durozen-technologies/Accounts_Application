@@ -1302,6 +1302,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredInvoices.length}
                   itemLabel="invoices"
                   onPageChange={setInvoiceTablePage}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1415,6 +1416,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredReceipts.length}
                   itemLabel="receipts"
                   onPageChange={setReceiptTablePage}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1527,6 +1529,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredCustomerAgeing.length}
                   itemLabel="customers"
                   onPageChange={setAgeingTablePage}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>

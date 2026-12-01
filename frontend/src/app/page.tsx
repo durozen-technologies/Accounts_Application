@@ -257,6 +257,7 @@ export default function DashboardPage() {
     useState('This Financial Year');
 
   const appliedSummaryRangeRef = useRef<DateRange>(INITIAL_FY_RANGE);
+  const summaryRequestIdRef = useRef(0);
 
   useEffect(() => {
     appliedSummaryRangeRef.current = appliedSummaryRange;
@@ -339,6 +340,8 @@ export default function DashboardPage() {
     (range = appliedSummaryRangeRef.current) => {
       if (!selectedFinancialYear) return;
 
+      const requestId = ++summaryRequestIdRef.current;
+
       return fetchSection<DashboardSummary>(
         'summary',
         () =>
@@ -350,6 +353,8 @@ export default function DashboardPage() {
             },
           }),
         (data) => {
+          if (requestId !== summaryRequestIdRef.current) return;
+
           setSummary({
             ...initialSummary,
             ...(data || {}),
@@ -521,24 +526,7 @@ export default function DashboardPage() {
     setCustomEndDate(fyRange.endDate);
     setCustomRangeError(null);
 
-    void fetchSection<DashboardSummary>(
-      'summary',
-      () =>
-        api.get('/dashboard/summary', {
-          params: {
-            financialYearId: selectedFinancialYear.id,
-            startDate: fyRange.startDate,
-            endDate: fyRange.endDate,
-          },
-        }),
-      (data) => {
-        setSummary({
-          ...initialSummary,
-          ...(data || {}),
-        });
-      },
-    );
-
+    void loadSummary(fyRange);
     void loadRecentTransactions();
     void loadReceivablesAgeing();
     void loadPayablesAgeing();
@@ -547,7 +535,7 @@ export default function DashboardPage() {
     isAuthLoading,
     user,
     selectedFinancialYear,
-    fetchSection,
+    loadSummary,
     loadRecentTransactions,
     loadReceivablesAgeing,
     loadPayablesAgeing,
@@ -679,6 +667,8 @@ export default function DashboardPage() {
                     id="dashboard-financial-year"
                     value={selectedFinancialYear?.id || ''}
                     onChange={(event) => {
+                      summaryRequestIdRef.current += 1;
+                      setSummary(initialSummary);
                       selectFinancialYear(event.target.value);
                     }}
                     disabled={
