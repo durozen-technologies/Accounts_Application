@@ -54,6 +54,18 @@ interface AuditResponse {
   pagination: Pagination;
 }
 
+const getNewValue = (record: AuditRecord, key: string): string | null => {
+  const value = record.new_values?.[key];
+
+  if (value === null || value === undefined || value === '') {
+    return null;
+  }
+
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+    ? String(value)
+    : null;
+};
+
 const initialPagination: Pagination = {
   total: 0,
   page: 1,
@@ -63,7 +75,7 @@ const initialPagination: Pagination = {
 
 export default function AuditPage() {
   const router = useRouter();
-  const { user, isLoading: authLoading, checkAuth } = useAuthStore();
+  const { user, isLoading: authLoading } = useAuthStore();
 
   const [records, setRecords] = useState<AuditRecord[]>([]);
   const [pagination, setPagination] = useState(initialPagination);
@@ -80,12 +92,6 @@ export default function AuditPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    if (!authLoading && !user) {
-      void checkAuth();
-    }
-  }, [authLoading, user, checkAuth]);
 
   useEffect(() => {
     if (!authLoading && user && user.role !== 'CEO') {
@@ -142,6 +148,8 @@ export default function AuditPage() {
         record.ip_address,
         record.user?.name,
         record.user?.email,
+        getNewValue(record, 'email'),
+        getNewValue(record, 'reason'),
       ]
         .filter(Boolean)
         .some((value) => String(value).toLowerCase().includes(term)),
@@ -470,7 +478,15 @@ export default function AuditPage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredRecords.map((record) => (
+                    filteredRecords.map((record) => {
+                      const failedLoginEmail = record.action === 'LOGIN_FAILED'
+                        ? getNewValue(record, 'email')
+                        : null;
+                      const failedLoginReason = record.action === 'LOGIN_FAILED'
+                        ? getNewValue(record, 'reason')
+                        : null;
+
+                      return (
                       <tr key={record.id} className="transition hover:bg-[#fafbfd]">
                         <td className="whitespace-nowrap px-4 py-3 text-[10px] font-medium text-[#526078]">
                           {formatDate(record.created_at)}
@@ -481,8 +497,13 @@ export default function AuditPage() {
                             {record.user?.name || 'Unknown User'}
                           </p>
                           <p className="mt-0.5 text-[10px] text-[#8993a5]">
-                            {record.user?.email || 'No user account'}
+                            {failedLoginEmail || record.user?.email || 'No user account'}
                           </p>
+                          {failedLoginReason && (
+                            <p className="mt-1 text-[9px] font-semibold text-red-600">
+                              {failedLoginReason}
+                            </p>
+                          )}
                         </td>
 
                         <td className="px-4 py-3">
@@ -515,7 +536,8 @@ export default function AuditPage() {
                           </button>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -586,6 +608,38 @@ export default function AuditPage() {
             </div>
 
             <div className="space-y-4 p-5">
+              {selectedRecord.action === 'LOGIN_FAILED' && (
+                <section className="rounded-lg border border-red-100 bg-red-50 p-4">
+                  <h4 className="text-xs font-bold text-red-800">Failed Login Details</h4>
+                  <dl className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">Attempted Email</dt>
+                      <dd className="mt-1 text-xs font-semibold text-red-900">
+                        {getNewValue(selectedRecord, 'email') || 'Not recorded'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">Failure Reason</dt>
+                      <dd className="mt-1 text-xs font-semibold text-red-900">
+                        {getNewValue(selectedRecord, 'reason') || 'Not recorded'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">IP Address</dt>
+                      <dd className="mt-1 text-xs font-semibold text-red-900">
+                        {selectedRecord.ip_address || 'Not recorded'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">Date & Time</dt>
+                      <dd className="mt-1 text-xs font-semibold text-red-900">
+                        {formatDate(selectedRecord.created_at)}
+                      </dd>
+                    </div>
+                  </dl>
+                </section>
+              )}
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="rounded-lg bg-[#f8fafc] p-3">
                   <p className="text-[9px] font-bold uppercase text-[#8993a5]">Action</p>

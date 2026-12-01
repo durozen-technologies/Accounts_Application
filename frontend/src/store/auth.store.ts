@@ -13,6 +13,7 @@ export interface User {
 interface AuthState {
   user: User | null;
   isLoading: boolean;
+  isChecked: boolean;
 
   login: (
     email: string,
@@ -20,13 +21,16 @@ interface AuthState {
   ) => Promise<{ success: boolean; error?: string }>;
 
   logout: () => Promise<void>;
-  checkAuth: () => Promise<void>;
+  checkAuth: () => Promise<boolean>;
   setUser: (user: User | null) => void;
 }
+
+let authCheckRequest: Promise<boolean> | null = null;
 
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   isLoading: true,
+  isChecked: false,
 
   setUser: (user) => set({ user }),
 
@@ -45,6 +49,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({
         user,
         isLoading: false,
+        isChecked: true,
       });
 
       return { success: true };
@@ -52,6 +57,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({
         user: null,
         isLoading: false,
+        isChecked: true,
       });
 
       let message = 'Invalid email or password';
@@ -80,30 +86,33 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({
         user: null,
         isLoading: false,
+        isChecked: true,
       });
     }
   },
 
   // Verify existing session
   checkAuth: async () => {
-    set({ isLoading: true });
+    if (authCheckRequest) return authCheckRequest;
 
-    try {
-      const res = await api.get('/auth/me');
+    authCheckRequest = (async () => {
+      set({ isLoading: true });
+      try {
+        const res = await api.get('/auth/me');
+        const user: User = res.data.data.user;
+        set({ user, isLoading: false, isChecked: true });
+        return true;
+      } catch (error) {
+        if (!axios.isAxiosError(error) || error.response?.status !== 401) {
+          console.error('Authentication check failed:', error);
+        }
+        set({ user: null, isLoading: false, isChecked: true });
+        return false;
+      } finally {
+        authCheckRequest = null;
+      }
+    })();
 
-      const user: User = res.data.data.user;
-
-      set({
-        user,
-        isLoading: false,
-      });
-    } catch (error) {
-      console.error('Authentication check failed:', error);
-
-      set({
-        user: null,
-        isLoading: false,
-      });
-    }
+    return authCheckRequest;
   },
 }));

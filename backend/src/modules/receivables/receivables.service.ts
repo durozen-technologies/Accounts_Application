@@ -293,7 +293,7 @@ export class ReceivablesService {
         created_by_id: userId,
         idempotency_key: key ? `receipt-journal:${key}` : undefined,
         lines,
-      });
+      }, manager);
 
       savedPayment.journal_entry_id = journalEntry.id;
       await manager.save(savedPayment);
@@ -418,7 +418,7 @@ export class ReceivablesService {
         source_id: payment.id,
         financial_year_id: activeFy.id,
         created_by_id: userId,
-        lines: [
+          lines: [
           {
             account_id: advanceAccount.id,
             debit: totalAllocating,
@@ -430,7 +430,7 @@ export class ReceivablesService {
             credit: totalAllocating,
           },
         ],
-      });
+      }, manager);
     });
 
     await this.auditService.log({
@@ -546,7 +546,7 @@ export class ReceivablesService {
         financial_year_id: activeFy.id,
         created_by_id: userId,
         lines,
-      });
+      }, manager);
 
       payment.status = PaymentStatus.REVERSED;
       payment.remarks = payment.remarks

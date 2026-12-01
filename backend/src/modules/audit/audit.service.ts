@@ -4,6 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
   SelectQueryBuilder,
+  EntityManager,
 } from 'typeorm';
 
 import { AuditLog } from './entities/audit-log.entity';
@@ -100,6 +101,7 @@ export class AuditService {
   // Create an audit record.
   async log(
     data: CreateAuditLogInput,
+    transactionManager?: EntityManager,
   ): Promise<AuditLog> {
     const sanitizedData = {
       ...data,
@@ -110,10 +112,10 @@ export class AuditService {
       new_values: this.sanitizeValues(data.new_values),
     };
 
-    const entry =
-      this.auditRepository.create(sanitizedData);
+    const repository = transactionManager?.getRepository(AuditLog) ?? this.auditRepository;
+    const entry = repository.create(sanitizedData);
 
-    return this.auditRepository.save(entry);
+    return repository.save(entry);
   }
 
   // Return only safe user information.

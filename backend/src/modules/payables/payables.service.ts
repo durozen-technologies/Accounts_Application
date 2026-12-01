@@ -52,6 +52,49 @@ export class PayablesService {
     });
   }
 
+  async getVendorAdvanceBalances() {
+    const payments = await this.paymentRepository.find({
+      where: { status: PaymentStatus.POSTED },
+      relations: ['vendor', 'allocations'],
+      order: { payment_date: 'DESC' },
+    });
+
+    const byVendor = new Map<string, {
+      vendor_id: string;
+      vendor: VendorPayment['vendor'];
+      advance_balance: number;
+      payment_count: number;
+    }>();
+
+    for (const payment of payments) {
+      const allocated = (payment.allocations || []).reduce(
+        (sum, allocation) => sum + Number(allocation.allocated_amount || 0),
+        0,
+      );
+      const unallocated = Number(payment.amount || 0) - allocated;
+      if (unallocated <= 0) continue;
+
+      const current = byVendor.get(payment.vendor_id) || {
+        vendor_id: payment.vendor_id,
+        vendor: payment.vendor,
+        advance_balance: 0,
+        payment_count: 0,
+      };
+      current.advance_balance = Number((current.advance_balance + unallocated).toFixed(2));
+      current.payment_count += 1;
+      byVendor.set(payment.vendor_id, current);
+    }
+
+    const vendors = Array.from(byVendor.values());
+    return {
+      total_vendor_advances: Number(
+        vendors.reduce((sum, item) => sum + item.advance_balance, 0).toFixed(2),
+      ),
+      vendors_count: vendors.length,
+      vendors,
+    };
+  }
+
   async findById(id: string): Promise<VendorPayment> {
     const payment = await this.paymentRepository.findOne({
       where: { id },
@@ -75,7 +118,9 @@ export class PayablesService {
     if (!apAccount) throw new BadRequestException('Accounts Payable account (2000) not found');
 
     const totalAmount = Number(dto.amount);
-    if (totalAmount <= 0) throw new BadRequestException('Amount must be greater than zero');
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+      throw new BadRequestException('Amount must be greater than zero');
+    }
 
     const paymentId = await this.dataSource.transaction(async (manager) => {
       const count = await manager.count(VendorPayment);
@@ -102,6 +147,21 @@ export class PayablesService {
         const bill = await manager.findOne(VendorBill, { where: { id: alloc.bill_id } });
         if (bill) {
           const allocAmount = Number(alloc.allocated_amount);
+          if (bill.vendor_id !== dto.vendor_id) {
+            throw new BadRequestException(
+              'Payment allocation bill does not belong to the selected vendor',
+            );
+          }
+          if (!Number.isFinite(allocAmount) || allocAmount <= 0) {
+            throw new BadRequestException(
+              'Allocated amount must be greater than zero',
+            );
+          }
+          if (allocAmount > Number(bill.balance_due)) {
+            throw new BadRequestException(
+              'Allocated amount cannot exceed the bill balance due',
+            );
+          }
           const allocation = manager.create(VendorPaymentAllocation, {
             payment_id: savedPayment.id,
             bill_id: bill.id,
@@ -143,7 +203,7 @@ export class PayablesService {
             credit: totalAmount,
           },
         ],
-      });
+      }, manager);
 
       savedPayment.journal_entry_id = journalEntry.id;
       await manager.save(savedPayment);

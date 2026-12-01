@@ -46,26 +46,28 @@ async function askHiddenPassword(
       stdout.write('\n');
     };
 
-    const handleInput = (key: string) => {
-      if (key === '\u0003') {
-        cleanup();
-        reject(new Error('Operation cancelled.'));
-        return;
-      }
+    const handleInput = (chunk: string) => {
+      for (const key of chunk) {
+        if (key === '\u0003') {
+          cleanup();
+          reject(new Error('Operation cancelled.'));
+          return;
+        }
 
-      if (key === '\r' || key === '\n') {
-        cleanup();
-        resolve(password);
-        return;
-      }
+        if (key === '\r' || key === '\n') {
+          cleanup();
+          resolve(password);
+          return;
+        }
 
-      if (key === '\u007f' || key === '\b') {
-        password = password.slice(0, -1);
-        return;
-      }
+        if (key === '\u007f' || key === '\b') {
+          password = password.slice(0, -1);
+          continue;
+        }
 
-      if (key.length === 1 && key >= ' ') {
-        password += key;
+        if (key >= ' ') {
+          password += key;
+        }
       }
     };
 

@@ -10,8 +10,10 @@ import { AccountingService } from '../accounting/accounting.service';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
 import { AccountType } from '../../shared/enums/account-type.enum';
+import { BankStatementCsvMapping, CsvColumnSelector } from './dto/bank-statement-import.dto';
 
 type ParsedRow = { date: Date; description: string; reference: string | null; debit: number; credit: number; balance: number | null };
+type ParsedCsv = { headers: string[]; suggestedMapping: BankStatementCsvMapping; mapping: BankStatementCsvMapping; rows: ParsedRow[] };
 
 function dateOnly(value: Date | string): string {
   const date = new Date(value);
@@ -27,6 +29,133 @@ export class BankReconciliationService {
     private readonly dataSource: DataSource,
     private readonly accountingService: AccountingService,
   ) {}
+
+  private normalizeHeader(value: string): string {
+    return value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  private parseCsvCells(csv: string): { headers: string[]; rows: string[][] } {
+    if (typeof csv !== 'string' || Buffer.byteLength(csv, 'utf8') > 5 * 1024 * 1024) {
+      throw new BadRequestException('CSV file is required and must not exceed 5 MB');
+    }
+    const rows = csv.split(/\r?\n/).filter((row) => row.trim());
+    if (rows.length < 2) throw new BadRequestException('CSV must contain a header and at least one row');
+    const parse = (row: string) => {
+      const result: string[] = []; let value = ''; let quoted = false;
+      for (let i = 0; i < row.length; i += 1) {
+        const ch = row[i];
+        if (ch === '"' && row[i + 1] === '"') { value += '"'; i += 1; }
+        else if (ch === '"') quoted = !quoted;
+        else if (ch === ',' && !quoted) { result.push(value.trim()); value = ''; }
+        else value += ch;
+      }
+      result.push(value.trim()); return result;
+    };
+    return { headers: parse(rows[0]), rows: rows.slice(1).map(parse) };
+  }
+
+  private findSuggestedIndex(headers: string[], ...names: string[]): number | undefined {
+    const index = headers.map((header) => this.normalizeHeader(header)).findIndex((header) => names.includes(header));
+    return index >= 0 ? index : undefined;
+  }
+
+  private detectMapping(headers: string[]): BankStatementCsvMapping {
+    const debit = this.findSuggestedIndex(headers, 'debit', 'withdrawal', 'debitamount');
+    const credit = this.findSuggestedIndex(headers, 'credit', 'deposit', 'creditamount');
+    return {
+      date: this.findSuggestedIndex(headers, 'date', 'transactiondate') ?? -1,
+      description: this.findSuggestedIndex(headers, 'description', 'narration', 'particulars') ?? -1,
+      debit: debit ?? null,
+      credit: credit ?? null,
+      amount: this.findSuggestedIndex(headers, 'amount', 'transactionamount', 'amt') ?? null,
+      direction: this.findSuggestedIndex(headers, 'direction', 'debitcredit', 'drcr', 'transactiontype') ?? null,
+      balance: this.findSuggestedIndex(headers, 'balance', 'closingbalance') ?? null,
+      reference: this.findSuggestedIndex(headers, 'reference', 'referencenumber', 'refno', 'chequeno') ?? null,
+    };
+  }
+
+  private resolveColumn(headers: string[], selector: CsvColumnSelector, field: string): number {
+    if (typeof selector === 'number') {
+      if (!Number.isInteger(selector) || selector < 0 || selector >= headers.length) throw new BadRequestException(`Mapping column for ${field} is out of range`);
+      return selector;
+    }
+    const normalized = this.normalizeHeader(selector);
+    const matches = headers.map((header, index) => ({ header: this.normalizeHeader(header), index })).filter((item) => item.header === normalized);
+    if (matches.length === 0) throw new BadRequestException(`Mapping column for ${field} was not found`);
+    if (matches.length > 1) throw new BadRequestException(`Mapping column for ${field} is ambiguous`);
+    return matches[0].index;
+  }
+
+  private validateMapping(headers: string[], supplied?: BankStatementCsvMapping): BankStatementCsvMapping {
+    const source = supplied || this.detectMapping(headers);
+    const fields = ['date', 'description', 'debit', 'credit', 'amount', 'direction', 'balance', 'reference'] as const;
+    const resolved: Record<string, number | null> = {};
+    const used = new Map<number, string>();
+    for (const field of fields) {
+      const selector = source[field];
+      if (selector === undefined || selector === null) { resolved[field] = null; continue; }
+      const index = this.resolveColumn(headers, selector, field);
+      if (used.has(index)) throw new BadRequestException(`Mapping columns for ${used.get(index)} and ${field} must be different`);
+      used.set(index, field);
+      resolved[field] = index;
+    }
+    if (resolved.date === null || resolved.description === null) throw new BadRequestException('Mapping must include date and description columns');
+    const hasDebitCredit = resolved.debit !== null || resolved.credit !== null;
+    const hasAmountDirection = resolved.amount !== null || resolved.direction !== null;
+    if (hasDebitCredit && hasAmountDirection) throw new BadRequestException('Mapping must use either debit/credit or amount/direction columns, not both');
+    if (hasDebitCredit && (resolved.debit === null || resolved.credit === null)) throw new BadRequestException('Mapping must include both debit and credit columns');
+    if (hasAmountDirection && (resolved.amount === null || resolved.direction === null)) throw new BadRequestException('Mapping must include both amount and direction columns');
+    if (!hasDebitCredit && !hasAmountDirection) throw new BadRequestException('Mapping must include debit and credit or amount and direction columns');
+    return resolved as unknown as BankStatementCsvMapping;
+  }
+
+  private parseMappedMoney(value: string | undefined, rowNumber: number, field: string, required: boolean): number {
+    if (value === undefined) throw new BadRequestException(`Invalid bank statement row ${rowNumber}: missing ${field}`);
+    const cleaned = value.replace(/[₹â‚¹,\s]/g, '');
+    if (!cleaned && !required) return 0;
+    const number = Number(cleaned);
+    if (!Number.isFinite(number)) throw new BadRequestException(`Invalid bank statement row ${rowNumber}: invalid ${field}`);
+    return number;
+  }
+
+  private parseDirection(value: string | undefined, rowNumber: number): 'DEBIT' | 'CREDIT' {
+    const normalized = value?.trim().toLowerCase().replace(/[\s_-]/g, '');
+    if (['debit', 'dr', 'withdrawal', 'out'].includes(normalized || '')) return 'DEBIT';
+    if (['credit', 'cr', 'deposit', 'in'].includes(normalized || '')) return 'CREDIT';
+    throw new BadRequestException(`Invalid bank statement row ${rowNumber}: direction must be Debit, Credit, Dr, or Cr`);
+  }
+
+  private parseCsvDocument(csv: string, suppliedMapping?: BankStatementCsvMapping): ParsedCsv {
+    const cells = this.parseCsvCells(csv);
+    const suggestedMapping = this.detectMapping(cells.headers);
+    const mapping = this.validateMapping(cells.headers, suppliedMapping);
+    const rows = cells.rows.map((row, offset) => {
+      const rowNumber = offset + 2;
+      const cell = (field: keyof BankStatementCsvMapping) => {
+        const index = mapping[field] as number | null | undefined;
+        return index === null || index === undefined ? undefined : row[index];
+      };
+      const date = new Date(cell('date') || '');
+      const description = cell('description')?.trim();
+      let debit = 0;
+      let credit = 0;
+      if (mapping.amount !== null && mapping.direction !== null) {
+        const amount = this.parseMappedMoney(cell('amount'), rowNumber, 'amount', true);
+        if (amount <= 0) throw new BadRequestException(`Invalid bank statement row ${rowNumber}: amount must be greater than zero`);
+        if (this.parseDirection(cell('direction'), rowNumber) === 'DEBIT') debit = amount;
+        else credit = amount;
+      } else {
+        debit = this.parseMappedMoney(cell('debit'), rowNumber, 'debit', false);
+        credit = this.parseMappedMoney(cell('credit'), rowNumber, 'credit', false);
+      }
+      const balanceValue = cell('balance');
+      const balance = balanceValue === undefined || !balanceValue.trim() ? null : this.parseMappedMoney(balanceValue, rowNumber, 'balance', true);
+      const reference = cell('reference')?.trim() || null;
+      if (!description || Number.isNaN(date.getTime()) || debit < 0 || credit < 0 || (debit > 0 && credit > 0) || (debit === 0 && credit === 0)) throw new BadRequestException(`Invalid bank statement row ${rowNumber}`);
+      return { date, description, reference, debit, credit, balance };
+    });
+    return { headers: cells.headers, suggestedMapping, mapping, rows };
+  }
 
   private parseCsv(csv: string): ParsedRow[] {
     if (typeof csv !== 'string' || Buffer.byteLength(csv, 'utf8') > 5 * 1024 * 1024) {
@@ -69,23 +198,29 @@ export class BankReconciliationService {
     });
   }
 
-  async previewCsv(csv: string) {
-    return this.parseCsv(csv).map((row) => ({
-      date: row.date.toISOString().slice(0, 10),
-      description: row.description,
-      reference: row.reference,
-      debit: row.debit,
-      credit: row.credit,
-      balance: row.balance,
-    }));
+  async previewCsv(csv: string, mapping?: BankStatementCsvMapping) {
+    const document = this.parseCsvDocument(csv, mapping);
+    return {
+      headers: document.headers,
+      suggested_mapping: document.suggestedMapping,
+      mapping: document.mapping,
+      rows: document.rows.map((row) => ({
+        date: row.date.toISOString().slice(0, 10),
+        description: row.description,
+        reference: row.reference,
+        debit: row.debit,
+        credit: row.credit,
+        balance: row.balance,
+      })),
+    };
   }
 
-  async importCsv(bankAccountId: string, csv: string, userId: string, openingBalance: number, closingBalance: number) {
+  async importCsv(bankAccountId: string, csv: string, userId: string, openingBalance: number, closingBalance: number, mapping?: BankStatementCsvMapping) {
     const account = await this.accounts.findOne({ where: { id: bankAccountId, is_active: true } });
     if (!account) throw new NotFoundException('Active bank account not found');
     if (account.account_type === CashBankAccountType.CASH || account.account_type === CashBankAccountType.PETTY_CASH) throw new BadRequestException('Bank statements can only be imported for bank accounts');
     if (!Number.isFinite(openingBalance) || !Number.isFinite(closingBalance)) throw new BadRequestException('Statement balances are required');
-    const parsed = this.parseCsv(csv);
+    const parsed = this.parseCsvDocument(csv, mapping).rows;
     const expectedClosing = Number((openingBalance + parsed.reduce((sum, row) => sum + row.credit - row.debit, 0)).toFixed(2));
     if (expectedClosing !== Number(closingBalance.toFixed(2))) {
       throw new BadRequestException(`Statement balance does not reconcile; expected closing balance is ${expectedClosing.toFixed(2)}`);
@@ -94,7 +229,14 @@ export class BankReconciliationService {
       const statement = manager.create(BankStatement, { bank_account_id: bankAccountId, period_start: parsed[0].date, period_end: parsed[parsed.length - 1].date, opening_balance: openingBalance, closing_balance: closingBalance, imported_by_id: userId, status: BankStatementStatus.IMPORTED });
       await manager.save(statement);
       const entities = parsed.map((row) => manager.create(BankStatementLine, { statement_id: statement.id, transaction_date: row.date, description: row.description, reference_number: row.reference, debit: row.debit, credit: row.credit, balance: row.balance, source_hash: createHash('sha256').update([bankAccountId, row.date.toISOString().slice(0, 10), row.description, row.reference ?? '', row.debit, row.credit, row.balance ?? ''].join('|')).digest('hex'), status: BankStatementLineStatus.UNMATCHED }));
-      try { await manager.save(entities); } catch { throw new ConflictException('A statement line from this import already exists'); }
+      try {
+        await manager.save(entities);
+      } catch (error) {
+        if (error instanceof QueryFailedError && (error as any).driverError?.code === '23505') {
+          throw new ConflictException('A statement line from this import already exists');
+        }
+        throw error;
+      }
       return this.getStatement(statement.id, manager);
     });
   }
@@ -117,7 +259,6 @@ export class BankReconciliationService {
         .createQueryBuilder('line')
         .innerJoinAndSelect('line.journal_entry', 'entry')
         .where('line.id = :id', { id: journalLineId })
-        .andWhere('entry.reversal_of_id IS NULL')
         .getOne();
       if (!journalLine || journalLine.journal_entry?.status !== JournalStatus.POSTED) throw new BadRequestException('Only a posted journal line can be matched');
       const statement = await manager.getRepository(BankStatement)
@@ -159,7 +300,6 @@ export class BankReconciliationService {
       .innerJoin(CashBankAccount, 'bank_account', 'bank_account.id = statement.bank_account_id')
       .where('line.account_id = bank_account.ledger_account_id')
       .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
-      .andWhere('entry.reversal_of_id IS NULL')
       .andWhere('entry.posting_date = statement_line.transaction_date')
       .andWhere(line.debit > 0 ? 'line.credit = :amount' : 'line.debit = :amount', { amount })
       .andWhere('NOT EXISTS (SELECT 1 FROM bank_statement_lines used WHERE used.matched_journal_line_id = line.id)')
@@ -255,7 +395,6 @@ export class BankReconciliationService {
           .leftJoin('line.journal_entry', 'entry')
           .where('line.id IN (:...ids)', { ids: ledgerLineIds })
           .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
-          .andWhere('entry.reversal_of_id IS NULL')
           .select('line.id', 'id')
           .getRawMany();
         postedLines.forEach((row: { id: string }) => postedJournalLineIds.add(row.id));

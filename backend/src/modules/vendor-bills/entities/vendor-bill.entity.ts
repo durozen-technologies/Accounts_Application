@@ -42,6 +42,15 @@ export class VendorBill extends BaseEntity {
   igst_amount: number;
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  cess_amount: number;
+
+  @Column({ type: 'boolean', default: false })
+  is_reverse_charge: boolean;
+
+  @Column({ type: 'text', nullable: true })
+  notes: string | null;
+
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
   total_amount: number;
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })

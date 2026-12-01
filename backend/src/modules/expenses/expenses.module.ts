@@ -1,21 +1,43 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+
 import { Expense } from './entities/expense.entity';
 import { ExpenseCategory } from './entities/expense-category.entity';
+import { ExpensePayment } from './entities/expense-payment.entity';
+import { FixedAsset } from './entities/fixed-asset.entity';
+
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
+
 import { ExpensesService } from './expenses.service';
+import { EmployeeReimbursementService } from './employee-reimbursement.service';
+import { RecurringExpenseService } from './recurring-expense.service';
 import { ExpensesController } from './expenses.controller';
+
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Expense, ExpenseCategory, CashBankAccount]),
+    TypeOrmModule.forFeature([
+      Expense,
+      ExpenseCategory,
+      ExpensePayment,
+      FixedAsset,
+      CashBankAccount,
+    ]),
     AccountingModule,
     CompanyModule,
   ],
   controllers: [ExpensesController],
-  providers: [ExpensesService],
-  exports: [ExpensesService],
+  providers: [
+    ExpensesService,
+    EmployeeReimbursementService,
+    RecurringExpenseService,
+  ],
+  exports: [
+    ExpensesService,
+    EmployeeReimbursementService,
+    RecurringExpenseService,
+  ],
 })
 export class ExpensesModule {}

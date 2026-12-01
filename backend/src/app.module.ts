@@ -5,6 +5,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 
 // CSRF security guard
 import { CsrfGuard } from './shared/guards/csrf.guard';
@@ -13,12 +14,14 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
 import { UsersModule } from './modules/users/users.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { CompanyModule } from './modules/company/company.module';
+import { FinancialYearsModule } from './modules/financial-years/financial-years.module';
 import { CustomersModule } from './modules/customers/customers.module';
 import { VendorsModule } from './modules/vendors/vendors.module';
 import { AccountingModule } from './modules/accounting/accounting.module';
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { VendorBillsModule } from './modules/vendor-bills/vendor-bills.module';
+import { VendorDebitNotesModule } from './modules/vendor-debit-notes/vendor-debit-notes.module';
 import { PayablesModule } from './modules/payables/payables.module';
 import { ExpensesModule } from './modules/expenses/expenses.module';
 import { EmployeesModule } from './modules/employees/employees.module';
@@ -38,6 +41,9 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
       isGlobal: true,
       envFilePath: '.env',
     }),
+
+    // Financial Year scheduler
+    ScheduleModule.forRoot(),
 
     // API rate limiting
     ThrottlerModule.forRoot([
@@ -95,12 +101,14 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
     UsersModule,
     AuthModule,
     CompanyModule,
+    FinancialYearsModule,
     CustomersModule,
     VendorsModule,
     AccountingModule,
     InvoicesModule,
     ReceivablesModule,
     VendorBillsModule,
+    VendorDebitNotesModule,
     PayablesModule,
     ExpensesModule,
     EmployeesModule,

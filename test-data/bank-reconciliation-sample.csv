@@ -1,0 +1,6 @@
+Date,Description,Reference,Debit,Credit,Balance
+2026-04-01,TEST customer deposit,TEST-DEP-001,0,25000,125000
+2026-04-03,TEST vendor payment,TEST-PAY-001,5000,0,120000
+2026-04-05,TEST customer receipt,TEST-REC-001,0,12000,132000
+2026-04-08,TEST bank charge,TEST-CHG-001,1500,0,130500
+2026-04-10,TEST internal transfer,TEST-TRF-001,0,3000,133500

@@ -13,6 +13,8 @@ import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { TaxRate } from '../gst/entities/tax-rate.entity';
+import { TaxType } from '../../shared/enums/tax-type.enum';
 
 @Injectable()
 export class VendorBillsService {
@@ -26,7 +28,15 @@ export class VendorBillsService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+    @InjectRepository(TaxRate)
+    private readonly taxRateRepository: Repository<TaxRate>,
   ) {}
+
+  private async effectiveRate(type: TaxType, date: string | Date, hsnSac?: string): Promise<number | null> {
+    const when = new Date(date);
+    const rates = await this.taxRateRepository.find({ where: { tax_type: type, is_active: true }, order: { effective_from: 'DESC' } });
+    return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac))?.rate ?? null;
+  }
 
   async findAll(): Promise<VendorBill[]> {
     return this.billRepository.find({
@@ -69,6 +79,7 @@ export class VendorBillsService {
     let totalCgst = 0;
     let totalSgst = 0;
     let totalIgst = 0;
+    let totalCess = 0;
     let billTotal = 0;
 
     const companySettings = await this.companyService.getSettings();
@@ -77,15 +88,25 @@ export class VendorBillsService {
     const defaultExpenseAccount = await this.accountingService.getAccountByCode('5100');
     const itemsToSave: Partial<VendorBillItem>[] = [];
 
+    const isReverseCharge = !!dto.is_reverse_charge;
+    if (isReverseCharge) {
+      throw new BadRequestException('Reverse-charge vendor bills require approved RCM ledger mappings before posting');
+    }
     for (const itm of dto.items || []) {
       const qty = Number(itm.quantity) || 1;
       const rate = Number(itm.unit_price) || 0;
       const lineTaxable = qty * rate;
-      const taxRate = Number(itm.tax_rate) || 18;
+      const effectiveTaxRate = isInterState
+        ? await this.effectiveRate(TaxType.IGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code)
+        : ((await this.effectiveRate(TaxType.CGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code) || 0) + (await this.effectiveRate(TaxType.SGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code) || 0));
+      const taxRate = itm.tax_rate !== undefined && itm.tax_rate !== null ? Number(itm.tax_rate) : (effectiveTaxRate ?? 18);
+      const effectiveCessRate = await this.effectiveRate(TaxType.CESS, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code);
+      const cessRate = itm.cess_rate !== undefined && itm.cess_rate !== null ? Number(itm.cess_rate) : (effectiveCessRate ?? 0);
 
       let cgst = 0;
       let sgst = 0;
       let igst = 0;
+      let cess = 0;
 
       if (isInterState) {
         igst = Number(((lineTaxable * taxRate) / 100).toFixed(2));
@@ -94,14 +115,17 @@ export class VendorBillsService {
         cgst = Number(((lineTaxable * half) / 100).toFixed(2));
         sgst = Number(((lineTaxable * half) / 100).toFixed(2));
       }
+      if (cessRate < 0) throw new BadRequestException('Cess rate cannot be negative');
+      cess = Number(((lineTaxable * cessRate) / 100).toFixed(2));
 
-      const lineTotal = lineTaxable + cgst + sgst + igst;
+      const lineTotal = lineTaxable + (isReverseCharge ? 0 : cgst + sgst + igst + cess);
 
       subtotal += lineTaxable;
       totalTaxable += lineTaxable;
       totalCgst += cgst;
       totalSgst += sgst;
       totalIgst += igst;
+      totalCess += cess;
       billTotal += lineTotal;
 
       itemsToSave.push({
@@ -116,6 +140,8 @@ export class VendorBillsService {
         cgst_amount: cgst,
         sgst_amount: sgst,
         igst_amount: igst,
+        cess_rate: cessRate,
+        cess_amount: cess,
         total_amount: lineTotal,
       });
     }
@@ -132,6 +158,8 @@ export class VendorBillsService {
         cgst_amount: Number(totalCgst.toFixed(2)),
         sgst_amount: Number(totalSgst.toFixed(2)),
         igst_amount: Number(totalIgst.toFixed(2)),
+        cess_amount: Number(totalCess.toFixed(2)),
+        is_reverse_charge: isReverseCharge,
         total_amount: Number(billTotal.toFixed(2)),
         amount_paid: 0,
         balance_due: Number(billTotal.toFixed(2)),
@@ -194,7 +222,7 @@ export class VendorBillsService {
         financial_year_id: activeFy.id,
         created_by_id: userId,
         lines,
-      });
+      }, manager);
 
       savedBill.journal_entry_id = journalEntry.id;
       await manager.save(savedBill);

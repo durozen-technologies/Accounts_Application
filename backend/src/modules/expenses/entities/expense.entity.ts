@@ -9,6 +9,15 @@ import { CashBankAccount } from '../../cash-bank/entities/cash-bank-account.enti
 import { JournalEntry } from '../../accounting/entities/journal-entry.entity';
 import { FinancialYear } from '../../company/entities/financial-year.entity';
 import { User } from '../../users/entities/user.entity';
+import { Employee } from '../../employees/entities/employee.entity';
+
+export enum RecurringFrequency {
+  DAILY = 'DAILY',
+  WEEKLY = 'WEEKLY',
+  MONTHLY = 'MONTHLY',
+  QUARTERLY = 'QUARTERLY',
+  YEARLY = 'YEARLY',
+}
 
 @Entity('expenses')
 export class Expense extends BaseEntity {
@@ -20,6 +29,9 @@ export class Expense extends BaseEntity {
 
   @Column({ type: 'uuid', nullable: true })
   vendor_id: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  employee_id: string | null;
 
   @Column({ type: 'text' })
   description: string;
@@ -52,6 +64,9 @@ export class Expense extends BaseEntity {
   bill_number: string;
 
   @Column({ type: 'text', nullable: true })
+  attachment_path: string | null;
+
+  @Column({ type: 'text', nullable: true })
   remarks: string;
 
   @Column({ type: 'enum', enum: ExpenseType, default: ExpenseType.CASH_BANK })
@@ -59,6 +74,21 @@ export class Expense extends BaseEntity {
 
   @Column({ type: 'enum', enum: ExpenseStatus, default: ExpenseStatus.DRAFT })
   status: ExpenseStatus;
+
+  @Column({ type: 'enum', enum: RecurringFrequency, nullable: true })
+  recurring_frequency: RecurringFrequency | null;
+
+  @Column({ type: 'date', nullable: true })
+  next_recurring_date: Date | null;
+
+  @Column({ type: 'date', nullable: true })
+  recurring_end_date: Date | null;
+
+  @Column({ type: 'boolean', default: false })
+  is_fixed_asset: boolean;
+
+  @Column({ type: 'uuid', nullable: true })
+  fixed_asset_account_id: string | null;
 
   @Column({ type: 'uuid', nullable: true })
   journal_entry_id: string | null;
@@ -76,6 +106,10 @@ export class Expense extends BaseEntity {
   @ManyToOne(() => Vendor, { nullable: true })
   @JoinColumn({ name: 'vendor_id' })
   vendor: Vendor | null;
+
+  @ManyToOne(() => Employee, { nullable: true })
+  @JoinColumn({ name: 'employee_id' })
+  employee: Employee | null;
 
   @ManyToOne(() => CashBankAccount, { nullable: true })
   @JoinColumn({ name: 'payment_account_id' })

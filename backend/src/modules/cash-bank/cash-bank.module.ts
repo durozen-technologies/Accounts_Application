@@ -6,15 +6,19 @@ import { CashBankService } from './cash-bank.service';
 import { CashBankController } from './cash-bank.controller';
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
+import { BankStatement } from './entities/bank-statement.entity';
+import { BankStatementLine } from './entities/bank-statement-line.entity';
+import { BankReconciliationService } from './bank-reconciliation.service';
+import { BankReconciliationController } from './bank-reconciliation.controller';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([CashBankAccount, AccountTransaction]),
+    TypeOrmModule.forFeature([CashBankAccount, AccountTransaction, BankStatement, BankStatementLine]),
     AccountingModule,
     CompanyModule,
   ],
-  controllers: [CashBankController],
-  providers: [CashBankService],
+  controllers: [CashBankController, BankReconciliationController],
+  providers: [CashBankService, BankReconciliationService],
   exports: [CashBankService],
 })
 export class CashBankModule {}

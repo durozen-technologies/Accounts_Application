@@ -1,13 +1,45 @@
-import { Controller, Get, Post, Param, Body, UseGuards } from '@nestjs/common';
+﻿
+import {
+  Controller,
+  Get,
+  Post,
+  Patch,
+  Delete,
+  Param,
+  Body,
+  Headers,
+  UseGuards,
+} from '@nestjs/common';
+
 import { ExpensesService } from './expenses.service';
+import { EmployeeReimbursementService } from './employee-reimbursement.service';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
+import { CreateExpenseDto } from './dto/create-expense.dto';
+import { UpdateExpenseDto } from './dto/update-expense.dto';
+import { CreateExpenseCategoryDto } from './dto/create-expense-category.dto';
+import { CreateExpensePaymentDto } from './dto/create-expense-payment.dto';
+
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('expenses')
 export class ExpensesController {
-  constructor(private readonly expensesService: ExpensesService) {}
+  constructor(
+    private readonly expensesService: ExpensesService,
+    private readonly reimbursementService: EmployeeReimbursementService,
+  ) {}
+
+  @Get('fixed-assets')
+  findFixedAssets() {
+    return this.expensesService.findFixedAssets();
+  }
+
+  @Get('fixed-assets/:assetId')
+  findFixedAsset(@Param('assetId') assetId: string) {
+    return this.expensesService.findFixedAssetById(assetId);
+  }
 
   @Get('categories')
   getCategories() {
@@ -15,8 +47,8 @@ export class ExpensesController {
   }
 
   @Post('categories')
-  createCategory(@Body() data: any) {
-    return this.expensesService.createCategory(data);
+  createCategory(@Body() dto: CreateExpenseCategoryDto) {
+    return this.expensesService.createCategory(dto);
   }
 
   @Get()
@@ -25,8 +57,91 @@ export class ExpensesController {
   }
 
   @Post()
-  create(@Body() dto: any, @CurrentUser() user: any) {
+  create(@Body() dto: CreateExpenseDto, @CurrentUser() user: any) {
     return this.expensesService.createExpense(dto, user.id);
+  }
+
+  @Post(':id/payments')
+  recordPayment(
+    @Param('id') id: string,
+    @Body() dto: CreateExpensePaymentDto,
+    @CurrentUser() user: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    return this.expensesService.settleCreditExpense(
+      id,
+      dto,
+      user.id,
+      idempotencyKey,
+    );
+  }
+
+  @Post(':id/reimbursement-payments')
+  recordReimbursementPayment(
+    @Param('id') id: string,
+    @Body() dto: CreateExpensePaymentDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.reimbursementService.recordPayment(id, dto, user.id);
+  }
+
+  @Post(':id/reimbursement-payments/:paymentId/reverse')
+  reverseReimbursementPayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body('reason') reason: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.reimbursementService.reversePayment(
+      id,
+      paymentId,
+      reason || '',
+      user.id,
+    );
+  }
+
+  @Get(':id/payments')
+  getPaymentHistory(@Param('id') id: string) {
+    return this.expensesService.getExpensePaymentHistory(id);
+  }
+
+  @Post(':id/payments/:paymentId/reverse')
+  reversePayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body('reason') reason: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.expensesService.reverseExpensePayment(
+      id,
+      paymentId,
+      reason || '',
+      user.id,
+    );
+  }
+
+  @Patch(':id')
+  update(@Param('id') id: string, @Body() dto: UpdateExpenseDto) {
+    return this.expensesService.updateDraft(id, dto);
+  }
+
+  @Post(':id/post')
+  post(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.expensesService.postExpense(id, user.id);
+  }
+
+  @Post(':id/reverse')
+  reverse(
+    @Param('id') id: string,
+    @Body('reason') reason: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.expensesService.reverseExpense(id, reason || '', user.id);
+  }
+
+  @Delete(':id')
+  deleteDraft(@Param('id') id: string) {
+    return this.expensesService.deleteDraft(id);
   }
 
   @Get(':id')

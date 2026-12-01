@@ -70,7 +70,6 @@ export default function DashboardPage() {
 
   const user = useAuthStore((state) => state.user);
   const isAuthLoading = useAuthStore((state) => state.isLoading);
-  const checkAuth = useAuthStore((state) => state.checkAuth);
 
   const [loading, setLoading] = useState(true);
 
@@ -120,11 +119,6 @@ export default function DashboardPage() {
       setLoading(false);
     }
   }, []);
-
-  // Check authentication when the page opens or refreshes
-  useEffect(() => {
-    void checkAuth();
-  }, [checkAuth]);
 
   // Redirect users according to their role
   useEffect(() => {

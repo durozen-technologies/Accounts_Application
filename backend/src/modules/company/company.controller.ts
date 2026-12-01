@@ -7,6 +7,7 @@ import {
   Body,
   UseGuards,
   Req,
+  Param,
 } from '@nestjs/common';
 
 import { CompanyService } from './company.service';
@@ -65,5 +66,17 @@ export class CompanyController {
       req.user.id,
       req.ip,
     );
+  }
+
+  @Post('financial-years/:id/close')
+  @Roles(Role.CEO)
+  closeFinancialYear(@Param('id') id: string, @Req() req: any) {
+    return this.companyService.closeFinancialYear(id, req.user.id, req.ip);
+  }
+
+  @Post('financial-years/:id/reopen')
+  @Roles(Role.CEO)
+  reopenFinancialYear(@Param('id') id: string, @Req() req: any) {
+    return this.companyService.reopenFinancialYear(id, req.user.id, req.ip);
   }
 }

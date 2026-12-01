@@ -36,6 +36,7 @@ export class AccountingController {
   }
 
   @Post('journals')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   postJournal(@Body() dto: PostJournalDto, @CurrentUser() user: any) {
     return this.accountingService.postJournalEntry({
       ...dto,
@@ -43,14 +44,25 @@ export class AccountingController {
     });
   }
 
+  @Post('opening-balances')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  postOpeningBalance(@Body() dto: Omit<PostJournalDto, 'source_type' | 'created_by_id'>, @CurrentUser() user: any) {
+    return this.accountingService.postOpeningBalance({ ...dto, created_by_id: user.id });
+  }
+
   @Post('journals/:id/reverse')
   @Roles(Role.CEO)
   reverseJournal(
     @Param('id') id: string,
-    @Body('reason') reason: string,
+    @Body() body: { reason?: string; posting_date?: string },
     @CurrentUser() user: any,
   ) {
-    return this.accountingService.reverseJournalEntry(id, user.id, reason || 'Manual reversal');
+    return this.accountingService.reverseJournalEntry(
+      id,
+      user.id,
+      body?.reason || 'Manual reversal',
+      body?.posting_date,
+    );
   }
 
   @Get('ledger/:accountId')

@@ -10,10 +10,11 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { ReceivablesModule } from '../receivables/receivables.module';
+import { TaxRate } from '../gst/entities/tax-rate.entity';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Invoice, InvoiceItem, Customer, CreditNote]),
+    TypeOrmModule.forFeature([Invoice, InvoiceItem, Customer, CreditNote, TaxRate]),
     AccountingModule,
     CompanyModule,
     AuditModule,

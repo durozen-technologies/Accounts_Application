@@ -19,6 +19,11 @@ export class PayablesController {
     return this.payablesService.createPayment(dto, user.id);
   }
 
+  @Get('advances')
+  getVendorAdvanceBalances() {
+    return this.payablesService.getVendorAdvanceBalances();
+  }
+
   @Get('ageing')
   getAgeing() {
     return this.payablesService.getAgeingReport();

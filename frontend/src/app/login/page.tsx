@@ -15,6 +15,7 @@ import {
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const user = useAuthStore((state) => state.user);
   const { login } = useAuthStore();
 
   const [email, setEmail] = useState('');
@@ -27,6 +28,31 @@ function LoginForm() {
 
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // The global session monitor intentionally skips /login. Check the existing
+  // session here so authenticated users do not remain on the login screen.
+  useEffect(() => {
+    let active = true;
+
+    void useAuthStore.getState().checkAuth().then((authenticated) => {
+      if (!active || !authenticated) return;
+
+      const authenticatedUser = useAuthStore.getState().user;
+      router.replace(
+        authenticatedUser?.role === 'ACCOUNTANT' ? '/accountant' : '/',
+      );
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [router]);
+
+  useEffect(() => {
+    if (!user) return;
+
+    router.replace(user.role === 'ACCOUNTANT' ? '/accountant' : '/');
+  }, [router, user]);
 
   // Display session expiration message
   useEffect(() => {

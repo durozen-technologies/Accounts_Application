@@ -2,10 +2,11 @@
 import {
   Injectable,
   NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, DataSource } from 'typeorm';
 
 import { CompanySettings } from './entities/company-settings.entity';
 import { FinancialYear } from './entities/financial-year.entity';
@@ -24,6 +25,7 @@ export class CompanyService {
     private readonly fyRepository: Repository<FinancialYear>,
 
     private readonly auditService: AuditService,
+    private readonly dataSource: DataSource,
   ) {}
 
   // ==========================================
@@ -136,5 +138,33 @@ export class CompanyService {
     });
 
     return saved;
+  }
+
+  async closeFinancialYear(id: string, userId: string, ipAddress?: string) {
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query("SELECT pg_advisory_xact_lock(hashtext('durozen-financial-year-status'))");
+      const fy = await manager.getRepository(FinancialYear).createQueryBuilder('fy').where('fy.id = :id', { id }).setLock('pessimistic_write').getOne();
+      if (!fy) throw new NotFoundException('Financial year not found');
+      if (fy.status !== FinancialYearStatus.ACTIVE) throw new BadRequestException('Financial year is already closed');
+      const oldValues = this.safeSnapshot(fy); fy.status = FinancialYearStatus.CLOSED;
+      const saved = await manager.save(fy);
+      await this.auditService.log({ user_id: userId, action: 'FINANCIAL_YEAR_CLOSED', entity_type: 'FINANCIAL_YEAR', entity_id: saved.id, old_values: oldValues, new_values: this.safeSnapshot(saved), ip_address: ipAddress ?? null }, manager);
+      return saved;
+    });
+  }
+
+  async reopenFinancialYear(id: string, userId: string, ipAddress?: string) {
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query("SELECT pg_advisory_xact_lock(hashtext('durozen-financial-year-status'))");
+      const fy = await manager.getRepository(FinancialYear).createQueryBuilder('fy').where('fy.id = :id', { id }).setLock('pessimistic_write').getOne();
+      if (!fy) throw new NotFoundException('Financial year not found');
+      if (fy.status !== FinancialYearStatus.CLOSED) throw new BadRequestException('Financial year is already active');
+      const active = await manager.getRepository(FinancialYear).findOne({ where: { status: FinancialYearStatus.ACTIVE } });
+      if (active) throw new BadRequestException('Another financial year is already active');
+      const oldValues = this.safeSnapshot(fy); fy.status = FinancialYearStatus.ACTIVE;
+      const saved = await manager.save(fy);
+      await this.auditService.log({ user_id: userId, action: 'FINANCIAL_YEAR_REOPENED', entity_type: 'FINANCIAL_YEAR', entity_id: saved.id, old_values: oldValues, new_values: this.safeSnapshot(saved), ip_address: ipAddress ?? null }, manager);
+      return saved;
+    });
   }
 }

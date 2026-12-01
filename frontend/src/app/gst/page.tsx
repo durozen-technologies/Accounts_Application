@@ -7,24 +7,30 @@ import { formatINR } from '../../lib/format';
 import api from '../../lib/api';
 
 export default function GSTPage() {
-  const [activeTab, setActiveTab] = useState<'GSTR3B' | 'GSTR1' | 'RATES'>('GSTR3B');
+  const [activeTab, setActiveTab] = useState<'GSTR3B' | 'GSTR1' | 'RATES' | 'SUMMARY'>('GSTR3B');
   const [gstr3b, setGstr3b] = useState<any>(null);
   const [gstr1, setGstr1] = useState<any>(null);
   const [rates, setRates] = useState<any[]>([]);
+  const [gstSummary, setGstSummary] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     setLoading(true);
+    setError('');
     Promise.all([
       api.get('/reports/gstr3b'),
       api.get('/reports/gstr1'),
       api.get('/gst/rates'),
+      api.get('/reports/gst-summary'),
     ])
-      .then(([r3b, r1, rRates]) => {
+      .then(([r3b, r1, rRates, rSummary]) => {
         setGstr3b(r3b.data?.data || null);
         setGstr1(r1.data?.data || null);
         setRates(rRates.data?.data || []);
+        setGstSummary(rSummary.data?.data || null);
       })
+      .catch(() => setError('GST reports could not be loaded. Verify the accounting schema and report configuration.'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -40,12 +46,15 @@ export default function GSTPage() {
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
+          {loading && <div className="rounded-lg border border-[#e8edf3] bg-white px-4 py-3 text-xs text-[#758195]">Loading GST reports...</div>}
+          {error && <div role="alert" className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] px-4 py-3 text-xs font-semibold text-[#b64552]">{error}</div>}
           {/* Tabs */}
           <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2">
             {[
               { id: 'GSTR3B', label: 'GSTR-3B Summary (Net Tax & ITC)' },
               { id: 'GSTR1', label: 'GSTR-1 Outward Supplies (Sales)' },
               { id: 'RATES', label: 'GST Tax Rates Master' },
+              { id: 'SUMMARY', label: 'GST Ledger Reconciliation' },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -154,6 +163,15 @@ export default function GSTPage() {
                 </div>
               </div>
 
+                <div className="bg-white p-5 rounded-xl border border-[#f3e5c9] shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-2">
+                  <h3 className="font-bold text-sm text-[#694b14]">ITC review status</h3>
+                  <p className="text-xs text-[#758195]">Only bills explicitly reviewed as eligible are included in the claim.</p>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div><span className="block text-[#8993a5]">Ineligible ITC</span><strong>{formatINR(gstr3b.ineligible_itc?.total_itc)}</strong></div>
+                    <div><span className="block text-[#8993a5]">Unreviewed / blocked</span><strong>{formatINR(gstr3b.unreviewed_itc?.total_itc)}</strong></div>
+                  </div>
+                </div>
+
               <div className="bg-white p-5 rounded-xl border border-[#f3e5c9] shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-3">
                 <div>
                   <h3 className="font-bold text-sm text-[#694b14]">
@@ -257,6 +275,24 @@ export default function GSTPage() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {activeTab === 'SUMMARY' && gstSummary && (
+            <div className="space-y-4">
+              <div className="bg-white rounded-xl border border-[#e8edf3] p-5">
+                <h3 className="font-bold text-sm text-[#17223a]">GST Ledger Reconciliation</h3>
+                <p className="text-xs text-[#758195] mt-1">Report totals are shown with the actual posted GST journal balances.</p>
+                <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-[#f6f8fb]"><span className="block text-[#8993a5]">Output tax reported</span><strong>{formatINR(gstSummary.reconciliation?.output_tax_reported)}</strong></div>
+                  <div className="p-3 rounded-lg bg-[#f6f8fb]"><span className="block text-[#8993a5]">Eligible ITC claimed</span><strong>{formatINR(gstSummary.reconciliation?.input_tax_claimed)}</strong></div>
+                  <div className="p-3 rounded-lg bg-[#f6f8fb]"><span className="block text-[#8993a5]">Ledger difference</span><strong>{formatINR(gstSummary.reconciliation?.ledger_difference)}</strong></div>
+                </div>
+                {gstSummary.gstr3b?.itc_warning && <div className="mt-4 p-3 rounded-lg bg-[#fff4df] text-[#694b14] text-xs font-semibold">{gstSummary.gstr3b.itc_warning}</div>}
+              </div>
+              <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden">
+                <table className="w-full text-left text-xs"><thead className="bg-[#f6f8fb]"><tr><th className="p-3">Account</th><th className="p-3 text-right">Debit</th><th className="p-3 text-right">Credit</th></tr></thead><tbody className="divide-y divide-[#e8edf3]">{(gstSummary.gst_ledger || []).map((row: any) => <tr key={row.code}><td className="p-3">{row.code} - {row.name}</td><td className="p-3 text-right">{formatINR(row.debit)}</td><td className="p-3 text-right">{formatINR(row.credit)}</td></tr>)}</tbody></table>
+              </div>
             </div>
           )}
         </div>

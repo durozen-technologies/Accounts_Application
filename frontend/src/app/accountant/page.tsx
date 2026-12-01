@@ -21,12 +21,6 @@ export default function AccountantDashboardPage() {
 
   const user = useAuthStore((state) => state.user);
   const isLoading = useAuthStore((state) => state.isLoading);
-  const checkAuth = useAuthStore((state) => state.checkAuth);
-
-  useEffect(() => {
-    void checkAuth();
-  }, [checkAuth]);
-
   useEffect(() => {
     if (isLoading) return;
 

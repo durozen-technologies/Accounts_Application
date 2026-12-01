@@ -1,8 +1,13 @@
-import { Controller, Get, Post, Param, Body, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { CashBankService } from './cash-bank.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
+import { CashBankTransactionDto } from './dto/cash-bank-transaction.dto';
+import { CreateCashBankAccountDto } from './dto/create-cash-bank-account.dto';
+import { CashBankTransferDto } from './dto/cash-bank-transfer.dto';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('cash-bank')
@@ -15,25 +20,43 @@ export class CashBankController {
   }
 
   @Post('accounts')
-  createAccount(@Body() data: any) {
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  createAccount(@Body() data: CreateCashBankAccountDto) {
     return this.cashBankService.create(data);
   }
 
+  @Post('accounts/:id/transactions')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  postTransaction(
+    @Param('id') accountId: string,
+    @Body() body: CashBankTransactionDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.cashBankService.postTransaction(
+      accountId,
+      body.type,
+      body.contra_account_id,
+      Number(body.amount),
+      new Date(body.date),
+      body.description || '',
+      body.idempotency_key,
+      user.id,
+    );
+  }
+
   @Post('transfer')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   transfer(
-    @Body('from_account_id') fromAccountId: string,
-    @Body('to_account_id') toAccountId: string,
-    @Body('amount') amount: number,
-    @Body('date') date: Date,
-    @Body('description') description: string,
+    @Body() body: CashBankTransferDto,
     @CurrentUser() user: any,
   ) {
     return this.cashBankService.transfer(
-      fromAccountId,
-      toAccountId,
-      amount,
-      date,
-      description,
+      body.from_account_id,
+      body.to_account_id,
+      body.amount,
+      new Date(body.date),
+      body.description || '',
+      body.idempotency_key,
       user.id,
     );
   }
@@ -41,5 +64,10 @@ export class CashBankController {
   @Get('accounts/:id/transactions')
   getTransactions(@Param('id') id: string) {
     return this.cashBankService.getTransactions(id);
+  }
+
+  @Get('accounts/:id/book')
+  getBook(@Param('id') id: string, @Query('startDate') startDate?: string, @Query('endDate') endDate?: string) {
+    return this.cashBankService.getBook(id, startDate, endDate);
   }
 }

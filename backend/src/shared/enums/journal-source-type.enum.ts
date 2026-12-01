@@ -9,4 +9,5 @@ export enum JournalSourceType {
   TRANSFER = 'TRANSFER',
   MANUAL = 'MANUAL',
   OPENING = 'OPENING',
+  VENDOR_DEBIT_NOTE = 'VENDOR_DEBIT_NOTE',
 }

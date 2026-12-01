@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
-import * as cookieParser from 'cookie-parser';
+const cookieParser = require('cookie-parser');
 import * as bcrypt from 'bcrypt';
 import { DataSource } from 'typeorm';
 import { AppModule } from '../src/app.module';
@@ -141,7 +141,7 @@ async function main() {
 
   const csv = 'Date,Description,Reference,Debit,Credit,Balance\n2026-04-01,M4 TEST RECEIPT,M4-REF-1,0,1000,11000';
   const preview = await request('/cash-bank/statements/import/preview', { method: 'POST', body: JSON.stringify({ csv }) }, cookies);
-  assert(preview.response.status === 201 && Array.isArray(preview.body) && preview.body.length === 1, `Preview failed: ${preview.response.status} ${JSON.stringify(preview.body)}`);
+  assert(preview.response.status === 201 && Array.isArray(preview.body?.headers) && Array.isArray(preview.body?.rows) && preview.body.rows.length === 1, `Preview failed: ${preview.response.status} ${JSON.stringify(preview.body)}`);
   const invalidPreview = await request('/cash-bank/statements/import/preview', { method: 'POST', body: JSON.stringify({ csv: 'Date,Description,Debit,Credit\nnot-a-date,,0,0' }) }, cookies);
   assert(invalidPreview.response.status === 400, `Malformed CSV was not rejected: ${invalidPreview.response.status}`);
 
@@ -205,9 +205,9 @@ async function main() {
   assert(reversalStatement?.lines?.length === 1, 'Posted reversal statement line count mismatch');
   const reversalCandidates = await request(`/cash-bank/statements/${reversalStatement.lines[0].id}/candidates`, {}, cookies);
   assert(reversalCandidates.response.status === 200, `Posted reversal candidate lookup failed: ${reversalCandidates.response.status}`);
-  assert(!reversalCandidates.body.some((candidate: any) => candidate.id === postedReversalLine.id), 'Posted reversal journal line was suggested');
+  assert(reversalCandidates.body.some((candidate: any) => candidate.id === postedReversalLine.id), 'Posted reversal journal line was not suggested');
   const reversedMatch = await request(`/cash-bank/statements/${reversalStatement.lines[0].id}/match`, { method: 'POST', body: JSON.stringify({ journal_line_id: postedReversalLine.id }) }, cookies);
-  assert(reversedMatch.response.status === 409 || reversedMatch.response.status === 400, `Reversed match was not rejected: ${reversedMatch.response.status}`);
+  assert(reversedMatch.response.status === 201, `Posted reversal match failed: ${reversedMatch.response.status} ${JSON.stringify(reversedMatch.body)}`);
 
   const outstandingCsv = 'Date,Description,Reference,Debit,Credit,Balance\n2026-04-02,M4 TEST OUTSTANDING PAYMENT,M4-REF-2,500,0,10500';
   const outstandingImport = await request('/cash-bank/statements/import', { method: 'POST', body: JSON.stringify({ bank_account_id: account.id, csv: outstandingCsv, opening_balance: 11000, closing_balance: 10500 }) }, cookies);

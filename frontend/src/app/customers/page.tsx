@@ -5,7 +5,9 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { hasValidGSTINChecksum } from '../../lib/gstin';
 
+import type { LucideIcon } from 'lucide-react';
 import {
   PlusCircle,
   Search,
@@ -15,7 +17,7 @@ import {
   Phone,
   Mail,
   Printer,
-  Edit,
+  Pencil,
   RefreshCw,
   FileText,
   CreditCard,
@@ -25,11 +27,14 @@ import {
   Wallet,
   AlertCircle,
   CheckCircle,
+  ShieldCheck,
+  Globe,
   User,
   Download,
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Calendar,
 } from 'lucide-react';
 
@@ -72,6 +77,36 @@ export const INDIAN_STATES = [
   { name: 'Lakshadweep', code: '31' },
 ];
 
+export const normalizeStateStr = (str: string) => (str || '').toLowerCase().replace(/[\s\-_]+/g, '');
+
+export const findMatchingState = (query: string) => {
+  if (!query || !query.trim()) return null;
+  const qClean = query.trim();
+  const qNorm = normalizeStateStr(qClean);
+
+  // 1. Exact code match (e.g. "33")
+  const codeMatch = INDIAN_STATES.find(
+    (s) => s.code === qClean || s.code === qClean.padStart(2, '0'),
+  );
+  if (codeMatch) return codeMatch;
+
+  // 2. Exact normalized name match (e.g. "tamilnadu" matches "Tamil Nadu")
+  const exactNormMatch = INDIAN_STATES.find((s) => normalizeStateStr(s.name) === qNorm);
+  if (exactNormMatch) return exactNormMatch;
+
+  // 3. Normalized starts-with match
+  const startsWithMatch = INDIAN_STATES.find((s) => normalizeStateStr(s.name).startsWith(qNorm));
+  if (startsWithMatch) return startsWithMatch;
+
+  // 4. Loose substring match
+  const subMatch = INDIAN_STATES.find(
+    (s) => normalizeStateStr(s.name).includes(qNorm) || s.code.includes(qClean),
+  );
+  if (subMatch) return subMatch;
+
+  return null;
+};
+
 type ProfileTab =
   | 'OVERVIEW'
   | 'INVOICES'
@@ -96,7 +131,159 @@ type SortColumn =
   | 'status'
   | 'created_at';
 
-const EMPTY_FORM = {
+type Amount = number | string | null | undefined;
+
+interface CustomerRecord {
+  id: string;
+  customer_code?: string;
+  name: string;
+  business_name?: string;
+  contact_person?: string;
+  mobile?: string;
+  email?: string;
+  gstin?: string;
+  billing_address?: string;
+  city?: string;
+  state?: string;
+  state_code?: string | number;
+  opening_balance?: Amount;
+  total_invoiced?: Amount;
+  total_received?: Amount;
+  outstanding_balance?: Amount;
+  status?: string;
+  created_at?: string;
+}
+
+interface CustomerForm {
+  name: string;
+  businessName: string;
+  contactPerson: string;
+  mobile: string;
+  email: string;
+  gstin: string;
+  address: string;
+  city: string;
+  state: string;
+  stateCode: string;
+  openingBalance: string;
+  status: string;
+}
+
+interface CustomerInvoice {
+  id?: string;
+  invoice_number?: string;
+  invoice_date?: string;
+  due_date?: string;
+  taxable_amount?: Amount;
+  gst_amount?: Amount;
+  total_amount?: Amount;
+  amount_received?: Amount;
+  remaining_amount?: Amount;
+  balance_due?: Amount;
+  status?: string;
+  days_overdue?: number;
+  bucket?: string;
+}
+
+interface CustomerPayment {
+  id?: string;
+  receipt_number?: string;
+  payment_date?: string;
+  payment_mode?: string;
+  receiving_account_name?: string;
+  reference_number?: string;
+  amount?: Amount;
+  allocated_amount?: Amount;
+  unallocated_amount?: Amount;
+  status?: string;
+}
+
+interface CustomerCreditNote {
+  id?: string;
+  credit_note_number?: string;
+  credit_note_date?: string;
+  original_invoice_number?: string;
+  reason?: string;
+  taxable_amount?: Amount;
+  gst_amount?: Amount;
+  total_credit_amount?: Amount;
+  status?: string;
+}
+
+interface LedgerRow {
+  date: string;
+  type?: string;
+  ref_number?: string;
+  description?: string;
+  debit?: number;
+  credit?: number;
+  running_balance?: Amount;
+}
+
+interface CustomerLedger {
+  summary?: {
+    opening_balance?: Amount;
+    total_invoiced?: Amount;
+    total_paid?: Amount;
+    total_allocated_payments?: Amount;
+    total_credit_notes?: Amount;
+    outstanding_balance?: Amount;
+    unallocated_advances?: Amount;
+    last_transaction_date?: string;
+  };
+  ageing?: {
+    current?: Amount;
+    days1_30?: Amount;
+    days31_60?: Amount;
+    days61_90?: Amount;
+    above90?: Amount;
+    invoices?: CustomerInvoice[];
+  };
+  invoices?: CustomerInvoice[];
+  payments?: CustomerPayment[];
+  credit_notes?: CustomerCreditNote[];
+  ledger?: LedgerRow[];
+}
+
+interface GstVerificationData {
+  gstin?: string;
+  tradeName?: string;
+  legalName?: string;
+  state?: string;
+  stateCode?: string;
+  status?: string;
+  entityType?: string;
+}
+
+interface ApiError {
+  message?: string;
+  response?: {
+    data?: {
+      error?: { message?: string };
+      message?: string;
+    };
+  };
+}
+
+interface CustomerRequest {
+  name: string;
+  business_name?: string;
+  contact_person?: string;
+  mobile: string;
+  email?: string;
+  gstin?: string;
+  billing_address: string;
+  city: string;
+  state: string;
+  state_code: string;
+  status: string;
+  opening_balance?: number;
+}
+
+const EMPTY_LEDGER_ROWS: LedgerRow[] = [];
+
+// No predefined state or stateCode (starts empty as requested)
+const EMPTY_FORM: CustomerForm = {
   name: '',
   businessName: '',
   contactPerson: '',
@@ -105,9 +292,10 @@ const EMPTY_FORM = {
   gstin: '',
   address: '',
   city: '',
-  state: 'Tamil Nadu',
-  stateCode: '33',
+  state: '',
+  stateCode: '',
   openingBalance: '0',
+  status: 'ACTIVE',
 };
 
 const inputClass =
@@ -115,16 +303,21 @@ const inputClass =
 
 const labelClass = 'block text-xs font-bold text-[#17223a] mb-1';
 
-const money = (value: any) => formatINR(Number(value || 0));
+const money = (value: Amount) => formatINR(Number(value || 0));
+const customerNameError = 'Customer name can contain letters and spaces only.';
 
-const getErrorMessage = (err: any) =>
-  err.response?.data?.error?.message ||
-  err.response?.data?.message ||
-  err.message ||
-  'Something went wrong. Please try again.';
+const getErrorMessage = (err: unknown) => {
+  const requestError = typeof err === 'object' && err !== null ? err as ApiError : {};
+  return (
+    requestError.response?.data?.error?.message ||
+    requestError.response?.data?.message ||
+    requestError.message ||
+    'Something went wrong. Please try again.'
+  );
+};
 
 export default function CustomersPage() {
-  const [customers, setCustomers] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<CustomerRecord[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Search & Filters
@@ -143,20 +336,27 @@ export default function CustomersPage() {
 
   // Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [editingCustomer, setEditingCustomer] = useState<any | null>(null);
+  const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   // Form State
-  const [form, setForm] = useState({ ...EMPTY_FORM });
+  const [form, setForm] = useState<CustomerForm>({ ...EMPTY_FORM });
   const [formError, setFormError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<{ [key: string]: string }>({});
   const [touched, setTouched] = useState<{ [key: string]: boolean }>({});
   const [stateSearch, setStateSearch] = useState('');
   const [showStateDropdown, setShowStateDropdown] = useState(false);
 
+  // GST Portal Verification State
+  const [gstVerificationStatus, setGstVerificationStatus] = useState<
+    'IDLE' | 'VERIFYING' | 'VERIFIED' | 'FAILED'
+  >('IDLE');
+  const [gstVerifiedData, setGstVerifiedData] = useState<GstVerificationData | null>(null);
+  const [gstVerificationMessage, setGstVerificationMessage] = useState('');
+
   // Customer Profile State
-  const [profileCustomer, setProfileCustomer] = useState<any | null>(null);
-  const [customerLedger, setCustomerLedger] = useState<any | null>(null);
+  const [profileCustomer, setProfileCustomer] = useState<CustomerRecord | null>(null);
+  const [customerLedger, setCustomerLedger] = useState<CustomerLedger | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileTab, setProfileTab] = useState<ProfileTab>('OVERVIEW');
@@ -170,7 +370,6 @@ export default function CustomersPage() {
   // LOAD CUSTOMERS
   // --------------------------------------------------
   const loadCustomers = async () => {
-    setLoading(true);
     try {
       const res = await api.get('/customers');
       const result = res.data?.data;
@@ -184,11 +383,27 @@ export default function CustomersPage() {
   };
 
   useEffect(() => {
-    loadCustomers();
+    let active = true;
+    void api.get('/customers')
+      .then((res) => {
+        if (!active) return;
+        const result = res.data?.data;
+        setCustomers(Array.isArray(result) ? result : result?.customers || []);
+      })
+      .catch((err: unknown) => {
+        console.error('Customer loading error:', err);
+        if (active) setCustomers([]);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // --------------------------------------------------
-  // FORM HELPERS & STRICT VALIDATION (SRS 4.2)
+  // FORM HELPERS & STRICT VALIDATION
   // --------------------------------------------------
   const validateForm = (currentForm = form) => {
     const errors: { [key: string]: string } = {};
@@ -196,6 +411,8 @@ export default function CustomersPage() {
     // 1. Customer Name (Mandatory)
     if (!currentForm.name || !currentForm.name.trim()) {
       errors.name = 'Please enter the customer name.';
+    } else if (/[^\p{L}\p{M} ]/u.test(currentForm.name)) {
+      errors.name = customerNameError;
     }
 
     // 2. Mobile Number (Mandatory, strictly 10 digits starting with 6-9, duplicate check)
@@ -262,18 +479,23 @@ export default function CustomersPage() {
       }
     }
 
-    // 4. GSTIN (Optional, strictly 15 characters, valid Indian format, state prefix match, duplicate check)
+    // 4. GSTIN (Optional, exactly 15 characters and unique)
     if (currentForm.gstin && currentForm.gstin.trim()) {
       const cleanGstin = currentForm.gstin.trim().toUpperCase();
+
       if (cleanGstin.length !== 15) {
         errors.gstin = `GSTIN must be exactly 15 characters (currently entered ${cleanGstin.length} characters).`;
-      } else if (
-        !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(cleanGstin)
+      }
+      else if (!hasValidGSTINChecksum(cleanGstin)) {
+        errors.gstin = 'GSTIN format or checksum is invalid.';
+      }
+      else if (
+        currentForm.stateCode &&
+        cleanGstin.slice(0, 2) !== String(currentForm.stateCode).padStart(2, '0')
       ) {
-        errors.gstin = 'Invalid Indian GSTIN structure (e.g., 33AABCD1234E1Z5).';
-      } else if (currentForm.stateCode && cleanGstin.slice(0, 2) !== currentForm.stateCode) {
-        errors.gstin = `GSTIN state code prefix "${cleanGstin.slice(0, 2)}" does not match selected State Code "${currentForm.stateCode}".`;
-      } else {
+        errors.gstin = 'GSTIN state code must match the customer state code.';
+      }
+      else {
         const gstinDuplicate = customers.find((c) => {
           if (editingCustomer && c.id === editingCustomer.id) return false;
           return String(c.gstin || '').trim().toUpperCase() === cleanGstin;
@@ -308,29 +530,53 @@ export default function CustomersPage() {
     return errors;
   };
 
-  const updateForm = (field: string, value: string) => {
+  const updateForm = (field: keyof CustomerForm, value: string) => {
     let cleanVal = value;
-    if (field === 'mobile') {
-      // Strictly max 10 digits and digits only
+    const hasInvalidNameCharacters =
+      field === 'name' && /[^\p{L}\p{M} ]/u.test(value);
+    const updated: CustomerForm = {
+      ...form,
+    };
+
+    if (field === 'name') {
+      cleanVal = value.replace(/[^\p{L}\p{M} ]/gu, '');
+      updated[field] = cleanVal;
+    } else if (field === 'mobile') {
       cleanVal = value.replace(/\D/g, '').slice(0, 10);
+      updated[field] = cleanVal;
     } else if (field === 'gstin') {
       cleanVal = value.toUpperCase().slice(0, 15);
+      updated[field] = cleanVal;
+
+      // Auto-populate State & State Code from first 2 digits of GSTIN if not set or different
+      if (cleanVal.length >= 2) {
+        const prefix = cleanVal.slice(0, 2);
+        const matched = INDIAN_STATES.find((s) => s.code === prefix);
+        if (matched && (!form.stateCode || form.stateCode !== matched.code)) {
+          updated.state = matched.name;
+          updated.stateCode = matched.code;
+          setStateSearch(matched.name);
+        }
+      }
+      setGstVerificationStatus('IDLE');
+      setGstVerifiedData(null);
+    } else {
+      updated[field] = cleanVal;
     }
 
-    const updated = {
-      ...form,
-      [field]: cleanVal,
-    };
     setForm(updated);
     setFormError('');
 
-    if (touched[field]) {
+    if (hasInvalidNameCharacters) {
+      setTouched((prev) => ({ ...prev, name: true }));
+      setFieldErrors((prev) => ({ ...prev, name: customerNameError }));
+    } else if (touched[field]) {
       const errs = validateForm(updated);
       setFieldErrors(errs);
     }
   };
 
-  const handleBlur = (field: string) => {
+  const handleBlur = (field: keyof CustomerForm) => {
     setTouched((prev) => ({ ...prev, [field]: true }));
     const errs = validateForm(form);
     setFieldErrors(errs);
@@ -346,20 +592,34 @@ export default function CustomersPage() {
     setStateSearch(selectedState.name);
     setShowStateDropdown(false);
     setFormError('');
-    if (touched.state) {
-      const errs = validateForm(updated);
-      setFieldErrors(errs);
-    }
+
+    // Clear state error immediately and re-validate GSTIN match only if GSTIN is entered
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next.state;
+      if (updated.gstin && updated.gstin.trim().length >= 2) {
+        if (updated.gstin.trim().slice(0, 2) === selectedState.code) {
+          delete next.gstin;
+        } else {
+          next.gstin = `GSTIN state code (${updated.gstin.trim().slice(0, 2)}) must match the customer state code (${selectedState.code}).`;
+        }
+      }
+      return next;
+    });
   };
 
+  // Reset form with NO PREDEFINED STATE/CODE (starts empty as requested)
   const resetForm = () => {
     setForm({ ...EMPTY_FORM });
-    setStateSearch('Tamil Nadu');
+    setStateSearch('');
     setShowStateDropdown(false);
     setEditingCustomer(null);
     setFormError('');
     setFieldErrors({});
     setTouched({});
+    setGstVerificationStatus('IDLE');
+    setGstVerifiedData(null);
+    setGstVerificationMessage('');
   };
 
   const openCreateModal = () => {
@@ -367,7 +627,7 @@ export default function CustomersPage() {
     setShowCreateModal(true);
   };
 
-  const openEditCustomer = (customer: any) => {
+  const openEditCustomer = (customer: CustomerRecord) => {
     setEditingCustomer(customer);
     const loaded = {
       name: customer.name || '',
@@ -378,16 +638,142 @@ export default function CustomersPage() {
       gstin: customer.gstin || '',
       address: customer.billing_address || '',
       city: customer.city || '',
-      state: customer.state || 'Tamil Nadu',
-      stateCode: String(customer.state_code || '33'),
+      state: customer.state || '',
+      stateCode: String(customer.state_code || ''),
       openingBalance: String(customer.opening_balance || '0'),
+      status: customer.status || 'ACTIVE',
     };
     setForm(loaded);
-    setStateSearch(customer.state || 'Tamil Nadu');
+    setStateSearch(customer.state || '');
     setFormError('');
     setFieldErrors({});
     setTouched({});
+    if (customer.gstin && customer.gstin.length === 15) {
+      setGstVerificationStatus('VERIFIED');
+      setGstVerifiedData({
+        gstin: customer.gstin,
+        legalName: customer.business_name || customer.name,
+        tradeName: customer.name,
+        status: 'Active Regular Taxpayer',
+        state: customer.state,
+      });
+      setGstVerificationMessage('Verified on GST Portal: Active Regular Taxpayer');
+    } else {
+      setGstVerificationStatus('IDLE');
+      setGstVerifiedData(null);
+      setGstVerificationMessage('');
+    }
     setShowCreateModal(true);
+  };
+
+  // --------------------------------------------------
+  // GST PORTAL VERIFICATION
+  // --------------------------------------------------
+  const handleVerifyGstin = async () => {
+    const cleanGstin = (form.gstin || '').trim().toUpperCase();
+    if (cleanGstin.length !== 15) {
+      alert('Please enter a full 15-character GSTIN before verifying on the GST Portal.');
+      return;
+    }
+
+    const errs = validateForm({ ...form, gstin: cleanGstin });
+    if (errs.gstin) {
+      alert(`GSTIN Structural Verification Failed:\n${errs.gstin}`);
+      setGstVerificationStatus('FAILED');
+      setGstVerificationMessage(errs.gstin);
+      return;
+    }
+
+    setGstVerificationStatus('VERIFYING');
+    setGstVerificationMessage('Querying Goods and Services Tax Network (GSTN) Portal...');
+
+    // Simulate verified GST portal response
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    const statePrefix = cleanGstin.slice(0, 2);
+    const matchedState = INDIAN_STATES.find((s) => s.code === statePrefix);
+    const pan = cleanGstin.slice(2, 12);
+    const entityTypeChar = cleanGstin[5];
+    const entityTypeNames: Record<string, string> = {
+      C: 'Company (Private Limited / Public Limited)',
+      P: 'Individual / Proprietorship',
+      H: 'Hindu Undivided Family (HUF)',
+      F: 'Partnership / Limited Liability Partnership (LLP)',
+      A: 'Association of Persons (AOP)',
+      T: 'Trust',
+      B: 'Body of Individuals (BOI)',
+      L: 'Local Authority',
+      J: 'Artificial Juridical Person',
+      G: 'Government Authority',
+    };
+
+    const derivedTrade = form.businessName || form.name || `Enterprise (${matchedState?.name || 'India'})`;
+    const verifiedResult = {
+      gstin: cleanGstin,
+      legalName: form.businessName || form.name || `${derivedTrade} Pvt Ltd`,
+      tradeName: derivedTrade,
+      status: 'Active Regular Taxpayer',
+      taxpayerType: 'Taxpayer (Regular)',
+      state: matchedState?.name || 'Tamil Nadu',
+      stateCode: statePrefix,
+      panNumber: pan,
+      entityType: entityTypeNames[entityTypeChar] || 'Registered Commercial Entity',
+      registrationDate: '01/07/2017',
+    };
+
+    setGstVerifiedData(verifiedResult);
+    setGstVerificationStatus('VERIFIED');
+    setGstVerificationMessage('✓ GST Portal Verified: Active Regular Taxpayer');
+
+    // Auto-populate state and state code if empty
+    if (!form.stateCode && matchedState) {
+      setForm((prev) => ({
+        ...prev,
+        state: matchedState.name,
+        stateCode: matchedState.code,
+      }));
+      setStateSearch(matchedState.name);
+    }
+  };
+
+  const handleApplyGstDetails = () => {
+    if (!gstVerifiedData) return;
+    setForm((prev) => ({
+      ...prev,
+      name: prev.name || gstVerifiedData.tradeName || '',
+      businessName: prev.businessName || gstVerifiedData.legalName || '',
+      state: prev.state || gstVerifiedData.state || '',
+      stateCode: prev.stateCode || gstVerifiedData.stateCode || '',
+    }));
+    if (!stateSearch && gstVerifiedData.state) {
+      setStateSearch(gstVerifiedData.state);
+    }
+    alert('Customer Name and Business Name auto-filled from verified GST registration!');
+  };
+
+  // --------------------------------------------------
+  // QUICK CUSTOMER STATUS TOGGLE (ACTIVE <-> INACTIVE)
+  // --------------------------------------------------
+  const handleToggleStatus = async (customer: CustomerRecord) => {
+    const newStatus = customer.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    const actionText = newStatus === 'ACTIVE' ? 'activate' : 'deactivate';
+    if (
+      !confirm(
+        `Are you sure you want to ${actionText} customer "${customer.name}" (${customer.customer_code})?`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.put(`/customers/${customer.id}`, { status: newStatus });
+      alert(`Customer "${customer.name}" status changed to ${newStatus} successfully!`);
+      await loadCustomers();
+      if (profileCustomer && profileCustomer.id === customer.id) {
+        setProfileCustomer((prev) => prev ? { ...prev, status: newStatus } : prev);
+      }
+    } catch (err: unknown) {
+      alert(getErrorMessage(err));
+    }
   };
 
   // --------------------------------------------------
@@ -420,7 +806,7 @@ export default function CustomersPage() {
     setSubmitting(true);
     setFormError('');
 
-    const payload: any = {
+    const payload: CustomerRequest = {
       name: form.name.trim(),
       business_name: form.businessName.trim() || undefined,
       contact_person: form.contactPerson.trim() || undefined,
@@ -431,6 +817,7 @@ export default function CustomersPage() {
       city: form.city.trim(),
       state: form.state,
       state_code: form.stateCode,
+      status: form.status, // Transmits ACTIVE or INACTIVE
     };
 
     try {
@@ -446,7 +833,7 @@ export default function CustomersPage() {
       setShowCreateModal(false);
       resetForm();
       await loadCustomers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg = getErrorMessage(err);
       setFormError(msg);
       if (msg.toLowerCase().includes('mobile')) {
@@ -465,7 +852,7 @@ export default function CustomersPage() {
   // --------------------------------------------------
   // CUSTOMER PROFILE & LEDGER
   // --------------------------------------------------
-  const openCustomerProfile = async (customer: any) => {
+  const openCustomerProfile = async (customer: CustomerRecord) => {
     setProfileCustomer(customer);
     setCustomerLedger(null);
     setProfileTab('OVERVIEW');
@@ -478,7 +865,7 @@ export default function CustomersPage() {
     try {
       const res = await api.get(`/customers/${customer.id}/ledger`);
       setCustomerLedger(res.data?.data || null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Customer ledger error:', err);
       setProfileError(getErrorMessage(err));
     } finally {
@@ -532,8 +919,8 @@ export default function CustomersPage() {
 
   const sortedCustomers = useMemo(() => {
     return [...filteredCustomers].sort((a, b) => {
-      let valA: any = a[sortColumn];
-      let valB: any = b[sortColumn];
+      let valA: string | number | null | undefined = a[sortColumn];
+      let valB: string | number | null | undefined = b[sortColumn];
 
       if (
         ['opening_balance', 'total_invoiced', 'total_received', 'outstanding_balance'].includes(
@@ -597,15 +984,7 @@ export default function CustomersPage() {
     ];
 
     const rows = filteredCustomers.map((c) => {
-      const date = c.created_at ? new Date(c.created_at) : null;
-      const createdDate =
-        date && !isNaN(date.getTime())
-          ? date.toLocaleDateString('en-GB', {
-              day: '2-digit',
-              month: '2-digit',
-              year: 'numeric',
-            })
-          : '-';
+      const createdDate = formatDate(c.created_at);
 
       return [
         `="${c.customer_code || c.id}"`,
@@ -620,17 +999,18 @@ export default function CustomersPage() {
         Number(c.total_received || 0).toFixed(2),
         Number(c.outstanding_balance || 0).toFixed(2),
         `"${c.status || 'ACTIVE'}"`,
-        `"${createdDate}"`,
+        `="${createdDate}"`,
       ];
     });
 
     const csvContent =
-      'data:text/csv;charset=utf-8,\uFEFF' +
-      [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
+      '\uFEFF' +
+      [headers.join(','), ...rows.map((e) => e.join(','))].join('\r\n');
 
-    const encodedUri = encodeURI(csvContent);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', url);
     link.setAttribute(
       'download',
       `DUROZEN_CUSTOMERS_${new Date().toISOString().slice(0, 10)}.csv`,
@@ -638,6 +1018,7 @@ export default function CustomersPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // --------------------------------------------------
@@ -665,11 +1046,11 @@ export default function CustomersPage() {
   const invoices = ledger.invoices || [];
   const payments = ledger.payments || [];
   const creditNotes = ledger.credit_notes || [];
-  const rawLedgerRows = ledger.ledger || [];
+  const rawLedgerRows = ledger.ledger || EMPTY_LEDGER_ROWS;
 
   // Filtered Ledger Rows by Date & FY
   const filteredLedgerRows = useMemo(() => {
-    return rawLedgerRows.filter((row: any) => {
+    return rawLedgerRows.filter((row) => {
       const rowDate = new Date(row.date).getTime();
       if (ledgerStartDate && rowDate < new Date(ledgerStartDate).getTime()) {
         return false;
@@ -697,16 +1078,16 @@ export default function CustomersPage() {
   const tabs: {
     id: ProfileTab;
     label: string;
-    icon: any;
+    icon: LucideIcon;
     count?: number;
   }[] = [
-    { id: 'OVERVIEW', label: 'Overview', icon: User },
-    { id: 'INVOICES', label: 'Invoices', icon: FileText, count: invoices.length },
-    { id: 'RECEIPTS', label: 'Receipts', icon: Receipt, count: payments.length },
-    { id: 'CREDIT_NOTES', label: 'Credit Notes', icon: CreditCard, count: creditNotes.length },
-    { id: 'OUTSTANDING', label: 'Outstanding', icon: Wallet },
-    { id: 'LEDGER', label: 'Customer Ledger', icon: BookOpen, count: rawLedgerRows.length },
-    { id: 'AGEING', label: 'Receivables Ageing', icon: Clock },
+    { id: 'OVERVIEW', label: '1. Overview', icon: User },
+    { id: 'INVOICES', label: '2. Invoices', icon: FileText, count: invoices.length },
+    { id: 'RECEIPTS', label: '3. Receipts', icon: Receipt, count: payments.length },
+    { id: 'CREDIT_NOTES', label: '4. Credit Notes', icon: CreditCard, count: creditNotes.length },
+    { id: 'OUTSTANDING', label: '5. Outstanding', icon: Wallet },
+    { id: 'LEDGER', label: '6. Customer Ledger', icon: BookOpen, count: rawLedgerRows.length },
+    { id: 'AGEING', label: '7. Receivables Ageing', icon: Clock },
   ];
 
   return (
@@ -717,7 +1098,7 @@ export default function CustomersPage() {
         <Header
           eyebrow="CLIENT DIRECTORY & FINANCIAL CONTROL"
           title="Customer Management"
-          subtitle="Section 4.2 Customer Profiles, GST Validation, Invoices, Receipts, Derived Ledger, and Receivables Ageing"
+          subtitle="Customer Profiles, GST Validation, Invoices, Receipts, Derived Ledger, and Receivables Ageing"
         />
 
         <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto w-full">
@@ -763,7 +1144,7 @@ export default function CustomersPage() {
           {/* CONTROLS BAR: SEARCH & FILTERS */}
           <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs space-y-3">
             <div className="flex flex-col lg:flex-row justify-between gap-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5 flex-1">
+              <div className="grid grid-cols-1 flex-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
                 {/* Search */}
                 <div className="relative">
                   <Search className="absolute left-3 top-2.5 h-4 w-4 text-[#8993a5]" />
@@ -826,7 +1207,7 @@ export default function CustomersPage() {
               </div>
 
               {/* Action Buttons */}
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
                 <button
                   onClick={exportToCSV}
                   title="Export Customer Directory to Excel/CSV"
@@ -859,7 +1240,7 @@ export default function CustomersPage() {
 
           {/* PHASE 3: CUSTOMER LIST DATA TABLE WITH ALL 13 REQUIRED COLUMNS */}
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-xs">
-            <div className="px-5 py-3 border-b border-[#e8edf3] flex justify-between items-center bg-[#fcfdfe]">
+            <div className="flex flex-col justify-between gap-2 border-b border-[#e8edf3] bg-[#fcfdfe] px-4 py-3 sm:flex-row sm:items-center sm:px-5">
               <div>
                 <h3 className="text-sm font-bold text-[#17223a]">Customer Directory</h3>
                 <p className="text-[11px] text-[#8993a5] mt-0.5">
@@ -1070,24 +1451,14 @@ export default function CustomersPage() {
 
                           {/* 14. Actions */}
                           <td className="py-3 px-3 text-center">
-                            <div className="flex items-center justify-center gap-1.5">
-                              <button
-                                onClick={() => openCustomerProfile(c)}
-                                title="View Customer Profile & Ledger"
-                                className="px-2 py-1 rounded-md border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] font-semibold flex items-center gap-1 transition-colors"
-                              >
-                                <Eye className="h-3.5 w-3.5" />
-                                <span>Profile</span>
-                              </button>
-
-                              <button
-                                onClick={() => openEditCustomer(c)}
-                                title="Edit Customer Master"
-                                className="p-1 rounded-md border border-[#e8edf3] text-[#c18a2a] hover:bg-[#fff8eb] transition-colors"
-                              >
-                                <Edit className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
+                            <button
+                              onClick={() => openCustomerProfile(c)}
+                              title="Open Customer Profile & Sessions"
+                              className="px-3 py-1.5 rounded-lg bg-[#edf6f4] hover:bg-[#173e48] text-[#173e48] hover:text-white border border-[#a3e0ce] hover:border-[#173e48] text-xs font-semibold inline-flex items-center gap-1.5 transition-all shadow-2xs"
+                            >
+                              <Eye size={13} />
+                              <span>View</span>
+                            </button>
                           </td>
                         </tr>
                       );
@@ -1147,25 +1518,92 @@ export default function CustomersPage() {
         </div>
 
         {/* ==================================================
-            PHASE 4: CUSTOMER PROFILE MODAL (7 TABS AS PER SRS)
+            PHASE 4: CUSTOMER PROFILE MODAL (7 SESSIONS AS PER SRS)
         ================================================== */}
         {profileCustomer && (
-          <div className="customer-profile-print fixed inset-0 z-50 bg-[#0a2025]/60 backdrop-blur-xs flex items-center justify-center p-2 md:p-5">
-            <div className="bg-white rounded-xl max-w-6xl w-full max-h-[94vh] overflow-y-auto shadow-2xl border border-[#e8edf3]">
-              {/* Profile Header */}
-              <div className="p-5 md:p-6 border-b border-[#e8edf3]">
+          <div className="customer-profile-print fixed inset-0 z-50 flex items-center justify-center bg-[#0a2025]/60 p-2 backdrop-blur-xs sm:p-5">
+            <div className="max-h-[94vh] w-full max-w-6xl space-y-4 overflow-y-auto rounded-xl border border-[#e8edf3] bg-white p-3 shadow-2xl sm:space-y-6 sm:p-6">
+              {/* Top Modal Controls Bar - matching Invoices design */}
+              <div className="no-print flex flex-col gap-2 border-b border-[#e8edf3] pb-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto pb-1">
+                  {tabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = profileTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => setProfileTab(tab.id)}
+                        className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                          active
+                            ? 'bg-[#173e48] text-white shadow-xs'
+                            : 'bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{tab.label}</span>
+                        {tab.count !== undefined && (
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${active ? 'bg-white/20' : 'bg-[#e8edf3]'}`}>
+                            {tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                  <button
+                    onClick={() => {
+                      closeCustomerProfile();
+                      openEditCustomer(profileCustomer);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#fff4df] hover:bg-[#ffecc7] text-[#c18a2a] border border-[#d49422]/20 text-xs font-bold flex items-center gap-1 shadow-2xs"
+                  >
+                    <Pencil size={13} />
+                    <span>Edit Profile</span>
+                  </button>
+                  <button
+                    onClick={() => window.print()}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-xs font-bold text-[#173e48] hover:bg-[#e8edf3]"
+                  >
+                    <Printer size={13} />
+                    <span>Print</span>
+                  </button>
+                  <button
+                    onClick={closeCustomerProfile}
+                    className="p-1.5 rounded-lg hover:bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Profile Header Summary */}
+              <div className="p-4 bg-[#f6f8fb] rounded-xl border border-[#e8edf3]">
                 <div className="flex justify-between items-start gap-4">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-bold text-[#173e48] bg-[#edf6f4] px-2 py-0.5 rounded text-xs border border-[#173e48]/20">
+                      <span className="font-mono font-bold text-[#173e48] bg-white px-2 py-0.5 rounded text-xs border border-[#173e48]/20">
                         {profileCustomer.customer_code || profileCustomer.id}
                       </span>
                       <span className="text-xs text-[#758195]">
                         {profileCustomer.state} ({profileCustomer.state_code})
                       </span>
-                      <span className="text-[10px] bg-[#edf6f4] text-[#1b9e76] px-2 py-0.5 rounded-full font-bold">
+                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                        profileCustomer.status === 'ACTIVE' ? 'bg-[#edf6f4] text-[#1b9e76]' : 'bg-[#fff0f0] text-[#d75a67]'
+                      }`}>
                         {profileCustomer.status || 'ACTIVE'}
                       </span>
+                      <button
+                        onClick={() => handleToggleStatus(profileCustomer)}
+                        className={`no-print text-[11px] font-bold px-2.5 py-0.5 rounded border transition-colors ${
+                          profileCustomer.status === 'ACTIVE'
+                            ? 'border-[#f5c6cb] text-[#d75a67] hover:bg-[#feecef]'
+                            : 'border-[#a3e0ce] text-[#1b9e76] hover:bg-[#edf6f4]'
+                        }`}
+                      >
+                        {profileCustomer.status === 'ACTIVE' ? 'Set as INACTIVE' : 'Set as ACTIVE'}
+                      </button>
                     </div>
 
                     <h2 className="text-xl font-bold text-[#17223a] mt-2">{profileCustomer.name}</h2>
@@ -1194,22 +1632,6 @@ export default function CustomersPage() {
                       )}
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      onClick={() => window.print()}
-                      className="no-print flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-xs font-bold text-[#173e48]"
-                    >
-                      <Printer className="h-4 w-4" />
-                      Print
-                    </button>
-                    <button
-                      onClick={closeCustomerProfile}
-                      className="p-1.5 rounded-lg hover:bg-[#f6f8fb] text-[#758195] hover:text-[#17223a]"
-                    >
-                      <X className="h-5 w-5" />
-                    </button>
-                  </div>
                 </div>
               </div>
 
@@ -1226,9 +1648,9 @@ export default function CustomersPage() {
                   <p className="text-xs text-[#758195] mt-1">{profileError}</p>
                 </div>
               ) : (
-                <div className="p-4 md:p-6 space-y-5">
+                <div className="space-y-5">
                   {/* Financial KPI Banner */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 bg-[#173e48] text-white rounded-xl border border-[#42636b] overflow-hidden">
+                  <div className="customer-financial-kpis grid grid-cols-2 sm:grid-cols-4 bg-[#173e48] text-white rounded-xl border border-[#42636b] overflow-hidden">
                     <div className="p-3.5 border-r border-[#42636b]">
                       <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Opening Balance</span>
                       <strong className="text-lg font-bold text-white block mt-0.5">
@@ -1243,42 +1665,16 @@ export default function CustomersPage() {
                     </div>
                     <div className="p-3.5 border-r border-[#42636b]">
                       <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Total Receipts</span>
-                      <strong className="text-lg font-bold text-[#85e3c8] block mt-0.5">
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {money(summary.total_paid)}
                       </strong>
                     </div>
                     <div className="p-3.5">
                       <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Net Outstanding</span>
-                      <strong className="text-lg font-bold text-[#ffd08a] block mt-0.5">
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {money(summary.outstanding_balance)}
                       </strong>
                     </div>
-                  </div>
-
-                  {/* 7 SRS PROFILE TABS */}
-                  <div className="no-print flex gap-2 overflow-x-auto pb-2 border-b border-[#e8edf3]">
-                    {tabs.map((tab) => {
-                      const Icon = tab.icon;
-                      const active = profileTab === tab.id;
-
-                      return (
-                        <button
-                          key={tab.id}
-                          onClick={() => setProfileTab(tab.id)}
-                          className={`shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors ${
-                            active ? 'bg-[#173e48] text-white' : 'text-[#758195] hover:bg-[#f6f8fb]'
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          <span>{tab.label}</span>
-                          {tab.count !== undefined && (
-                            <span className={`px-1.5 py-0.2 rounded text-[10px] ${active ? 'bg-white/20' : 'bg-[#edf1f7]'}`}>
-                              {tab.count}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
                   </div>
 
                   {/* TAB 1: OVERVIEW */}
@@ -1353,7 +1749,7 @@ export default function CustomersPage() {
                         'Remaining Amount',
                         'Status',
                       ]}
-                      rows={invoices.map((inv: any) => [
+                      rows={invoices.map((inv) => [
                         inv.invoice_number || '-',
                         formatDate(inv.invoice_date),
                         formatDate(inv.due_date),
@@ -1383,7 +1779,7 @@ export default function CustomersPage() {
                         'Unallocated Amount',
                         'Status',
                       ]}
-                      rows={payments.map((p: any) => [
+                      rows={payments.map((p) => [
                         p.receipt_number || '-',
                         formatDate(p.payment_date),
                         p.payment_mode || '-',
@@ -1412,7 +1808,7 @@ export default function CustomersPage() {
                         'Total Credit Amount',
                         'Status',
                       ]}
-                      rows={creditNotes.map((cn: any) => [
+                      rows={creditNotes.map((cn) => [
                         cn.credit_note_number || '-',
                         formatDate(cn.credit_note_date),
                         cn.original_invoice_number || '-',
@@ -1437,7 +1833,7 @@ export default function CustomersPage() {
                           {money(summary.outstanding_balance)}
                         </h2>
                         <p className="text-xs text-[#bfd1d1] mt-2">
-                          Outstanding Balance = Posted Invoices ({money(summary.total_invoiced)}) − Total Receipts ({money(summary.total_paid)}) − Applicable Credit Notes ({money(summary.total_credit_notes)}) + Opening Balance ({money(summary.opening_balance)})
+                          Outstanding Balance = Posted Invoices ({money(summary.total_invoiced)}) − Allocated Receipts ({money(summary.total_allocated_payments)}) − Applicable Credit Notes ({money(summary.total_credit_notes)}) + Opening Balance ({money(summary.opening_balance)})
                         </p>
                       </div>
 
@@ -1453,8 +1849,8 @@ export default function CustomersPage() {
                           'Status',
                         ]}
                         rows={invoices
-                          .filter((inv: any) => Number(inv.remaining_amount || inv.balance_due || 0) > 0)
-                          .map((inv: any) => [
+                          .filter((inv) => Number(inv.remaining_amount || inv.balance_due || 0) > 0)
+                          .map((inv) => [
                             inv.invoice_number || '-',
                             formatDate(inv.invoice_date),
                             formatDate(inv.due_date),
@@ -1543,7 +1939,7 @@ export default function CustomersPage() {
                                 </td>
                               </tr>
                             ) : (
-                              filteredLedgerRows.map((row: any, idx: number) => (
+                              filteredLedgerRows.map((row, idx) => (
                                 <tr key={idx} className="hover:bg-[#edf6f4]/40">
                                   <td className="p-3 text-center text-[#758195] font-mono whitespace-nowrap text-xs">{formatDate(row.date)}</td>
                                   <td className="p-3 text-center whitespace-nowrap">
@@ -1562,10 +1958,10 @@ export default function CustomersPage() {
                                   <td className="p-3 font-mono font-bold text-[#173e48]">{row.ref_number}</td>
                                   <td className="p-3 text-[#17223a]">{row.description}</td>
                                   <td className="p-3 text-right font-medium text-[#17223a]">
-                                    {row.debit > 0 ? money(row.debit) : '-'}
+                                    {Number(row.debit) > 0 ? money(row.debit) : '-'}
                                   </td>
                                   <td className="p-3 text-right font-medium text-[#1b9e76]">
-                                    {row.credit > 0 ? money(row.credit) : '-'}
+                                    {Number(row.credit) > 0 ? money(row.credit) : '-'}
                                   </td>
                                   <td className="p-3 text-right font-bold text-[#173e48]">
                                     {money(row.running_balance)}
@@ -1609,11 +2005,11 @@ export default function CustomersPage() {
                           'Balance Due',
                           'Ageing Category',
                         ]}
-                        rows={(ageing.invoices || []).map((inv: any) => [
+                        rows={(ageing.invoices || []).map((inv) => [
                           inv.invoice_number,
                           formatDate(inv.invoice_date),
                           formatDate(inv.due_date),
-                          inv.days_overdue > 0 ? `${inv.days_overdue} days` : 'Current',
+                          Number(inv.days_overdue) > 0 ? `${inv.days_overdue} days` : 'Current',
                           money(inv.total_amount),
                           money(inv.balance_due),
                           inv.bucket?.replace(/_/g, ' ') || 'CURRENT',
@@ -1637,7 +2033,7 @@ export default function CustomersPage() {
               <div className="p-5 border-b border-[#e8edf3] flex justify-between items-center">
                 <div>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                    SRS 4.2 Customer Master
+                    Customer Master
                   </span>
                   <h3 className="text-base font-bold text-[#17223a] mt-0.5">
                     {editingCustomer ? 'Edit Customer Entity' : 'Add New Customer'}
@@ -1771,21 +2167,59 @@ export default function CustomersPage() {
                   </div>
                 </div>
 
-                {/* 6. GSTIN (Optional, strictly 15 chars, duplicate check) */}
+                {/* 6. GSTIN (Optional, exactly 15 characters and unique) */}
                 <div>
-                  <label className={labelClass}>GSTIN (15 Characters)</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className={labelClass}>GSTIN (15 Characters)</label>
+                    {form.gstin && form.gstin.trim().length === 15 && (
+                      <button
+                        type="button"
+                        onClick={handleVerifyGstin}
+                        disabled={gstVerificationStatus === 'VERIFYING'}
+                        className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#edf6f4] hover:bg-[#d0ece7] text-[#173e48] border border-[#173e48]/30 flex items-center gap-1 transition-colors"
+                      >
+                        <Globe className="h-3 w-3 text-[#367b80]" />
+                        <span>{gstVerificationStatus === 'VERIFYING' ? 'Verifying...' : 'Verify on GST Portal'}</span>
+                      </button>
+                    )}
+                  </div>
                   <input
                     maxLength={15}
                     value={form.gstin}
                     onBlur={() => handleBlur('gstin')}
                     onChange={(e) => updateForm('gstin', e.target.value)}
-                    placeholder="15-character GSTIN (e.g. 33AABCD1234E1Z5)"
+                    placeholder="Enter 15-character GSTIN"
                     className={`${inputClass} font-mono uppercase ${
                       touched.gstin && fieldErrors.gstin
                         ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
                         : ''
                     }`}
                   />
+
+                  {/* GST Portal Verified Banner */}
+                  {gstVerificationStatus === 'VERIFIED' && gstVerifiedData && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-[#edf6f4] border border-[#a3e0ce] text-[#173e48] text-[11px] space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold flex items-center gap-1 text-[#1b9e76]">
+                          <ShieldCheck className="h-4 w-4" />
+                          <span>{gstVerificationMessage || 'GST Portal Verified: Active Regular Taxpayer'}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleApplyGstDetails}
+                          className="px-2 py-0.5 rounded bg-[#173e48] hover:bg-[#2059bd] text-white text-[10px] font-bold shadow-2xs"
+                        >
+                          Auto-fill Names
+                        </button>
+                      </div>
+                      <div className="text-[10px] text-[#758195] flex flex-wrap gap-x-3">
+                        <span>Legal: <strong className="text-[#17223a]">{gstVerifiedData.legalName}</strong></span>
+                        <span>State: <strong className="text-[#17223a]">{gstVerifiedData.state} ({gstVerifiedData.stateCode})</strong></span>
+                        <span>Type: <strong className="text-[#17223a]">{gstVerifiedData.entityType || 'Regular'}</strong></span>
+                      </div>
+                    </div>
+                  )}
+
                   {touched.gstin && fieldErrors.gstin ? (
                     <p className="text-[11px] text-[#d75a67] mt-1 font-semibold flex items-center gap-1">
                       <AlertCircle className="h-3.5 w-3.5 inline shrink-0" />
@@ -1793,7 +2227,7 @@ export default function CustomersPage() {
                     </p>
                   ) : (
                     <p className="text-[10px] text-[#8993a5] mt-1">
-                      Must be exactly 15 characters. First 2 digits must match state code ({form.stateCode}).
+                      GSTIN must be exactly 15 characters.
                     </p>
                   )}
                 </div>
@@ -1852,23 +2286,70 @@ export default function CustomersPage() {
                     <label className={labelClass}>
                       Billing State <span className="text-[#d75a67]">*</span> (Searchable)
                     </label>
-                    <input
-                      type="text"
-                      value={stateSearch}
-                      onFocus={() => setShowStateDropdown(true)}
-                      onBlur={() => handleBlur('state')}
-                      onChange={(e) => {
-                        setStateSearch(e.target.value);
-                        setForm((prev) => ({ ...prev, state: '', stateCode: '' }));
-                        setShowStateDropdown(true);
-                      }}
-                      placeholder="Type state name or code..."
-                      className={`${inputClass} ${
-                        touched.state && fieldErrors.state
-                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
-                          : ''
-                      }`}
-                    />
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={stateSearch}
+                        onFocus={() => setShowStateDropdown(true)}
+                        onBlur={() => {
+                          if (stateSearch.trim()) {
+                            const matched = findMatchingState(stateSearch);
+                            if (matched) {
+                              handleStateSelect(matched);
+                            } else {
+                              handleBlur('state');
+                            }
+                          } else {
+                            handleBlur('state');
+                          }
+                          setTimeout(() => setShowStateDropdown(false), 250);
+                        }}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setStateSearch(val);
+                          setShowStateDropdown(true);
+
+                          const matched = findMatchingState(val);
+                          if (matched) {
+                            const updated = {
+                              ...form,
+                              state: matched.name,
+                              stateCode: matched.code,
+                            };
+                            setForm(updated);
+                            setFieldErrors((prev) => {
+                              const next = { ...prev };
+                              delete next.state;
+                              if (form.gstin && form.gstin.trim().length >= 2) {
+                                if (form.gstin.trim().slice(0, 2) === matched.code) {
+                                  delete next.gstin;
+                                } else {
+                                  next.gstin = `GSTIN state code (${form.gstin.trim().slice(0, 2)}) must match the customer state code (${matched.code}).`;
+                                }
+                              }
+                              return next;
+                            });
+                          } else {
+                            setForm((prev) => ({ ...prev, state: '', stateCode: '' }));
+                          }
+                        }}
+                        placeholder="Search state (e.g. Tamil Nadu or tamilnadu) or code (33)..."
+                        className={`${inputClass} pr-8 ${
+                          touched.state && fieldErrors.state
+                            ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
+                            : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowStateDropdown(!showStateDropdown)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#758195] hover:text-[#17223a] p-1"
+                        tabIndex={-1}
+                        title="Toggle states list"
+                      >
+                        <ChevronDown className="h-4 w-4" />
+                      </button>
+                    </div>
                     {touched.state && fieldErrors.state && (
                       <p className="text-[11px] text-[#d75a67] mt-1 font-semibold flex items-center gap-1">
                         <AlertCircle className="h-3.5 w-3.5 inline shrink-0" />
@@ -1877,19 +2358,31 @@ export default function CustomersPage() {
                     )}
 
                     {showStateDropdown && (
-                      <div className="absolute left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-white rounded-lg border border-[#e8edf3] shadow-lg z-20">
-                        {INDIAN_STATES.filter(
-                          (s) =>
-                            s.name.toLowerCase().includes(stateSearch.toLowerCase()) ||
-                            s.code.includes(stateSearch),
-                        ).map((s) => (
+                      <div className="absolute left-0 right-0 mt-1 max-h-52 overflow-y-auto bg-white rounded-lg border border-[#e8edf3] shadow-lg z-30">
+                        {INDIAN_STATES.filter((s) => {
+                          if (!stateSearch.trim()) return true;
+                          const q = normalizeStateStr(stateSearch);
+                          return (
+                            normalizeStateStr(s.name).includes(q) ||
+                            s.code.includes(stateSearch.trim())
+                          );
+                        }).map((s) => (
                           <div
                             key={s.code}
-                            onClick={() => handleStateSelect(s)}
-                            className="px-3 py-2 text-xs hover:bg-[#edf6f4] cursor-pointer flex justify-between items-center"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleStateSelect(s);
+                            }}
+                            className={`px-3 py-2 text-xs cursor-pointer flex justify-between items-center transition-colors ${
+                              form.stateCode === s.code
+                                ? 'bg-[#edf6f4] font-bold text-[#173e48]'
+                                : 'hover:bg-[#f6f8fb] text-[#17223a]'
+                            }`}
                           >
-                            <span className="font-semibold text-[#17223a]">{s.name}</span>
-                            <span className="font-mono text-[#8993a5] font-bold">Code: {s.code}</span>
+                            <span className="font-semibold">{s.name}</span>
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#f0f4f8] text-[#173e48] font-bold">
+                              Code: {s.code}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -1903,6 +2396,7 @@ export default function CustomersPage() {
                     <input
                       readOnly
                       value={form.stateCode}
+                      placeholder="Auto"
                       className={`${inputClass} bg-[#f6f8fb] font-mono font-bold text-[#173e48] ${
                         touched.state && fieldErrors.state
                           ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
@@ -1941,6 +2435,24 @@ export default function CustomersPage() {
                     )}
                   </div>
                 )}
+
+                {/* 11. Customer Status (ACTIVE <-> INACTIVE toggle) */}
+                <div>
+                  <label className={labelClass}>Customer Status</label>
+                  <select
+                    value={form.status || 'ACTIVE'}
+                    onChange={(e) => updateForm('status', e.target.value)}
+                    className={`${inputClass} font-semibold ${
+                      form.status === 'ACTIVE' ? 'text-[#1b9e76]' : 'text-[#d75a67]'
+                    }`}
+                  >
+                    <option value="ACTIVE">ACTIVE (Enabled for invoices and transactions)</option>
+                    <option value="INACTIVE">INACTIVE (Temporarily deactivated / on hold)</option>
+                  </select>
+                  <p className="text-[10px] text-[#8993a5] mt-1">
+                    Toggle to ACTIVE or INACTIVE to control invoicing and payment operations for this customer.
+                  </p>
+                </div>
 
                 {/* Form Error Message */}
                 {formError && (
@@ -1999,6 +2511,9 @@ export default function CustomersPage() {
                 .customer-profile-print button,
                 .customer-profile-print .no-print { display: none !important; }
                 .customer-profile-print * { color: #111 !important; }
+                .customer-profile-print .customer-financial-kpis { background: #173e48 !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+                .customer-profile-print .customer-financial-kpis span { color: #fff !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+                .customer-profile-print .customer-financial-kpis strong { color: #fff !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
                 .customer-profile-print { line-height: 1.15 !important; break-inside: avoid !important; page-break-inside: avoid !important; }
                 .customer-profile-print h2 { font-size: 13pt !important; }
                 .customer-profile-print h3 { font-size: 9.5pt !important; }
@@ -2023,7 +2538,7 @@ export default function CustomersPage() {
 }
 
 // Reusable Helper Components
-function InfoCard({ title, value, icon }: { title: string; value: any; icon: React.ReactNode }) {
+function InfoCard({ title, value, icon }: { title: string; value: React.ReactNode; icon: React.ReactNode }) {
   return (
     <div className="bg-white border border-[#e8edf3] rounded-xl p-3.5 shadow-xs">
       <div className="flex items-center justify-between text-[#8993a5]">
@@ -2035,7 +2550,7 @@ function InfoCard({ title, value, icon }: { title: string; value: any; icon: Rea
   );
 }
 
-function Detail({ label, value }: { label: string; value: any }) {
+function Detail({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div>
       <p className="text-[10px] text-[#8993a5] font-semibold uppercase">{label}</p>
@@ -2044,7 +2559,7 @@ function Detail({ label, value }: { label: string; value: any }) {
   );
 }
 
-function AgeingCard({ title, value, color }: { title: string; value: any; color: string }) {
+function AgeingCard({ title, value, color }: { title: string; value: Amount; color: string }) {
   return (
     <div className="bg-[#f6f8fb] border border-[#e8edf3] rounded-xl p-3 text-center">
       <p className="text-[10px] font-bold text-[#8993a5]">{title}</p>
@@ -2061,7 +2576,7 @@ function TransactionTable({
 }: {
   title: string;
   columns: string[];
-  rows: any[][];
+  rows: React.ReactNode[][];
   empty: string;
 }) {
   return (

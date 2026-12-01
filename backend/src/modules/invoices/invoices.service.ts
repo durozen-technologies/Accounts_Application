@@ -1,4 +1,4 @@
-import {
+﻿import {
   Injectable,
   NotFoundException,
   BadRequestException,
@@ -15,6 +15,8 @@ import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { AuditService } from '../audit/audit.service';
 import { ReceivablesService } from '../receivables/receivables.service';
+import { TaxRate } from '../gst/entities/tax-rate.entity';
+import { TaxType } from '../../shared/enums/tax-type.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import PDFDocument = require('pdfkit');
@@ -36,7 +38,15 @@ export class InvoicesService {
     @Inject(forwardRef(() => ReceivablesService))
     private readonly receivablesService: ReceivablesService,
     private readonly dataSource: DataSource,
+    @InjectRepository(TaxRate)
+    private readonly taxRateRepository: Repository<TaxRate>,
   ) {}
+
+  private async effectiveRate(type: TaxType, date: string | Date, hsnSac?: string): Promise<number | null> {
+    const when = new Date(date);
+    const rates = await this.taxRateRepository.find({ where: { tax_type: type, is_active: true }, order: { effective_from: 'DESC' } });
+    return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac))?.rate ?? null;
+  }
 
   /**
    * Helper to dynamically calculate and return effective invoice status.
@@ -567,7 +577,7 @@ export class InvoicesService {
    * 5. Invoice-level discount (applied across taxable amount)
    * 6. Configured rounding to nearest whole rupee
    */
-  private calculateTotals(dto: any, isInterState: boolean) {
+  private async calculateTotals(dto: any, isInterState: boolean) {
     const isReverseCharge = !!dto.is_reverse_charge;
     let subtotal = 0;
     let totalLineDiscount = 0;
@@ -617,16 +627,20 @@ export class InvoicesService {
       }
 
       if (lineDiscount > lineSubtotal) {
-        throw new BadRequestException(`Line item #${i + 1} discount (₹${lineDiscount}) cannot exceed line subtotal (₹${lineSubtotal}).`);
+        throw new BadRequestException(`Line item #${i + 1} discount (â‚¹${lineDiscount}) cannot exceed line subtotal (â‚¹${lineSubtotal}).`);
       }
 
       const taxableVal = Math.max(0, Number((lineSubtotal - lineDiscount).toFixed(2)));
-      const taxRate = Number(item.tax_rate) !== undefined && !isNaN(Number(item.tax_rate)) ? Number(item.tax_rate) : 18;
+      const effectiveTaxRate = isInterState
+        ? await this.effectiveRate(TaxType.IGST, dto.invoice_date || new Date(), item.hsn_sac || item.hsn_sac_code)
+        : ((await this.effectiveRate(TaxType.CGST, dto.invoice_date || new Date(), item.hsn_sac || item.hsn_sac_code) || 0) + (await this.effectiveRate(TaxType.SGST, dto.invoice_date || new Date(), item.hsn_sac || item.hsn_sac_code) || 0));
+      const taxRate = item.tax_rate !== undefined && item.tax_rate !== null && !isNaN(Number(item.tax_rate)) ? Number(item.tax_rate) : (effectiveTaxRate ?? 18);
       if (taxRate < 0) {
         throw new BadRequestException(`Line item #${i + 1} tax rate cannot be negative.`);
       }
 
-      const cessRate = Number(item.cess_rate) || 0;
+      const effectiveCessRate = await this.effectiveRate(TaxType.CESS, dto.invoice_date || new Date(), item.hsn_sac || item.hsn_sac_code);
+      const cessRate = item.cess_rate !== undefined && item.cess_rate !== null && !isNaN(Number(item.cess_rate)) ? Number(item.cess_rate) : (effectiveCessRate ?? 0);
       if (cessRate < 0) {
         throw new BadRequestException(`Line item #${i + 1} cess rate cannot be negative.`);
       }
@@ -729,7 +743,7 @@ export class InvoicesService {
       (dto.place_of_supply && companySettings.state_code && dto.place_of_supply !== companySettings.state) ||
       (customer.state_code && companySettings.state_code && customer.state_code !== companySettings.state_code);
 
-    const calculated = this.calculateTotals(dto, !!isInterState);
+    const calculated = await this.calculateTotals(dto, !!isInterState);
 
     // Temporary draft invoice number - Drafts do NOT consume statutory final invoice numbers
     const draftNumber = `DRAFT-${Date.now().toString().slice(-6)}`;
@@ -807,7 +821,7 @@ export class InvoicesService {
       is_reverse_charge:
         dto.is_reverse_charge !== undefined ? !!dto.is_reverse_charge : invoice.is_reverse_charge,
     };
-    const calculated = this.calculateTotals(normalizedDto, !!isInterState);
+    const calculated = await this.calculateTotals(normalizedDto, !!isInterState);
 
     // Delete existing items and insert updated items
     await this.itemRepository.delete({ invoice_id: invoice.id });
@@ -965,7 +979,7 @@ export class InvoicesService {
         financial_year_id: invoice.financial_year_id,
         created_by_id: userId,
         lines: journalLines,
-      });
+      }, manager);
 
       // Update invoice to POSTED
       const oldDraftNumber = invoice.invoice_number;
@@ -996,32 +1010,82 @@ export class InvoicesService {
    * Cancelling reverses the journal entry so cancelled invoices do not count as revenue.
    * Cancellations remain in the audit trail.
    */
-  async cancelInvoice(id: string, reason: string, userId: string): Promise<Invoice> {
-    const invoice = await this.findById(id);
-    if (invoice.status === InvoiceStatus.CANCELLED) {
-      throw new BadRequestException('Invoice is already cancelled');
-    }
-    if (Number(invoice.amount_paid) > 0) {
-      throw new BadRequestException('Cannot cancel invoice with recorded payments. Reverse payments or issue a Credit Note first.');
+  async cancelInvoice(
+    id: string,
+    reason: string,
+    userId: string,
+  ): Promise<Invoice> {
+    const cancellationReason = reason?.trim();
+
+    if (!cancellationReason) {
+      throw new BadRequestException(
+        'Cancellation reason is required',
+      );
     }
 
-    if (invoice.journal_entry_id) {
-      await this.accountingService.reverseJournalEntry(invoice.journal_entry_id, userId, `Invoice cancelled: ${reason}`);
-    }
+    return this.dataSource.transaction(async (manager) => {
+      const repository = manager.getRepository(Invoice);
 
-    invoice.status = InvoiceStatus.CANCELLED;
-    const saved = await this.invoiceRepository.save(invoice);
+      const invoice = await repository
+        .createQueryBuilder('invoice')
+        .where('invoice.id = :id', { id })
+        .setLock('pessimistic_write')
+        .getOne();
 
-    await this.auditService.log({
-      user_id: userId,
-      action: 'INVOICE_CANCELLED',
-      entity_type: 'INVOICE',
-      entity_id: invoice.id,
-      old_values: { status: InvoiceStatus.POSTED },
-      new_values: { status: InvoiceStatus.CANCELLED, cancellation_reason: reason },
+      if (!invoice) {
+        throw new NotFoundException('Invoice not found');
+      }
+
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        throw new BadRequestException(
+          'Invoice is already cancelled',
+        );
+      }
+
+      if (invoice.status !== InvoiceStatus.POSTED) {
+        throw new BadRequestException(
+          'Only posted invoices can be cancelled',
+        );
+      }
+
+      if (Number(invoice.amount_paid) > 0) {
+        throw new BadRequestException(
+          'Cannot cancel invoice with recorded payments. Reverse payments or issue a Credit Note first.',
+        );
+      }
+
+      const previousStatus = invoice.status;
+
+      if (invoice.journal_entry_id) {
+        await this.accountingService.reverseJournalEntry(
+          invoice.journal_entry_id,
+          userId,
+          `Invoice cancelled: ${cancellationReason}`,
+          manager,
+        );
+      }
+
+      invoice.status = InvoiceStatus.CANCELLED;
+
+      const saved = await repository.save(invoice);
+
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'INVOICE_CANCELLED',
+          entity_type: 'INVOICE',
+          entity_id: invoice.id,
+          old_values: { status: previousStatus },
+          new_values: {
+            status: InvoiceStatus.CANCELLED,
+            cancellation_reason: cancellationReason,
+          },
+        },
+        manager,
+      );
+
+      return saved;
     });
-
-    return saved;
   }
 
   /**
@@ -1053,7 +1117,7 @@ export class InvoicesService {
     }
     if (totalAmount > Number(invoice.balance_due)) {
       throw new BadRequestException(
-        `Credit note total (₹${totalAmount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
+        `Credit note total (â‚¹${totalAmount}) cannot exceed invoice balance due (â‚¹${invoice.balance_due}).`,
       );
     }
 
@@ -1121,7 +1185,7 @@ export class InvoicesService {
         financial_year_id: invoice.financial_year_id,
         created_by_id: userId,
         lines: journalLines,
-      });
+      }, manager);
 
       // 3. Save Credit Note
       const creditNote = new CreditNote();
@@ -1197,7 +1261,7 @@ export class InvoicesService {
     }
     if (amount > Number(invoice.balance_due)) {
       throw new BadRequestException(
-        `Payment amount (₹${amount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
+        `Payment amount (â‚¹${amount}) cannot exceed invoice balance due (â‚¹${invoice.balance_due}).`,
       );
     }
 

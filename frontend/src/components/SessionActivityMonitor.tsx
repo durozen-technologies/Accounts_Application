@@ -28,6 +28,9 @@ export default function SessionActivityMonitor() {
   const loggingOutRef = useRef(false);
 
   useEffect(() => {
+    if (window.location.pathname === '/login') return;
+
+    let cancelled = false;
     // Initialize timestamps after the component mounts.
     const now = Date.now();
 
@@ -35,7 +38,15 @@ export default function SessionActivityMonitor() {
     lastHeartbeatRef.current = now;
 
     // Restore authentication state after a browser refresh.
-    void useAuthStore.getState().checkAuth();
+    void useAuthStore.getState().checkAuth().then((authenticated) => {
+      if (!cancelled && !authenticated && window.location.pathname !== '/login') {
+        window.location.replace('/login');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {

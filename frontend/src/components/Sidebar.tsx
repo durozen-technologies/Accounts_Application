@@ -26,6 +26,7 @@ import {
   ChevronRight,
   Menu,
   X,
+  FileX,
 } from 'lucide-react';
 
 import { useAuthStore } from '../store/auth.store';
@@ -43,6 +44,7 @@ const navItems: NavItem[] = [
   { name: 'Receivables', href: '/receivables', icon: ArrowDownToLine },
   { name: 'Purchases (Bills)', href: '/vendor-bills', icon: ShoppingCart },
   { name: 'Vendors', href: '/vendors', icon: Building2 },
+  { name: 'Vendor Debit Notes', href: '/vendor-debit-notes', icon: FileX },
   { name: 'Payables', href: '/payables', icon: ArrowUpFromLine },
   { name: 'Expenses', href: '/expenses', icon: Receipt },
   { name: 'Employees & Payroll', href: '/payroll', icon: Users },

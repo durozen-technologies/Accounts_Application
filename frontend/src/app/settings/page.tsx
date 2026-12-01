@@ -1,4 +1,4 @@
-
+﻿
 'use client';
 
 import React, { useEffect, useState } from 'react';
@@ -21,6 +21,10 @@ import {
   KeyRound,
   UserMinus,
   UserPlus,
+  Plus,
+  Pencil,
+  X,
+  RefreshCw,
 } from 'lucide-react';
 
 interface CompanySettings {
@@ -63,6 +67,7 @@ type ResetPasswordField =
 export default function SettingsPage() {
   const router = useRouter();
   const { user, setUser } = useAuthStore();
+
   const [resolvedUser, setResolvedUser] = useState<any>(null);
   const currentUser = user?.role ? user : resolvedUser;
 
@@ -78,8 +83,23 @@ export default function SettingsPage() {
     email: 'accounts@durozen.com',
   });
 
+  // Financial year state
   const [financialYears, setFinancialYears] = useState<FinancialYear[]>([]);
   const [saving, setSaving] = useState(false);
+
+  const [financialYearForm, setFinancialYearForm] = useState({
+    name: '',
+    start_date: '',
+    end_date: '',
+  });
+
+  const [editingFinancialYearId, setEditingFinancialYearId] = useState('');
+  const [savingFinancialYear, setSavingFinancialYear] = useState(false);
+  const [loadingFinancialYears, setLoadingFinancialYears] = useState(false);
+  const [financialYearFormOpen, setFinancialYearFormOpen] = useState(false);
+
+  const [financialYearMessage, setFinancialYearMessage] = useState('');
+  const [financialYearError, setFinancialYearError] = useState('');
 
   // Own password state
   const [passwordData, setPasswordData] = useState({
@@ -129,8 +149,7 @@ export default function SettingsPage() {
   const [showResetNewPassword, setShowResetNewPassword] = useState(false);
   const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
 
-  // Restore the authenticated user after a browser refresh.
-  // The /auth/me endpoint verifies the existing HTTP-only session cookie.
+  // Restore authenticated user after browser refresh
   useEffect(() => {
     if (user?.role) {
       return;
@@ -141,6 +160,7 @@ export default function SettingsPage() {
     api.get('/auth/me')
       .then((res) => {
         const responseData = res.data?.data ?? res.data;
+
         const authenticatedUser =
           responseData?.user ??
           responseData?.data?.user ??
@@ -160,6 +180,33 @@ export default function SettingsPage() {
     };
   }, [user?.role, setUser]);
 
+  // Load financial years
+  const loadFinancialYears = async () => {
+    setLoadingFinancialYears(true);
+    setFinancialYearError('');
+
+    try {
+      const response = await api.get('/financial-years');
+
+      const responseData =
+        response.data?.data ?? response.data;
+
+      setFinancialYears(
+        Array.isArray(responseData) ? responseData : [],
+      );
+    } catch (err: any) {
+      console.error('Failed to load financial years:', err);
+
+      setFinancialYearError(
+        err.response?.data?.error?.message ||
+        err.response?.data?.message ||
+        'Unable to load financial years.',
+      );
+    } finally {
+      setLoadingFinancialYears(false);
+    }
+  };
+
   // Load company settings and financial years
   useEffect(() => {
     api.get('/company/settings')
@@ -175,14 +222,119 @@ export default function SettingsPage() {
         console.error('Failed to load company settings:', err);
       });
 
-    api.get('/company/financial-years')
-      .then((res) => {
-        setFinancialYears(res.data?.data || []);
-      })
-      .catch((err) => {
-        console.error('Failed to load financial years:', err);
-      });
+    loadFinancialYears();
   }, []);
+
+  // Start creating a financial year
+  const handleAddFinancialYear = () => {
+    setEditingFinancialYearId('');
+    setFinancialYearFormOpen(true);
+
+    setFinancialYearForm({
+      name: '',
+      start_date: '',
+      end_date: '',
+    });
+
+    setFinancialYearMessage('');
+    setFinancialYearError('');
+  };
+
+  // Start editing an existing financial year
+  const handleEditFinancialYear = (fy: FinancialYear) => {
+    setEditingFinancialYearId(fy.id);
+    setFinancialYearFormOpen(true);
+
+    setFinancialYearForm({
+      name: fy.name,
+      start_date: String(fy.start_date).slice(0, 10),
+      end_date: String(fy.end_date).slice(0, 10),
+    });
+
+    setFinancialYearMessage('');
+    setFinancialYearError('');
+  };
+
+  // Cancel financial year form
+  const handleCancelFinancialYear = () => {
+    setEditingFinancialYearId('');
+    setFinancialYearFormOpen(false);
+
+    setFinancialYearForm({
+      name: '',
+      start_date: '',
+      end_date: '',
+    });
+
+    setFinancialYearMessage('');
+    setFinancialYearError('');
+  };
+
+  // Create or update financial year
+  const handleSaveFinancialYear = async (
+    e: React.FormEvent,
+  ) => {
+    e.preventDefault();
+
+    if (currentUser?.role !== 'CEO') {
+      setFinancialYearError(
+        'Only the CEO can create or edit financial years.',
+      );
+      return;
+    }
+
+    setSavingFinancialYear(true);
+    setFinancialYearMessage('');
+    setFinancialYearError('');
+
+    try {
+      const payload = {
+        name: financialYearForm.name.trim(),
+        start_date: financialYearForm.start_date,
+        end_date: financialYearForm.end_date,
+      };
+
+      if (editingFinancialYearId) {
+        await api.put(
+          `/financial-years/${editingFinancialYearId}`,
+          payload,
+        );
+
+        setFinancialYearMessage(
+          'Financial year updated successfully.',
+        );
+      } else {
+        await api.post('/financial-years', payload);
+
+        setFinancialYearMessage(
+          'Financial year created successfully.',
+        );
+      }
+
+      setEditingFinancialYearId('');
+      setFinancialYearFormOpen(false);
+
+      setFinancialYearForm({
+        name: '',
+        start_date: '',
+        end_date: '',
+      });
+
+      await loadFinancialYears();
+
+    } catch (err: any) {
+      const message =
+        err.response?.data?.error?.message ||
+        err.response?.data?.message ||
+        'Unable to save financial year.';
+
+      setFinancialYearError(
+        Array.isArray(message) ? message.join(', ') : message,
+      );
+    } finally {
+      setSavingFinancialYear(false);
+    }
+  };
 
   // Load accountant accounts for CEO
   useEffect(() => {
@@ -332,7 +484,7 @@ export default function SettingsPage() {
     }
   };
 
-  // CEO resets an accountant password without requiring the old password.
+  // CEO resets an accountant password
   const handleResetAccountantPassword = async (
     e: React.FormEvent,
   ) => {
@@ -802,49 +954,246 @@ export default function SettingsPage() {
           </section>
 
           {/* Financial Years */}
-          <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-3">
+          <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
 
-            <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-              <div className="p-2 rounded-lg bg-[#edf6f4] text-[#1b9e76] shrink-0">
-                <Calendar className="h-4 w-4" />
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#e8edf3]">
+
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-lg bg-[#edf6f4] text-[#1b9e76] shrink-0">
+                  <Calendar className="h-4 w-4" />
+                </div>
+
+                <div className="min-w-0">
+                  <h3 className="font-bold text-xs text-[#17223a]">
+                    Financial Years
+                  </h3>
+                  <p className="text-[10px] text-[#758195] mt-0.5">
+                    Manage fiscal periods for reporting and financial records
+                  </p>
+                </div>
               </div>
 
-              <div className="min-w-0">
-                <h3 className="font-bold text-xs text-[#17223a]">
-                  Financial Years
-                </h3>
-                <p className="text-[10px] text-[#758195] mt-0.5">
-                  Fiscal period control for statutory invoice numbering and reporting
-                </p>
+              <div className="flex items-center gap-2">
+
+                <button
+                  type="button"
+                  onClick={loadFinancialYears}
+                  disabled={loadingFinancialYears}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingFinancialYears ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+
+                {currentUser?.role === 'CEO' && (
+                  <button
+                    type="button"
+                    onClick={handleAddFinancialYear}
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-semibold"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Financial Year
+                  </button>
+                )}
+
               </div>
             </div>
 
+            {financialYearMessage && (
+              <p role="status" className="text-xs text-green-700">
+                {financialYearMessage}
+              </p>
+            )}
+
+            {financialYearError && (
+              <p role="alert" className="text-xs text-red-600">
+                {financialYearError}
+              </p>
+            )}
+
+            {/* Create / Edit Form */}
+            {currentUser?.role === 'CEO' && financialYearFormOpen && (
+              <form
+                onSubmit={handleSaveFinancialYear}
+                className="p-3 rounded-lg border border-[#e8edf3] bg-[#fafcfd] space-y-3"
+              >
+
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold text-[#17223a]">
+                    {editingFinancialYearId
+                      ? 'Edit Financial Year'
+                      : 'Create Financial Year'}
+                  </h4>
+
+                  <button
+                    type="button"
+                    onClick={handleCancelFinancialYear}
+                    disabled={savingFinancialYear}
+                    className="p-1 rounded-md text-[#758195] hover:bg-[#edf1f5]"
+                    aria-label="Close financial year form"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                    Financial Year Name
+                  </label>
+
+                  <input
+                    type="text"
+                    required
+                    maxLength={50}
+                    placeholder="Example: 2026-27"
+                    value={financialYearForm.name}
+                    onChange={(e) =>
+                      setFinancialYearForm((prev) => ({
+                        ...prev,
+                        name: e.target.value,
+                      }))
+                    }
+                    disabled={savingFinancialYear}
+                    className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                      Start Date
+                    </label>
+
+                    <input
+                      type="date"
+                      required
+                      value={financialYearForm.start_date}
+                      onChange={(e) =>
+                        setFinancialYearForm((prev) => ({
+                          ...prev,
+                          start_date: e.target.value,
+                        }))
+                      }
+                      disabled={savingFinancialYear}
+                      className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                      End Date
+                    </label>
+
+                    <input
+                      type="date"
+                      required
+                      value={financialYearForm.end_date}
+                      onChange={(e) =>
+                        setFinancialYearForm((prev) => ({
+                          ...prev,
+                          end_date: e.target.value,
+                        }))
+                      }
+                      disabled={savingFinancialYear}
+                      className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
+                    />
+                  </div>
+
+                </div>
+
+                <p className="text-[10px] text-[#758195]">
+                  Indian financial years normally run from 1 April to 31 March of the following year.
+                </p>
+
+                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+
+                  <button
+                    type="button"
+                    onClick={handleCancelFinancialYear}
+                    disabled={savingFinancialYear}
+                    className="px-4 py-2 rounded-md border border-[#e8edf3] text-[#526174] text-xs font-semibold hover:bg-[#f6f8fb] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={savingFinancialYear}
+                    className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-md bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingFinancialYear
+                      ? 'Saving...'
+                      : editingFinancialYearId
+                        ? 'Update Financial Year'
+                        : 'Create Financial Year'}
+                  </button>
+
+                </div>
+              </form>
+            )}
+
+            {/* Financial Year List */}
             <div className="divide-y divide-[#e8edf3] text-xs">
+
               {financialYears.map((fy) => (
                 <div
                   key={fy.id}
-                  className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                  className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
                 >
+
                   <div className="min-w-0">
-                    <span className="font-semibold text-[#17223a]">
+
+                    <p className="font-semibold text-[#17223a]">
                       FY {fy.name}
+                    </p>
+
+                    <p className="text-[10px] text-[#758195] mt-1">
+                      {String(fy.start_date).slice(0, 10)}
+                      {' to '}
+                      {String(fy.end_date).slice(0, 10)}
+                    </p>
+
+                    <span
+                      className={`inline-block mt-1 px-2 py-1 rounded-full text-[10px] font-semibold border ${
+                        fy.status === 'ACTIVE'
+                          ? 'bg-[#edf6f4] text-[#1b9e76] border-[#1b9e76]/20'
+                          : 'bg-[#f6f8fb] text-[#758195] border-[#e8edf3]'
+                      }`}
+                    >
+                      {fy.status}
                     </span>
-                    <span className="text-[10px] text-[#758195] ml-2">
-                      ({fy.start_date} to {fy.end_date})
-                    </span>
+
                   </div>
 
-                  <span className="self-start sm:self-center px-2 py-1 rounded-full text-[10px] font-semibold bg-[#edf6f4] text-[#1b9e76] border border-[#1b9e76]/20">
-                    {fy.status}
-                  </span>
+                  {currentUser?.role === 'CEO' && (
+                    <button
+                      type="button"
+                      onClick={() => handleEditFinancialYear(fy)}
+                      disabled={savingFinancialYear || loadingFinancialYears}
+                      className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      Edit
+                    </button>
+                  )}
+
                 </div>
               ))}
 
-              {financialYears.length === 0 && (
-                <p className="py-4 text-[10px] text-[#758195]">
+              {loadingFinancialYears && financialYears.length === 0 && (
+                <p className="py-4 text-center text-[10px] text-[#758195]">
+                  Loading financial years...
+                </p>
+              )}
+
+              {!loadingFinancialYears && financialYears.length === 0 && (
+                <p className="py-4 text-center text-[10px] text-[#758195]">
                   No financial years available.
                 </p>
               )}
+
             </div>
           </section>
 

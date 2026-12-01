@@ -1,0 +1,6 @@
+export enum ItcStatus {
+  UNREVIEWED = 'UNREVIEWED',
+  ELIGIBLE = 'ELIGIBLE',
+  INELIGIBLE = 'INELIGIBLE',
+  BLOCKED = 'BLOCKED',
+}

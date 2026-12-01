@@ -42,6 +42,12 @@ export class VendorBillItem extends BaseEntity {
   igst_amount: number;
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  cess_rate: number;
+
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  cess_amount: number;
+
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
   total_amount: number;
 
   @ManyToOne(() => VendorBill, (bill) => bill.items, { onDelete: 'CASCADE' })
