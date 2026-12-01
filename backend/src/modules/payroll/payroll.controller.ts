@@ -3,8 +3,11 @@ import { PayrollService } from './payroll.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('payroll')
 export class PayrollController {
   constructor(private readonly payrollService: PayrollService) {}
@@ -26,6 +29,11 @@ export class PayrollController {
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.payrollService.findById(id);
+  }
+  
+  @Post(':id/approve')
+  approvePayroll(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.payrollService.approvePayroll(id, user.id);
   }
 
   @Post(':id/post')

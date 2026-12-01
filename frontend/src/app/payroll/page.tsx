@@ -1,8 +1,11 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
+import EmployeeSensitiveFields, {
+  type SensitiveEmployeeFields,
+} from '../../components/employees/EmployeeSensitiveFields';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
 import {
@@ -20,6 +23,15 @@ import {
   Printer,
 } from 'lucide-react';
 
+const emptySensitiveEmployeeFields = (): SensitiveEmployeeFields => ({
+  pan: '',
+  uan: '',
+  esi_number: '',
+  bank_name: '',
+  bank_account_number: '',
+  bank_ifsc: '',
+});
+
 type EmployeeEditRecord = {
   id: string;
   name: string;
@@ -29,11 +41,20 @@ type EmployeeEditRecord = {
   basic_salary: number | string;
   hra: number | string;
   allowances: number | string;
+  incentives: number | string;
+  deductions: number | string;
 };
 
 type EmployeeStatusRecord = Pick<EmployeeEditRecord, 'id' | 'name'> & {
   status: 'ACTIVE' | 'INACTIVE' | 'TERMINATED';
 };
+type EmployeeEmploymentStatus = EmployeeStatusRecord['status'];
+
+const EMPLOYEE_STATUS_OPTIONS: EmployeeEmploymentStatus[] = [
+  'ACTIVE',
+  'INACTIVE',
+  'TERMINATED',
+];
 
 type EmployeeDetailsRecord = {
   employee_code: string | null;
@@ -45,6 +66,61 @@ type EmployeeDetailsRecord = {
   basic_salary: number | string | null;
   hra: number | string | null;
   allowances: number | string | null;
+  incentives: number | string | null;
+  deductions: number | string | null;
+};
+
+type SalaryAdvanceStatus =
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'ACTIVE'
+  | 'COMPLETED'
+  | 'CANCELLED';
+
+type EmployeeSalaryAdvance = {
+  id: string;
+  employee_id: string;
+  advance_amount: string;
+  reason: string;
+  request_date: string;
+  recovery_start_month: string;
+  monthly_recovery_amount: string;
+  number_of_instalments: number;
+  expected_final_recovery_month: string;
+  final_instalment_amount: string;
+  recovered_amount: string;
+  outstanding_balance: string;
+  status: SalaryAdvanceStatus;
+  approved_by_id: string | null;
+  approved_at: string | null;
+  rejected_by_id: string | null;
+  rejected_at: string | null;
+};
+
+type SalaryAdvanceForm = {
+  advance_amount: string;
+  reasonCategory: string;
+  additionalDetails: string;
+  request_date: string;
+  recovery_start_month: string;
+  number_of_instalments: string;
+};
+
+type SalaryAdvanceSchedule = {
+  monthlyRecoveryAmount: string;
+  finalInstalmentAmount: string;
+};
+
+type SalaryAdvanceAction =
+  | 'approve'
+  | 'reject'
+  | 'activate'
+  | 'cancel'
+  | 'complete';
+
+type ApiEnvelope<T> = {
+  data: T;
 };
 
 type EmployeeUpdateError = {
@@ -56,6 +132,136 @@ type EmployeeUpdateError = {
     };
   };
 };
+
+const salaryAdvanceActionLabels: Record<SalaryAdvanceAction, string> = {
+  approve: 'Approve',
+  reject: 'Reject',
+  activate: 'Activate',
+  cancel: 'Cancel',
+  complete: 'Complete',
+};
+
+const salaryAdvanceReasonOptions = [
+  'Medical Emergency',
+  'Education Fees',
+  'Family Emergency',
+  'House Rent / Housing',
+  'Travel Expenses',
+  'Personal Expenses',
+  'Other',
+] as const;
+
+const MAX_SUPPORTED_SALARY_ADVANCE_CENTS = BigInt(2 ** 45) * BigInt(100);
+
+function getLocalDateInputValue(): string {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function emptySalaryAdvanceForm(): SalaryAdvanceForm {
+  return {
+    advance_amount: '',
+    reasonCategory: '',
+    additionalDetails: '',
+    request_date: '',
+    recovery_start_month: '',
+    number_of_instalments: '',
+  };
+}
+
+function salaryAdvanceAmountToCents(value: string): bigint | null {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return null;
+
+  const cents =
+    BigInt(match[1]) * BigInt(100) +
+    BigInt((match[2] ?? '').padEnd(2, '0') || '0');
+  return cents > BigInt(0) && cents <= MAX_SUPPORTED_SALARY_ADVANCE_CENTS
+    ? cents
+    : null;
+}
+
+function centsToSalaryAdvanceAmount(cents: bigint): string {
+  const whole = cents / BigInt(100);
+  const fraction = String(cents % BigInt(100)).padStart(2, '0');
+  return `${whole}.${fraction}`;
+}
+
+function calculateSalaryAdvanceSchedule(
+  amount: string,
+  instalments: string,
+): SalaryAdvanceSchedule | null {
+  const advanceCents = salaryAdvanceAmountToCents(amount);
+  if (!advanceCents || !/^[1-9]\d*$/.test(instalments)) return null;
+
+  const instalmentCount = Number(instalments);
+  if (!Number.isSafeInteger(instalmentCount)) return null;
+
+  const count = BigInt(instalmentCount);
+  const monthlyCents = (advanceCents + count - BigInt(1)) / count;
+  const finalInstalmentCents =
+    advanceCents - monthlyCents * (count - BigInt(1));
+  if (finalInstalmentCents <= BigInt(0)) return null;
+
+  return {
+    monthlyRecoveryAmount: centsToSalaryAdvanceAmount(monthlyCents),
+    finalInstalmentAmount: centsToSalaryAdvanceAmount(finalInstalmentCents),
+  };
+}
+
+function formatSalaryAdvanceAmount(value: string): string {
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return '—';
+
+  const whole = match[2].replace(/^0+(?=\d)/, '');
+  const fraction = (match[3] ?? '').padEnd(2, '0');
+  if (whole.length <= 3) {
+    return `${match[1] ? '-' : ''}₹${whole}.${fraction}`;
+  }
+
+  const lastThree = whole.slice(-3);
+  let leadingDigits = whole.slice(0, -3);
+  const groups: string[] = [];
+  while (leadingDigits.length > 2) {
+    groups.unshift(leadingDigits.slice(-2));
+    leadingDigits = leadingDigits.slice(0, -2);
+  }
+  if (leadingDigits) groups.unshift(leadingDigits);
+  return `${match[1] ? '-' : ''}₹${groups.join(',')},${lastThree}.${fraction}`;
+}
+
+function formatSalaryAdvanceMonth(value: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(value);
+  if (!match) return value || '-';
+  return new Intl.DateTimeFormat('en-IN', {
+    month: 'short',
+    year: 'numeric',
+  }).format(new Date(Number(match[1]), Number(match[2]) - 1, 1));
+}
+
+function isZeroSalaryAdvanceAmount(value: string): boolean {
+  return /^0(?:\.0{1,2})?$/.test(value.trim());
+}
+
+function salaryAdvanceStatusClass(status: SalaryAdvanceStatus): string {
+  if (status === 'APPROVED' || status === 'ACTIVE' || status === 'COMPLETED') {
+    return 'border-[#1b9e76]/20 bg-[#edf6f4] text-[#16815f]';
+  }
+  if (status === 'REJECTED' || status === 'CANCELLED') {
+    return 'border-[#d75a67]/20 bg-[#fff0f1] text-[#b84855]';
+  }
+  return 'border-[#d49422]/20 bg-[#fff4df] text-[#a87218]';
+}
+
+function salaryAdvanceErrorMessage(error: unknown, fallback: string): string {
+  if (typeof error === 'object' && error !== null) {
+    const message = (error as EmployeeUpdateError).response?.data?.error
+      ?.message;
+    if (Array.isArray(message)) return message.join(', ');
+    if (typeof message === 'string' && message) return message;
+  }
+  return error instanceof Error && error.message ? error.message : fallback;
+}
 
 type PayslipEmployee = {
   employee_code?: string | null;
@@ -71,9 +277,13 @@ type PayslipItem = {
   basic?: number | string | null;
   hra?: number | string | null;
   allowances?: number | string | null;
+  incentives?: number | string | null;
   gross?: number | string | null;
+  employee_deductions?: number | string | null;
   pf?: number | string | null;
+  esi?: number | string | null;
   tds?: number | string | null;
+  advance_recovery?: number | string | null;
   total_deductions?: number | string | null;
   net_pay?: number | string | null;
   status?: string | null;
@@ -109,6 +319,34 @@ const escapeHtml = (value: unknown) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+function getOptionalSalaryFields(
+  fields: Record<string, string>,
+): Record<string, number> {
+  return Object.entries(fields).reduce<Record<string, number>>(
+    (result, [field, value]) => {
+      if (value.trim() !== '') {
+        result[field] = Number(value);
+      }
+      return result;
+    },
+    {},
+  );
+}
+
+function getOptionalSensitiveEmployeeFields(
+  fields: SensitiveEmployeeFields,
+): Partial<SensitiveEmployeeFields> {
+  return (Object.keys(fields) as Array<keyof SensitiveEmployeeFields>).reduce(
+    (result, field) => {
+      const value = fields[field].trim();
+      const normalized = field === 'bank_ifsc' ? value.toUpperCase() : value;
+      if (normalized) result[field] = normalized;
+      return result;
+    },
+    {} as Partial<SensitiveEmployeeFields>,
+  );
+}
+
 const isEmployeeDetailsRecord = (
   value: unknown,
 ): value is EmployeeDetailsRecord => {
@@ -138,7 +376,9 @@ const isEmployeeDetailsRecord = (
       record.status === 'TERMINATED') &&
     isAmount(record.basic_salary) &&
     isAmount(record.hra) &&
-    isAmount(record.allowances)
+    isAmount(record.allowances) &&
+    isAmount(record.incentives) &&
+    isAmount(record.deductions)
   );
 };
 
@@ -148,6 +388,9 @@ export default function PayrollPage() {
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedRun, setSelectedRun] = useState<any | null>(null);
+  const [payrollActionRunId, setPayrollActionRunId] = useState<string | null>(
+    null,
+  );
   const [selectedEmployee, setSelectedEmployee] =
     useState<EmployeeEditRecord | null>(null);
   const [employeeDetails, setEmployeeDetails] =
@@ -160,6 +403,34 @@ export default function PayrollPage() {
   >(null);
   const [isEmployeeDetailsModalOpen, setIsEmployeeDetailsModalOpen] =
     useState(false);
+  const [employeeDetailsEmployeeId, setEmployeeDetailsEmployeeId] = useState<
+    string | null
+  >(null);
+  const salaryAdvanceHistoryRequestId = useRef(0);
+  const [employeeSalaryAdvances, setEmployeeSalaryAdvances] = useState<
+    EmployeeSalaryAdvance[]
+  >([]);
+  const [employeeSalaryAdvancesLoading, setEmployeeSalaryAdvancesLoading] =
+    useState(false);
+  const [employeeSalaryAdvancesError, setEmployeeSalaryAdvancesError] =
+    useState<string | null>(null);
+  const [showSalaryAdvanceForm, setShowSalaryAdvanceForm] = useState(false);
+  const [salaryAdvanceForm, setSalaryAdvanceForm] =
+    useState<SalaryAdvanceForm>(emptySalaryAdvanceForm);
+  const [salaryAdvanceFormError, setSalaryAdvanceFormError] = useState<
+    string | null
+  >(null);
+  const [isCreatingSalaryAdvance, setIsCreatingSalaryAdvance] = useState(false);
+  const [salaryAdvanceNotice, setSalaryAdvanceNotice] = useState<string | null>(
+    null,
+  );
+  const [salaryAdvanceActionError, setSalaryAdvanceActionError] = useState<
+    string | null
+  >(null);
+  const [salaryAdvanceAction, setSalaryAdvanceAction] = useState<{
+    id: string;
+    action: SalaryAdvanceAction;
+  } | null>(null);
   const [isPayslipsModalOpen, setIsPayslipsModalOpen] = useState(false);
   const [payslipsLoadingRunId, setPayslipsLoadingRunId] = useState<string | null>(null);
   const [payslipsError, setPayslipsError] = useState<string | null>(null);
@@ -179,6 +450,8 @@ export default function PayrollPage() {
     basic_salary: '',
     hra: '',
     allowances: '',
+    incentives: '',
+    deductions: '',
   });
 
   // New employee modal
@@ -186,9 +459,20 @@ export default function PayrollPage() {
   const [empName, setEmpName] = useState('');
   const [empDept, setEmpDept] = useState('Engineering');
   const [empDesignation, setEmpDesignation] = useState('Software Engineer');
+  const [empJoiningDate, setEmpJoiningDate] = useState('');
+  const [empStatus, setEmpStatus] = useState<EmployeeEmploymentStatus | ''>('');
+  const [empStatusError, setEmpStatusError] = useState<string | null>(null);
   const [basicSalary, setBasicSalary] = useState('50000');
   const [hra, setHra] = useState('20000');
   const [allowances, setAllowances] = useState('10000');
+  const [incentives, setIncentives] = useState('');
+  const [deductions, setDeductions] = useState('');
+
+  // Sensitive values stay local to the forms; API responses never prefill them.
+  const [newEmployeeSensitive, setNewEmployeeSensitive] =
+    useState<SensitiveEmployeeFields>(emptySensitiveEmployeeFields);
+  const [editEmployeeSensitive, setEditEmployeeSensitive] =
+    useState<SensitiveEmployeeFields>(emptySensitiveEmployeeFields);
 
   // Disburse salary modal
   const [payingItem, setPayingItem] = useState<any | null>(null);
@@ -218,6 +502,16 @@ export default function PayrollPage() {
     loadData();
   }, []);
 
+  useEffect(() => {
+    void Promise.resolve().then(() => {
+      setSalaryAdvanceForm((current) =>
+        current.request_date
+          ? current
+          : { ...current, request_date: getLocalDateInputValue() },
+      );
+    });
+  }, []);
+
   const handleCalculatePayroll = async () => {
     const month = new Date().getMonth() + 1;
     const year = new Date().getFullYear();
@@ -233,17 +527,45 @@ export default function PayrollPage() {
   };
 
   const handlePostPayroll = async (runId: string) => {
-    if (!confirm('Approve and post payroll journal entry to General Ledger?')) return;
+    if (payrollActionRunId) return;
+    if (
+      !confirm(
+        'Post this approved payroll journal entry to the General Ledger?',
+      )
+    )
+      return;
+    setPayrollActionRunId(runId);
     try {
       await api.post(`/payroll/${runId}/post`);
       alert('Payroll journal posted to ledger! Salary liability created.');
-      loadData();
+      await loadData();
       if (selectedRun && selectedRun.id === runId) {
         const updated = await api.get(`/payroll/${runId}`);
         setSelectedRun(updated.data?.data || null);
       }
     } catch (err: any) {
       alert(err.response?.data?.error?.message || 'Failed to post payroll');
+    } finally {
+      setPayrollActionRunId(null);
+    }
+  };
+
+  const handleApprovePayroll = async (runId: string) => {
+    if (payrollActionRunId) return;
+    if (!confirm('Approve this calculated payroll run?')) return;
+    setPayrollActionRunId(runId);
+    try {
+      await api.post(`/payroll/${runId}/approve`);
+      alert('Payroll run approved successfully!');
+      await loadData();
+      if (selectedRun && selectedRun.id === runId) {
+        const updated = await api.get(`/payroll/${runId}`);
+        setSelectedRun(updated.data?.data || null);
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.error?.message || 'Failed to approve payroll');
+    } finally {
+      setPayrollActionRunId(null);
     }
   };
 
@@ -269,26 +591,57 @@ export default function PayrollPage() {
 
   const handleCreateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
+    const name = empName.trim();
+    const department = empDept.trim();
+    const designation = empDesignation.trim();
+    if (!name || !department || !designation) {
+      alert(
+        'Name, department, and designation must not be blank or whitespace only.',
+      );
+      return;
+    }
+    if (!empStatus) {
+      setEmpStatusError('Select an employment status.');
+      return;
+    }
+    setEmpStatusError(null);
+
     try {
       await api.post('/employees', {
-        name: empName,
-        department: empDept,
-        designation: empDesignation,
+        name,
+        department,
+        designation,
+        status: empStatus,
         basic_salary: Number(basicSalary),
-        hra: Number(hra),
-        allowances: Number(allowances),
-        joining_date: new Date(),
+        ...getOptionalSalaryFields({ hra, allowances, incentives, deductions }),
+        joining_date: empJoiningDate,
+
+        ...getOptionalSensitiveEmployeeFields(newEmployeeSensitive),
       });
       alert('Employee created successfully!');
       setShowEmpModal(false);
       setEmpName('');
+      setEmpJoiningDate('');
+      setEmpStatus('');
+      setEmpStatusError(null);
+      setIncentives('');
+      setDeductions('');
+      setNewEmployeeSensitive(emptySensitiveEmployeeFields());
       loadData();
     } catch (err: any) {
       alert(err.response?.data?.error?.message || 'Failed to create employee');
     }
   };
 
+  const closeCreateEmployeeModal = () => {
+    setShowEmpModal(false);
+    setEmpStatus('');
+    setEmpStatusError(null);
+    setNewEmployeeSensitive(emptySensitiveEmployeeFields());
+  };
+
   const handleOpenEditEmployee = (employee: EmployeeEditRecord) => {
+    setEditEmployeeSensitive(emptySensitiveEmployeeFields());
     setEditEmployeeForm({
       name: employee.name ?? '',
       department: employee.department ?? '',
@@ -299,17 +652,67 @@ export default function PayrollPage() {
       basic_salary: String(employee.basic_salary ?? ''),
       hra: String(employee.hra ?? ''),
       allowances: String(employee.allowances ?? ''),
+      incentives: String(employee.incentives ?? ''),
+      deductions: String(employee.deductions ?? ''),
     });
     setSelectedEmployee(employee);
+  };
+
+  const closeEditEmployeeModal = () => {
+    if (isUpdatingEmployee) return;
+    setSelectedEmployee(null);
+    setEditEmployeeSensitive(emptySensitiveEmployeeFields());
+  };
+
+  const loadEmployeeSalaryAdvances = async (employeeId: string) => {
+    const requestId = ++salaryAdvanceHistoryRequestId.current;
+    setEmployeeSalaryAdvancesLoading(true);
+    setEmployeeSalaryAdvancesError(null);
+    try {
+      const response = await api.get<ApiEnvelope<EmployeeSalaryAdvance[]>>(
+        '/payroll/advances',
+      );
+      const data = response.data?.data;
+      if (!Array.isArray(data)) {
+        throw new Error('Salary advance history response was invalid.');
+      }
+      if (requestId === salaryAdvanceHistoryRequestId.current) {
+        setEmployeeSalaryAdvances(
+          data.filter((advance) => advance.employee_id === employeeId),
+        );
+      }
+    } catch (error: unknown) {
+      console.error(error);
+      if (requestId === salaryAdvanceHistoryRequestId.current) {
+        setEmployeeSalaryAdvancesError(
+          salaryAdvanceErrorMessage(
+            error,
+            'Salary advance history could not be loaded. Please try again.',
+          ),
+        );
+      }
+    } finally {
+      if (requestId === salaryAdvanceHistoryRequestId.current) {
+        setEmployeeSalaryAdvancesLoading(false);
+      }
+    }
   };
 
   const handleViewEmployeeDetails = async (employeeId: string) => {
     if (employeeDetailsLoadingId) return;
 
     setIsEmployeeDetailsModalOpen(true);
+    setEmployeeDetailsEmployeeId(employeeId);
     setEmployeeDetails(null);
     setEmployeeDetailsError(null);
     setEmployeeDetailsLoadingId(employeeId);
+    setEmployeeSalaryAdvances([]);
+    setEmployeeSalaryAdvancesError(null);
+    setSalaryAdvanceNotice(null);
+    setSalaryAdvanceActionError(null);
+    setShowSalaryAdvanceForm(false);
+    setSalaryAdvanceForm(emptySalaryAdvanceForm());
+    void loadEmployeeSalaryAdvances(employeeId);
 
     try {
       const response = await api.get(`/employees/${employeeId}`);
@@ -331,23 +734,193 @@ export default function PayrollPage() {
     }
   };
 
+  const handleCreateSalaryAdvance = async (
+    event: React.FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    setSalaryAdvanceFormError(null);
+    if (!employeeDetailsEmployeeId || employeeDetails?.status !== 'ACTIVE') {
+      setSalaryAdvanceFormError('A salary advance request requires an active employee.');
+      return;
+    }
+    if (salaryAdvanceAmountToCents(salaryAdvanceForm.advance_amount) === null) {
+      setSalaryAdvanceFormError(
+        'Enter a positive advance amount within the supported limit, with up to two decimal places.',
+      );
+      return;
+    }
+    const reasonCategory = salaryAdvanceForm.reasonCategory.trim();
+    const additionalDetails = salaryAdvanceForm.additionalDetails.trim();
+    if (!reasonCategory) {
+      setSalaryAdvanceFormError('Select a reason for the salary advance.');
+      return;
+    }
+    if (reasonCategory === 'Other' && !additionalDetails) {
+      setSalaryAdvanceFormError(
+        'Additional Details are required when the reason is Other.',
+      );
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(salaryAdvanceForm.request_date)) {
+      setSalaryAdvanceFormError('Enter a valid request date.');
+      return;
+    }
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(salaryAdvanceForm.recovery_start_month)) {
+      setSalaryAdvanceFormError('Select a valid recovery start month.');
+      return;
+    }
+    if (!/^[1-9]\d*$/.test(salaryAdvanceForm.number_of_instalments)) {
+      setSalaryAdvanceFormError('Enter a positive whole number of instalments.');
+      return;
+    }
+    const instalments = Number(salaryAdvanceForm.number_of_instalments);
+    if (!Number.isSafeInteger(instalments)) {
+      setSalaryAdvanceFormError('The instalment count is outside the supported range.');
+      return;
+    }
+    const schedule = calculateSalaryAdvanceSchedule(
+      salaryAdvanceForm.advance_amount,
+      salaryAdvanceForm.number_of_instalments,
+    );
+    if (!schedule) {
+      setSalaryAdvanceFormError(
+        'The advance amount and instalment count cannot form a valid recovery schedule.',
+      );
+      return;
+    }
+    const reason = additionalDetails
+      ? `${reasonCategory} - ${additionalDetails}`
+      : reasonCategory;
+
+    setIsCreatingSalaryAdvance(true);
+    try {
+      const response = await api.post<ApiEnvelope<EmployeeSalaryAdvance>>(
+        '/payroll/advances',
+        {
+          employee_id: employeeDetailsEmployeeId,
+          advance_amount: salaryAdvanceForm.advance_amount.trim(),
+          reason,
+          request_date: salaryAdvanceForm.request_date,
+          recovery_start_month: salaryAdvanceForm.recovery_start_month,
+          monthly_recovery_amount: schedule.monthlyRecoveryAmount,
+          number_of_instalments: instalments,
+        },
+      );
+      const createdAdvance = response.data?.data;
+      if (
+        !createdAdvance?.id ||
+        createdAdvance.employee_id !== employeeDetailsEmployeeId
+      ) {
+        throw new Error('The created salary advance response was invalid.');
+      }
+      salaryAdvanceHistoryRequestId.current += 1;
+      setEmployeeSalaryAdvancesLoading(false);
+      setEmployeeSalaryAdvances((current) => [createdAdvance, ...current]);
+      setSalaryAdvanceForm(emptySalaryAdvanceForm());
+      setShowSalaryAdvanceForm(false);
+      setSalaryAdvanceNotice('Salary advance request created.');
+    } catch (error: unknown) {
+      console.error(error);
+      setSalaryAdvanceFormError(
+        salaryAdvanceErrorMessage(
+          error,
+          'Unable to create the salary advance request.',
+        ),
+      );
+    } finally {
+      setIsCreatingSalaryAdvance(false);
+    }
+  };
+
+  const handleSalaryAdvanceAction = async (
+    advance: EmployeeSalaryAdvance,
+    action: SalaryAdvanceAction,
+  ) => {
+    if (salaryAdvanceAction) return;
+    const label = salaryAdvanceActionLabels[action];
+    if (
+      !confirm(
+        `${label} the salary advance for ${employeeDetails?.name ?? 'this employee'}?`,
+      )
+    ) {
+      return;
+    }
+
+    setSalaryAdvanceAction({ id: advance.id, action });
+    setSalaryAdvanceActionError(null);
+    try {
+      const response = await api.post<ApiEnvelope<EmployeeSalaryAdvance>>(
+        `/payroll/advances/${encodeURIComponent(advance.id)}/${action}`,
+      );
+      const updatedAdvance = response.data?.data;
+      if (
+        !updatedAdvance?.id ||
+        updatedAdvance.id !== advance.id ||
+        updatedAdvance.employee_id !== employeeDetailsEmployeeId
+      ) {
+        throw new Error('The updated salary advance response was invalid.');
+      }
+      setEmployeeSalaryAdvances((current) =>
+        current.map((item) =>
+          item.id === updatedAdvance.id ? updatedAdvance : item,
+        ),
+      );
+    } catch (error: unknown) {
+      console.error(error);
+      setSalaryAdvanceActionError(
+        salaryAdvanceErrorMessage(
+          error,
+          `Unable to ${label.toLocaleLowerCase()} this salary advance.`,
+        ),
+      );
+    } finally {
+      setSalaryAdvanceAction(null);
+    }
+  };
+
+  const handleCloseEmployeeDetails = () => {
+    salaryAdvanceHistoryRequestId.current += 1;
+    setIsEmployeeDetailsModalOpen(false);
+    setEmployeeDetailsEmployeeId(null);
+    setEmployeeSalaryAdvancesLoading(false);
+    setShowSalaryAdvanceForm(false);
+    setSalaryAdvanceFormError(null);
+    setSalaryAdvanceActionError(null);
+  };
+
   const handleUpdateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedEmployee || isUpdatingEmployee) return;
 
+    const name = editEmployeeForm.name.trim();
+    const department = editEmployeeForm.department.trim();
+    const designation = editEmployeeForm.designation.trim();
+    if (!name || !department || !designation) {
+      alert(
+        'Name, department, and designation must not be blank or whitespace only.',
+      );
+      return;
+    }
+
     setIsUpdatingEmployee(true);
     try {
       await api.put(`/employees/${selectedEmployee.id}`, {
-        name: editEmployeeForm.name,
-        department: editEmployeeForm.department,
-        designation: editEmployeeForm.designation,
+        name,
+        department,
+        designation,
         joining_date: editEmployeeForm.joining_date,
         basic_salary: Number(editEmployeeForm.basic_salary),
-        hra: Number(editEmployeeForm.hra),
-        allowances: Number(editEmployeeForm.allowances),
+        ...getOptionalSalaryFields({
+          hra: editEmployeeForm.hra,
+          allowances: editEmployeeForm.allowances,
+          incentives: editEmployeeForm.incentives,
+          deductions: editEmployeeForm.deductions,
+        }),
+        ...getOptionalSensitiveEmployeeFields(editEmployeeSensitive),
       });
       alert('Employee updated successfully!');
       setSelectedEmployee(null);
+      setEditEmployeeSensitive(emptySensitiveEmployeeFields());
       await loadData();
     } catch (err: unknown) {
       const message = (err as EmployeeUpdateError).response?.data?.error?.message;
@@ -472,6 +1045,8 @@ export default function PayrollPage() {
     <title>${escapeHtml(title)}</title>
     <style>
       @page { size: A4 portrait; margin: 12mm; }
+      .employee-payslip { break-inside: avoid; page-break-inside: avoid; }
+      .employee-payslip.page-break { break-after: page; page-break-after: always; }
       body { font-family: Arial, sans-serif; color: #17223a; margin: 0; }
       h1 { font-size: 20px; margin: 0 0 4px; }
       h2 { font-size: 14px; margin: 0 0 8px; }
@@ -518,11 +1093,15 @@ export default function PayrollPage() {
       ['Basic', item.basic],
       ['HRA', item.hra],
       ['Allowances', item.allowances],
+      ['Incentives', item.incentives],
       ['Gross Earnings', item.gross],
     ];
     const deductions = [
+      ['Other Deductions', item.employee_deductions],
       ['PF', item.pf],
       ['TDS', item.tds],
+      ['ESI', item.esi],
+      ['Advance Recovery', item.advance_recovery],
       ['Total Deductions', item.total_deductions],
     ];
     return `
@@ -581,88 +1160,30 @@ export default function PayrollPage() {
 
   const handlePrintAllPayslips = () => {
     if (!payslipsData || !Array.isArray(payslipsData.payslips)) return;
+
     const run = payslipsData.run ?? {};
-    const company = (payslipsData.company ?? {}) as Record<string, unknown>;
-    const companyName = getCompanyName(company);
-    const companyAddress = getCompanyAddress(company);
     const period = getPayslipPeriod(run);
     const payslips = payslipsData.payslips;
 
-    const rows = payslips
-      .map((item) => {
-        const employee = item.employee ?? {};
-        return `<tr>
-          <td>${escapeHtml(employee.employee_code ?? '-')}</td>
-          <td>${escapeHtml(employee.name ?? '-')}</td>
-          <td>${escapeHtml(employee.department ?? '-')}</td>
-          <td>${escapeHtml(employee.designation ?? '-')}</td>
-          <td class="num">${escapeHtml(formatINR(item.basic ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.hra ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.allowances ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.gross ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.pf ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.tds ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.total_deductions ?? 0))}</td>
-          <td class="num">${escapeHtml(formatINR(item.net_pay ?? 0))}</td>
-          <td>${escapeHtml(item.status ?? '-')}</td>
-        </tr>`;
+    if (payslips.length === 0) {
+      openPrintWindow(
+        `Payslips - ${period}`,
+        '<h1>Payslips</h1><p>No payslips are available for this payroll run.</p>',
+      );
+      return;
+    }
+
+    // Print each employee as a separate, readable A4 payslip instead of
+    // squeezing all 17 columns into one landscape table.
+    const bodyHtml = payslips
+      .map((item, index) => {
+        const pageBreakClass =
+          index < payslips.length - 1 ? 'employee-payslip page-break' : 'employee-payslip';
+        return `<section class="${pageBreakClass}">${buildIndividualPayslipHtml(item)}</section>`;
       })
       .join('');
 
-    const html = `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>Payslips - ${escapeHtml(period)}</title>
-    <style>
-      @page { size: A4 landscape; margin: 10mm; }
-      body { font-family: Arial, sans-serif; color: #17223a; margin: 0; }
-      h1 { font-size: 20px; margin: 0 0 4px; }
-      p { margin: 2px 0; font-size: 12px; color: #4b5563; }
-      .meta { margin: 10px 0 14px; font-size: 12px; color: #17223a; }
-      table { width: 100%; border-collapse: collapse; font-size: 10px; table-layout: fixed; }
-      th, td { border: 1px solid #d8dee8; padding: 5px 6px; text-align: left; vertical-align: top; word-wrap: break-word; }
-      th { background: #f6f8fb; }
-      .num { text-align: right; white-space: nowrap; }
-      .empty { padding: 24px; text-align: center; color: #6b7280; border: 1px solid #d8dee8; }
-      thead { display: table-header-group; }
-      tr { break-inside: avoid; page-break-inside: avoid; }
-    </style>
-  </head>
-  <body>
-    <h1>Payslips</h1>
-    <p><strong>${escapeHtml(companyName)}</strong></p>
-    ${companyAddress ? `<p>${escapeHtml(companyAddress)}</p>` : ''}
-    <div class="meta">
-      <div><strong>Payroll Period:</strong> ${escapeHtml(period)}</div>
-      <div><strong>Run Status:</strong> ${escapeHtml(run.status ?? '-')}</div>
-      <div><strong>Employees:</strong> ${escapeHtml(String(payslips.length))}</div>
-    </div>
-    ${payslips.length === 0 ? '<div class="empty">No payslips are available for this payroll run.</div>' : `<table>
-      <thead>
-        <tr>
-          <th style="width:10%">Employee Code</th><th style="width:12%">Name</th><th style="width:10%">Department</th><th style="width:10%">Designation</th>
-          <th style="width:7%" class="num">Basic</th><th style="width:7%" class="num">HRA</th><th style="width:7%" class="num">Allowances</th><th style="width:7%" class="num">Gross</th>
-          <th style="width:6%" class="num">PF</th><th style="width:6%" class="num">TDS</th><th style="width:8%" class="num">Total Ded.</th><th style="width:7%" class="num">Net Pay</th><th style="width:6%">Status</th>
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table>`}
-  </body>
-</html>`;
-
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      alert('Unable to open the print window. Please allow pop-ups and try again.');
-      return;
-    }
-    printWindow.document.open();
-    printWindow.document.write(html);
-    printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
-      printWindow.print();
-    }, 250);
+    openPrintWindow(`Payslips - ${period}`, bodyHtml);
   };
 
   const loadPdfLibs = async () => {
@@ -755,6 +1276,7 @@ export default function PayrollPage() {
           ['Basic', formatPdfAmount(item.basic)],
           ['HRA', formatPdfAmount(item.hra)],
           ['Allowances', formatPdfAmount(item.allowances)],
+          ['Incentives', formatPdfAmount(item.incentives)],
           ['Gross Earnings', formatPdfAmount(item.gross)],
         ],
         theme: 'grid',
@@ -770,8 +1292,11 @@ export default function PayrollPage() {
         startY: y,
         head: [['Deductions', 'Amount']],
         body: [
+          ['Other Deductions', formatPdfAmount(item.employee_deductions)],
           ['PF', formatPdfAmount(item.pf)],
+          ['ESI', formatPdfAmount(item.esi)],
           ['TDS', formatPdfAmount(item.tds)],
+          ['Advance Recovery', formatPdfAmount(item.advance_recovery)],
           ['Total Deductions', formatPdfAmount(item.total_deductions)],
         ],
         theme: 'grid',
@@ -840,7 +1365,7 @@ export default function PayrollPage() {
           startY: y,
           head: [[
             'Employee Code', 'Name', 'Department', 'Designation',
-            'Basic', 'HRA', 'Allowances', 'Gross', 'PF', 'TDS', 'Total Deductions', 'Net Pay', 'Status',
+            'Basic', 'HRA', 'Allowances', 'Incentives', 'Gross', 'Other Deductions', 'PF', 'ESI', 'TDS', 'Advance Recovery', 'Total Deductions', 'Net Pay', 'Status',
           ]],
           body: payslips.map((item) => {
             const employee = item.employee ?? {};
@@ -852,9 +1377,13 @@ export default function PayrollPage() {
               formatPdfAmount(item.basic),
               formatPdfAmount(item.hra),
               formatPdfAmount(item.allowances),
+              formatPdfAmount(item.incentives),
               formatPdfAmount(item.gross),
+              formatPdfAmount(item.employee_deductions),
               formatPdfAmount(item.pf),
+              formatPdfAmount(item.esi),
               formatPdfAmount(item.tds),
+              formatPdfAmount(item.advance_recovery),
               formatPdfAmount(item.total_deductions),
               formatPdfAmount(item.net_pay),
               String(item.status ?? '-'),
@@ -866,6 +1395,7 @@ export default function PayrollPage() {
           columnStyles: {
             4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' },
             8: { halign: 'right' }, 9: { halign: 'right' }, 10: { halign: 'right' }, 11: { halign: 'right' },
+            12: { halign: 'right' }, 13: { halign: 'right' },
           },
           margin: { left: 10, right: 10, top: 12, bottom: 12 },
           rowPageBreak: 'avoid',
@@ -882,6 +1412,11 @@ export default function PayrollPage() {
     }
   };
 
+  const salaryAdvanceSchedule = calculateSalaryAdvanceSchedule(
+    salaryAdvanceForm.advance_amount,
+    salaryAdvanceForm.number_of_instalments,
+  );
+
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
       <Sidebar />
@@ -890,7 +1425,7 @@ export default function PayrollPage() {
         <Header
           eyebrow="HUMAN CAPITAL & PAYROLL"
           title="Employees & Monthly Payroll"
-          subtitle="Manage salary structures, monthly payroll runs & statutory deduction journals"
+          subtitle="Manage salary structures, employee deductions & monthly payroll runs"
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
@@ -898,12 +1433,17 @@ export default function PayrollPage() {
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div>
               <h2 className="text-sm font-bold text-[#17223a]">Monthly Payroll Runs</h2>
-              <p className="text-xs text-[#758195]">Gross salary, PF deductions & net payout control</p>
+              <p className="text-xs text-[#758195]">Gross salary, employee deductions & net payout control</p>
             </div>
 
             <div className="flex items-center gap-2.5">
               <button
-                onClick={() => setShowEmpModal(true)}
+                onClick={() => {
+                  setEmpStatus('');
+                  setEmpStatusError(null);
+                  setNewEmployeeSensitive(emptySensitiveEmployeeFields());
+                  setShowEmpModal(true);
+                }}
                 className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white border border-[#e8edf3] text-[#17223a] text-xs font-semibold hover:bg-[#f6f8fb] shadow-xs transition-colors"
               >
                 <PlusCircle className="h-4 w-4 text-[#758195]" />
@@ -928,7 +1468,7 @@ export default function PayrollPage() {
                     <th className="py-3.5 px-4">Period</th>
                     <th className="py-3.5 px-4">Total Employees</th>
                     <th className="py-3.5 px-4 text-right">Total Gross Salary</th>
-                    <th className="py-3.5 px-4 text-right">PF & Deductions</th>
+                    <th className="py-3.5 px-4 text-right">Total Deductions</th>
                     <th className="py-3.5 px-4 text-right">Net Payable</th>
                     <th className="py-3.5 px-4 text-center">Status</th>
                     <th className="py-3.5 px-4 text-center">Actions</th>
@@ -988,10 +1528,27 @@ export default function PayrollPage() {
                             </button>
                             {run.status === 'CALCULATED' && (
                               <button
-                                onClick={() => handlePostPayroll(run.id)}
-                                className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md font-bold text-[10px] flex items-center gap-1 transition-colors"
+                                onClick={() =>
+                                  void handleApprovePayroll(run.id)
+                                }
+                                disabled={payrollActionRunId !== null}
+                                className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md font-bold text-[10px] flex items-center gap-1 transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                               >
-                                <Send className="h-3 w-3" /> Post Journal
+                                {payrollActionRunId === run.id
+                                  ? 'Approving...'
+                                  : 'Approve'}
+                              </button>
+                            )}
+                            {run.status === 'APPROVED' && (
+                              <button
+                                onClick={() => void handlePostPayroll(run.id)}
+                                disabled={payrollActionRunId !== null}
+                                className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md font-bold text-[10px] flex items-center gap-1 transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                <Send className="h-3 w-3" />
+                                {payrollActionRunId === run.id
+                                  ? 'Posting...'
+                                  : 'Post Journal'}
                               </button>
                             )}
                           </div>
@@ -1033,7 +1590,12 @@ export default function PayrollPage() {
                   <div className="mt-3 pt-2 border-t border-[#e8edf3] flex justify-between text-xs">
                     <span className="text-[#758195]">Gross Monthly:</span>
                     <span className="font-bold text-[#17223a]">
-                      {formatINR(Number(emp.basic_salary) + Number(emp.hra) + Number(emp.allowances))}
+                      {formatINR(
+                        Number(emp.basic_salary) +
+                          Number(emp.hra) +
+                          Number(emp.allowances) +
+                          Number(emp.incentives ?? 0),
+                      )}
                     </span>
                   </div>
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -1125,8 +1687,9 @@ export default function PayrollPage() {
                       <th className="p-3">Employee</th>
                       <th className="p-3 text-right">Basic</th>
                       <th className="p-3 text-right">HRA & Allowances</th>
+                      <th className="p-3 text-right">Incentives</th>
                       <th className="p-3 text-right">Gross Earnings</th>
-                      <th className="p-3 text-right">PF Deduction (12%)</th>
+                      <th className="p-3 text-right">Total Deductions</th>
                       <th className="p-3 text-right font-bold text-[#173e48]">Net Pay</th>
                       <th className="p-3 text-center">Payment</th>
                     </tr>
@@ -1144,8 +1707,9 @@ export default function PayrollPage() {
                         <td className="p-3 text-right text-[#758195]">
                           {formatINR(Number(itm.hra) + Number(itm.allowances))}
                         </td>
+                        <td className="p-3 text-right text-[#17223a]">{formatINR(itm.incentives)}</td>
                         <td className="p-3 text-right font-medium text-[#17223a]">{formatINR(itm.gross_earnings)}</td>
-                        <td className="p-3 text-right text-[#d75a67]">-{formatINR(itm.pf_deduction)}</td>
+                        <td className="p-3 text-right text-[#d75a67]">{formatINR(itm.total_deductions)}</td>
                         <td className="p-3 text-right font-bold text-[#173e48]">
                           {formatINR(itm.net_pay)}
                         </td>
@@ -1299,8 +1863,28 @@ export default function PayrollPage() {
                           </div>
                           <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
                             <div className="rounded-lg border border-[#e8edf3] bg-white p-3"><p className="font-semibold text-[#758195]">Employee</p><p className="mt-1 font-medium text-[#17223a]">{selectedPayslipItem.employee?.name ?? '-'} ({selectedPayslipItem.employee?.employee_code ?? '-'})</p><p className="text-[#758195]">{selectedPayslipItem.employee?.department ?? '-'} ? {selectedPayslipItem.employee?.designation ?? '-'}</p></div>
-                            <div className="rounded-lg border border-[#e8edf3] bg-white p-3"><p className="font-semibold text-[#758195]">Earnings</p><p className="mt-1 text-[#17223a]">Basic: {formatINR(selectedPayslipItem.basic ?? 0)}</p><p className="text-[#17223a]">HRA: {formatINR(selectedPayslipItem.hra ?? 0)}</p><p className="text-[#17223a]">Allowances: {formatINR(selectedPayslipItem.allowances ?? 0)}</p><p className="font-semibold text-[#17223a]">Gross: {formatINR(selectedPayslipItem.gross ?? 0)}</p></div>
-                            <div className="rounded-lg border border-[#e8edf3] bg-white p-3"><p className="font-semibold text-[#758195]">Deductions</p><p className="mt-1 text-[#17223a]">PF: {formatINR(selectedPayslipItem.pf ?? 0)}</p><p className="text-[#17223a]">TDS: {formatINR(selectedPayslipItem.tds ?? 0)}</p><p className="font-semibold text-[#17223a]">Total: {formatINR(selectedPayslipItem.total_deductions ?? 0)}</p></div>
+                            <div className="rounded-lg border border-[#e8edf3] bg-white p-3"><p className="font-semibold text-[#758195]">Earnings</p><p className="mt-1 text-[#17223a]">Basic: {formatINR(selectedPayslipItem.basic ?? 0)}</p><p className="text-[#17223a]">HRA: {formatINR(selectedPayslipItem.hra ?? 0)}</p><p className="text-[#17223a]">Allowances: {formatINR(selectedPayslipItem.allowances ?? 0)}</p><p className="text-[#17223a]">Incentives: {formatINR(selectedPayslipItem.incentives ?? 0)}</p><p className="font-semibold text-[#17223a]">Gross: {formatINR(selectedPayslipItem.gross ?? 0)}</p></div>
+                            <div className="rounded-lg border border-[#e8edf3] bg-white p-3">
+                              <p className="font-semibold text-[#758195]">Deductions</p>
+                              <p className="mt-1 text-[#17223a]">
+                                Other Deductions: {formatINR(selectedPayslipItem.employee_deductions ?? 0)}
+                              </p>
+                              <p className="text-[#17223a]">
+                                PF: {formatINR(selectedPayslipItem.pf ?? 0)}
+                              </p>
+                              <p className="text-[#17223a]">
+                                ESI: {formatINR(selectedPayslipItem.esi ?? 0)}
+                              </p>
+                              <p className="text-[#17223a]">
+                                TDS: {formatINR(selectedPayslipItem.tds ?? 0)}
+                              </p>
+                              <p className="text-[#17223a]">
+                                Advance Recovery: {formatINR(selectedPayslipItem.advance_recovery ?? 0)}
+                              </p>
+                              <p className="font-semibold text-[#17223a]">
+                                Total: {formatINR(selectedPayslipItem.total_deductions ?? 0)}
+                              </p>
+                            </div>
                             <div className="rounded-lg border border-[#e8edf3] bg-white p-3"><p className="font-semibold text-[#758195]">Net Pay & Status</p><p className="mt-1 text-base font-bold text-[#173e48]">{formatINR(selectedPayslipItem.net_pay ?? 0)}</p><p className="text-[#17223a]">Payment Status: {selectedPayslipItem.status ?? '-'}</p></div>
                           </div>
                           <p className="text-[11px] text-[#758195]">Sensitive employee identity and bank details are not displayed.</p>
@@ -1317,9 +1901,13 @@ export default function PayrollPage() {
                                 <th className="p-3 text-right">Basic</th>
                                 <th className="p-3 text-right">HRA</th>
                                 <th className="p-3 text-right">Allowances</th>
+                                <th className="p-3 text-right">Incentives</th>
                                 <th className="p-3 text-right">Gross</th>
+                                <th className="p-3 text-right">Other Deductions</th>
                                 <th className="p-3 text-right">PF</th>
+                                <th className="p-3 text-right">ESI</th>
                                 <th className="p-3 text-right">TDS</th>
+                                <th className="p-3 text-right">Advance Recovery</th>
                                 <th className="p-3 text-right">Total Deductions</th>
                                 <th className="p-3 text-right font-bold text-[#173e48]">Net Pay</th>
                                 <th className="p-3 text-center">Payment Status</th>
@@ -1344,10 +1932,26 @@ export default function PayrollPage() {
                                     <td className="p-3 text-right text-[#17223a]">{formatINR(item.basic ?? 0)}</td>
                                     <td className="p-3 text-right text-[#17223a]">{formatINR(item.hra ?? 0)}</td>
                                     <td className="p-3 text-right text-[#17223a]">{formatINR(item.allowances ?? 0)}</td>
+                                    <td className="p-3 text-right text-[#17223a]">{formatINR(item.incentives ?? 0)}</td>
                                     <td className="p-3 text-right font-medium text-[#17223a]">{formatINR(item.gross ?? 0)}</td>
-                                    <td className="p-3 text-right text-[#d75a67]">{formatINR(item.pf ?? 0)}</td>
-                                    <td className="p-3 text-right text-[#d75a67]">{formatINR(item.tds ?? 0)}</td>
-                                    <td className="p-3 text-right text-[#d75a67]">{formatINR(item.total_deductions ?? 0)}</td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.employee_deductions ?? 0)}
+                                    </td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.pf ?? 0)}
+                                    </td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.esi ?? 0)}
+                                    </td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.tds ?? 0)}
+                                    </td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.advance_recovery ?? 0)}
+                                    </td>
+                                    <td className="p-3 text-right text-[#d75a67]">
+                                      {formatINR(item.total_deductions ?? 0)}
+                                    </td>
                                     <td className="p-3 text-right font-bold text-[#173e48]">{formatINR(item.net_pay ?? 0)}</td>
                                     <td className="p-3 text-center">
                                       <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#f6f8fb] border border-[#e8edf3] text-[#17223a]">
@@ -1393,12 +1997,6 @@ export default function PayrollPage() {
                 <div className="flex justify-between">
                   <span className="text-[#758195]">Employee:</span>
                   <span className="font-semibold text-[#17223a]">{payingItem.employee?.name}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#758195]">Bank Account:</span>
-                  <span className="font-mono text-[#17223a]">
-                    {payingItem.employee?.bank_name} - {payingItem.employee?.bank_account_number}
-                  </span>
                 </div>
                 <div className="flex justify-between font-bold text-[#173e48] pt-1.5 border-t border-[#e8edf3]">
                   <span>Net Salary Amount:</span>
@@ -1446,15 +2044,18 @@ export default function PayrollPage() {
         {/* Employee Details Modal */}
         {isEmployeeDetailsModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0a2025]/50 p-4 backdrop-blur-xs">
-            <div className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-xl border border-[#e8edf3] bg-white p-6 shadow-2xl">
+            <div className="max-h-[90vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-xl border border-[#e8edf3] bg-white p-6 shadow-2xl">
               <div className="flex items-center justify-between border-b border-[#e8edf3] pb-2">
                 <h3 className="text-sm font-bold text-[#17223a]">
                   Employee Details
                 </h3>
                 <button
                   type="button"
-                  onClick={() => setIsEmployeeDetailsModalOpen(false)}
-                  className="text-[#758195] transition-colors hover:text-[#17223a]"
+                  disabled={
+                    isCreatingSalaryAdvance || salaryAdvanceAction !== null
+                  }
+                  onClick={handleCloseEmployeeDetails}
+                  className="text-[#758195] transition-colors hover:text-[#17223a] disabled:cursor-not-allowed disabled:opacity-50"
                   aria-label="Close employee details"
                 >
                   <X className="h-5 w-5" />
@@ -1536,7 +2137,522 @@ export default function PayrollPage() {
                         : formatINR(employeeDetails.allowances)}
                     </dd>
                   </div>
+                  <div>
+                    <dt className="font-semibold text-[#758195]">Incentives</dt>
+                    <dd className="mt-1 font-medium text-[#17223a]">
+                      {employeeDetails.incentives === null
+                        ? '-'
+                        : formatINR(employeeDetails.incentives)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="font-semibold text-[#758195]">Deductions</dt>
+                    <dd className="mt-1 font-medium text-[#17223a]">
+                      {employeeDetails.deductions === null
+                        ? '-'
+                        : formatINR(employeeDetails.deductions)}
+                    </dd>
+                  </div>
                 </dl>
+              )}
+
+              {employeeDetailsEmployeeId && !employeeDetailsLoadingId && (
+                <section className="space-y-4 border-t border-[#e8edf3] pt-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-[#17223a]">
+                        Salary Advances
+                      </h4>
+                      <p className="mt-1 text-xs text-[#758195]">
+                        Advance agreements and recovery history for this employee.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={employeeDetails?.status !== 'ACTIVE'}
+                      onClick={() => {
+                        setSalaryAdvanceForm({
+                          ...emptySalaryAdvanceForm(),
+                          request_date: getLocalDateInputValue(),
+                        });
+                        setSalaryAdvanceFormError(null);
+                        setSalaryAdvanceNotice(null);
+                        setShowSalaryAdvanceForm((visible) => !visible);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#173e48] px-3 py-2 text-xs font-semibold text-white hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <PlusCircle className="h-4 w-4" />
+                      Add Salary Advance
+                    </button>
+                  </div>
+
+                  {employeeDetails?.status !== 'ACTIVE' && (
+                    <p className="text-xs text-[#758195]">
+                      New salary advance requests are available for active employees.
+                    </p>
+                  )}
+
+                  {salaryAdvanceNotice && (
+                    <p
+                      role="status"
+                      className="rounded-lg border border-[#1b9e76]/20 bg-[#edf6f4] px-3 py-2 text-xs text-[#16815f]"
+                    >
+                      {salaryAdvanceNotice}
+                    </p>
+                  )}
+
+                  {showSalaryAdvanceForm && employeeDetails && (
+                    <form
+                      onSubmit={handleCreateSalaryAdvance}
+                      className="space-y-3 rounded-lg border border-[#e8edf3] bg-[#f9fafc] p-4"
+                    >
+                      <div className="text-xs text-[#758195]">
+                        Request for{' '}
+                        <span className="font-semibold text-[#17223a]">
+                          {employeeDetails.name}
+                        </span>
+                        {employeeDetails.employee_code
+                          ? ` (${employeeDetails.employee_code})`
+                          : ''}
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Advance Amount (INR)
+                          </span>
+                          <input
+                            required
+                            type="text"
+                            inputMode="decimal"
+                            value={salaryAdvanceForm.advance_amount}
+                            onChange={(event) =>
+                              setSalaryAdvanceForm((current) => ({
+                                ...current,
+                                advance_amount: event.target.value,
+                              }))
+                            }
+                            placeholder="0.00"
+                            className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Monthly Recovery (INR)
+                          </span>
+                          <input
+                            type="text"
+                            readOnly
+                            value={
+                              salaryAdvanceSchedule
+                                ? formatSalaryAdvanceAmount(
+                                    salaryAdvanceSchedule.monthlyRecoveryAmount,
+                                  )
+                                : ''
+                            }
+                            placeholder="Enter a valid amount and instalment count"
+                            aria-label="Calculated monthly recovery amount"
+                            className="w-full rounded-lg border border-[#e8edf3] bg-[#f1f3f6] px-3 py-2 text-xs text-[#17223a]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Final Instalment (INR)
+                          </span>
+                          <input
+                            type="text"
+                            readOnly
+                            value={
+                              salaryAdvanceSchedule
+                                ? formatSalaryAdvanceAmount(
+                                    salaryAdvanceSchedule.finalInstalmentAmount,
+                                  )
+                                : ''
+                            }
+                            placeholder="Calculated from the schedule"
+                            aria-label="Calculated final instalment amount"
+                            className="w-full rounded-lg border border-[#e8edf3] bg-[#f1f3f6] px-3 py-2 text-xs text-[#17223a]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Number of Instalments
+                          </span>
+                          <input
+                            required
+                            type="number"
+                            inputMode="numeric"
+                            min="1"
+                            step="1"
+                            value={salaryAdvanceForm.number_of_instalments}
+                            onChange={(event) =>
+                              setSalaryAdvanceForm((current) => ({
+                                ...current,
+                                number_of_instalments: event.target.value,
+                              }))
+                            }
+                            className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Request Date
+                          </span>
+                          <input
+                            required
+                            type="date"
+                            value={salaryAdvanceForm.request_date}
+                            onChange={(event) =>
+                              setSalaryAdvanceForm((current) => ({
+                                ...current,
+                                request_date: event.target.value,
+                              }))
+                            }
+                            className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                          />
+                        </label>
+                        <label className="block sm:col-span-2">
+                          <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                            Recovery Start Month
+                          </span>
+                          <input
+                            required
+                            type="month"
+                            value={salaryAdvanceForm.recovery_start_month}
+                            onChange={(event) =>
+                              setSalaryAdvanceForm((current) => ({
+                                ...current,
+                                recovery_start_month: event.target.value,
+                              }))
+                            }
+                            className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                          />
+                        </label>
+                      </div>
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                          Reason
+                        </span>
+                        <select
+                          required
+                          value={salaryAdvanceForm.reasonCategory}
+                          onChange={(event) =>
+                            setSalaryAdvanceForm((current) => ({
+                              ...current,
+                              reasonCategory: event.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                        >
+                          <option value="" disabled>
+                            Select a reason
+                          </option>
+                          {salaryAdvanceReasonOptions.map((reason) => (
+                            <option key={reason} value={reason}>
+                              {reason}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-semibold text-[#17223a]">
+                          Additional Details
+                          {salaryAdvanceForm.reasonCategory === 'Other'
+                            ? ' (required for Other)'
+                            : ' (optional)'}
+                        </span>
+                        <textarea
+                          required={
+                            salaryAdvanceForm.reasonCategory === 'Other'
+                          }
+                          rows={2}
+                          value={salaryAdvanceForm.additionalDetails}
+                          onChange={(event) =>
+                            setSalaryAdvanceForm((current) => ({
+                              ...current,
+                              additionalDetails: event.target.value,
+                            }))
+                          }
+                          className="w-full resize-y rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
+                        />
+                      </label>
+                      {salaryAdvanceFormError && (
+                        <p
+                          role="alert"
+                          className="rounded-lg border border-[#d75a67]/20 bg-[#fff0f1] px-3 py-2 text-xs text-[#b84855]"
+                        >
+                          {salaryAdvanceFormError}
+                        </p>
+                      )}
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSalaryAdvanceForm(false);
+                            setSalaryAdvanceFormError(null);
+                          }}
+                          className="rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs font-semibold text-[#758195] hover:bg-[#f6f8fb]"
+                        >
+                          Close
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isCreatingSalaryAdvance}
+                          className="rounded-lg bg-[#173e48] px-3 py-2 text-xs font-semibold text-white hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {isCreatingSalaryAdvance
+                            ? 'Submitting...'
+                            : 'Create Request'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {salaryAdvanceActionError && (
+                    <p
+                      role="alert"
+                      className="rounded-lg border border-[#d75a67]/20 bg-[#fff0f1] px-3 py-2 text-xs text-[#b84855]"
+                    >
+                      {salaryAdvanceActionError}
+                    </p>
+                  )}
+
+                  {employeeSalaryAdvancesLoading ? (
+                    <p className="py-4 text-center text-xs text-[#758195]" role="status">
+                      Loading salary advance history...
+                    </p>
+                  ) : employeeSalaryAdvancesError ? (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#d75a67]/20 bg-[#fff0f1] p-3 text-xs text-[#b84855]"
+                    >
+                      <span>{employeeSalaryAdvancesError}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void loadEmployeeSalaryAdvances(
+                            employeeDetailsEmployeeId,
+                          )
+                        }
+                        className="font-bold underline"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : employeeSalaryAdvances.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-[#d8dee8] p-4 text-center text-xs text-[#758195]">
+                      No salary advances for this employee.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {employeeSalaryAdvances.map((advance) => (
+                        <article
+                          key={advance.id}
+                          className="space-y-3 rounded-lg border border-[#e8edf3] p-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span
+                              className={`inline-flex rounded-full border px-2 py-1 text-[10px] font-bold ${salaryAdvanceStatusClass(advance.status)}`}
+                            >
+                              {advance.status.replaceAll('_', ' ')}
+                            </span>
+                            <span className="text-[11px] text-[#758195]">
+                              Requested {formatDate(advance.request_date)}
+                            </span>
+                          </div>
+                          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs sm:grid-cols-3">
+                            <div>
+                              <dt className="font-semibold text-[#758195]">Advance Amount</dt>
+                              <dd className="mt-1 font-bold text-[#17223a]">
+                                {formatSalaryAdvanceAmount(advance.advance_amount)}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="font-semibold text-[#758195]">Monthly Recovery</dt>
+                              <dd className="mt-1 font-medium text-[#17223a]">
+                                {formatSalaryAdvanceAmount(
+                                  advance.monthly_recovery_amount,
+                                )}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="font-semibold text-[#758195]">Instalments</dt>
+                              <dd className="mt-1 font-medium text-[#17223a]">
+                                {advance.number_of_instalments}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="font-semibold text-[#758195]">Final Instalment</dt>
+                              <dd className="mt-1 font-medium text-[#17223a]">
+                                {formatSalaryAdvanceAmount(
+                                  advance.final_instalment_amount,
+                                )}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="font-semibold text-[#758195]">Outstanding</dt>
+                              <dd className="mt-1 font-medium text-[#17223a]">
+                                {formatSalaryAdvanceAmount(
+                                  advance.outstanding_balance,
+                                )}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="font-semibold text-[#758195]">
+                                Recovery Period
+                              </dt>
+                              <dd className="mt-1 font-medium text-[#17223a]">
+                                {formatSalaryAdvanceMonth(
+                                  advance.recovery_start_month,
+                                )}{' '}
+                                –{' '}
+                                {formatSalaryAdvanceMonth(
+                                  advance.expected_final_recovery_month,
+                                )}
+                              </dd>
+                            </div>
+                          </dl>
+                          <div className="space-y-1 border-t border-[#e8edf3] pt-3 text-xs">
+                            <p>
+                              <span className="font-semibold text-[#758195]">
+                                Reason:{' '}
+                              </span>
+                              <span className="whitespace-pre-wrap text-[#17223a]">
+                                {advance.reason}
+                              </span>
+                            </p>
+                            {advance.approved_by_id && (
+                              <p className="text-[#758195]">
+                                Approved by {advance.approved_by_id}
+                                {advance.approved_at
+                                  ? ` on ${formatDate(advance.approved_at)}`
+                                  : ''}
+                              </p>
+                            )}
+                            {advance.rejected_by_id && (
+                              <p className="text-[#758195]">
+                                Rejected by {advance.rejected_by_id}
+                                {advance.rejected_at
+                                  ? ` on ${formatDate(advance.rejected_at)}`
+                                  : ''}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap justify-end gap-2 border-t border-[#e8edf3] pt-3">
+                            {advance.status === 'PENDING_APPROVAL' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'reject',
+                                    )
+                                  }
+                                  className="rounded-lg border border-[#d75a67]/25 px-3 py-1.5 text-xs font-semibold text-[#b84855] hover:bg-[#fff0f1] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'reject'
+                                    ? 'Rejecting...'
+                                    : 'Reject'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'approve',
+                                    )
+                                  }
+                                  className="rounded-lg bg-[#173e48] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#214e58] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'approve'
+                                    ? 'Approving...'
+                                    : 'Approve'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'cancel',
+                                    )
+                                  }
+                                  className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-xs font-semibold text-[#758195] hover:bg-[#f6f8fb] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'cancel'
+                                    ? 'Cancelling...'
+                                    : 'Cancel'}
+                                </button>
+                              </>
+                            )}
+                            {advance.status === 'APPROVED' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'activate',
+                                    )
+                                  }
+                                  className="rounded-lg bg-[#173e48] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#214e58] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'activate'
+                                    ? 'Activating...'
+                                    : 'Activate'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'cancel',
+                                    )
+                                  }
+                                  className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-xs font-semibold text-[#758195] hover:bg-[#f6f8fb] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'cancel'
+                                    ? 'Cancelling...'
+                                    : 'Cancel'}
+                                </button>
+                              </>
+                            )}
+                            {advance.status === 'ACTIVE' &&
+                              isZeroSalaryAdvanceAmount(
+                                advance.outstanding_balance,
+                              ) && (
+                                <button
+                                  type="button"
+                                  disabled={salaryAdvanceAction !== null}
+                                  onClick={() =>
+                                    void handleSalaryAdvanceAction(
+                                      advance,
+                                      'complete',
+                                    )
+                                  }
+                                  className="rounded-lg bg-[#173e48] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#214e58] disabled:opacity-60"
+                                >
+                                  {salaryAdvanceAction?.id === advance.id &&
+                                  salaryAdvanceAction.action === 'complete'
+                                    ? 'Completing...'
+                                    : 'Complete'}
+                                </button>
+                              )}
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
               )}
             </div>
           </div>
@@ -1545,13 +2661,13 @@ export default function PayrollPage() {
         {/* Edit Employee Modal */}
         {selectedEmployee && (
           <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
+            <div className="bg-white rounded-xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
               <div className="flex items-center justify-between pb-2 border-b border-[#e8edf3]">
                 <h3 className="font-bold text-sm text-[#17223a]">Edit Employee</h3>
                 <button
                   type="button"
                   disabled={isUpdatingEmployee}
-                  onClick={() => setSelectedEmployee(null)}
+                  onClick={closeEditEmployeeModal}
                   className="text-[#758195] hover:text-[#17223a] transition-colors disabled:opacity-50"
                   aria-label="Close edit employee modal"
                 >
@@ -1654,13 +2770,50 @@ export default function PayrollPage() {
                       className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
                     />
                   </div>
+                  <div>
+                    <label className="block font-bold text-[#17223a] mb-1">Incentives (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editEmployeeForm.incentives}
+                      onChange={(e) =>
+                        setEditEmployeeForm({ ...editEmployeeForm, incentives: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-[#17223a] mb-1">Deductions (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editEmployeeForm.deductions}
+                      onChange={(e) =>
+                        setEditEmployeeForm({ ...editEmployeeForm, deductions: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                    />
+                  </div>
                 </div>
+
+                <EmployeeSensitiveFields
+                  value={editEmployeeSensitive}
+                  mode="edit"
+                  onChange={(field, value) =>
+                    setEditEmployeeSensitive((current) => ({
+                      ...current,
+                      [field]: value,
+                    }))
+                  }
+                />
 
                 <div className="pt-2 flex justify-end gap-2">
                   <button
                     type="button"
                     disabled={isUpdatingEmployee}
-                    onClick={() => setSelectedEmployee(null)}
+                    onClick={closeEditEmployeeModal}
                     className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold hover:bg-[#edf6f4]/50 transition-colors disabled:opacity-50"
                   >
                     Cancel
@@ -1681,10 +2834,10 @@ export default function PayrollPage() {
         {/* Add Employee Modal */}
         {showEmpModal && (
           <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
+            <div className="bg-white rounded-xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
               <div className="flex items-center justify-between pb-2 border-b border-[#e8edf3]">
                 <h3 className="font-bold text-sm text-[#17223a]">Add New Employee</h3>
-                <button onClick={() => setShowEmpModal(false)} className="text-[#758195] hover:text-[#17223a] transition-colors">
+                <button onClick={closeCreateEmployeeModal} className="text-[#758195] hover:text-[#17223a] transition-colors">
                   <X className="h-5 w-5" />
                 </button>
               </div>
@@ -1702,23 +2855,82 @@ export default function PayrollPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block font-bold text-[#17223a] mb-1">Department</label>
+                    <label className="block font-bold text-[#17223a] mb-1">Department *</label>
                     <input
                       type="text"
+                      required
                       value={empDept}
                       onChange={(e) => setEmpDept(e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
                     />
                   </div>
                   <div>
-                    <label className="block font-bold text-[#17223a] mb-1">Designation</label>
+                    <label className="block font-bold text-[#17223a] mb-1">Designation *</label>
                     <input
                       type="text"
+                      required
                       value={empDesignation}
                       onChange={(e) => setEmpDesignation(e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#17223a] mb-1">Joining Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={empJoiningDate}
+                    onChange={(e) => setEmpJoiningDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="new-employee-status"
+                    className="block font-bold text-[#17223a] mb-1"
+                  >
+                    Employment Status *
+                  </label>
+                  <select
+                    id="new-employee-status"
+                    required
+                    value={empStatus}
+                    onChange={(event) => {
+                      setEmpStatus(
+                        EMPLOYEE_STATUS_OPTIONS.find(
+                          (status) => status === event.target.value,
+                        ) ?? '',
+                      );
+                      setEmpStatusError(null);
+                    }}
+                    onInvalid={() =>
+                      setEmpStatusError('Select an employment status.')
+                    }
+                    aria-invalid={empStatusError !== null}
+                    aria-describedby={
+                      empStatusError ? 'new-employee-status-error' : undefined
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                  >
+                    <option value="">Select employment status</option>
+                    {EMPLOYEE_STATUS_OPTIONS.map((status) => (
+                      <option key={status} value={status}>
+                        {status.charAt(0) + status.slice(1).toLowerCase()}
+                      </option>
+                    ))}
+                  </select>
+                  {empStatusError && (
+                    <p
+                      id="new-employee-status-error"
+                      role="alert"
+                      className="mt-1 text-[11px] text-[#a63b48]"
+                    >
+                      {empStatusError}
+                    </p>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -1727,6 +2939,8 @@ export default function PayrollPage() {
                     <input
                       type="number"
                       required
+                      min="0"
+                      step="0.01"
                       value={basicSalary}
                       onChange={(e) => setBasicSalary(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden font-bold text-[#173e48]"
@@ -1736,6 +2950,8 @@ export default function PayrollPage() {
                     <label className="block font-bold text-[#17223a] mb-1">HRA (₹)</label>
                     <input
                       type="number"
+                      min="0"
+                      step="0.01"
                       value={hra}
                       onChange={(e) => setHra(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
@@ -1745,17 +2961,52 @@ export default function PayrollPage() {
                     <label className="block font-bold text-[#17223a] mb-1">Allowances (₹)</label>
                     <input
                       type="number"
+                      min="0"
+                      step="0.01"
                       value={allowances}
                       onChange={(e) => setAllowances(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
                     />
                   </div>
+                  <div>
+                    <label className="block font-bold text-[#17223a] mb-1">Incentives (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={incentives}
+                      onChange={(e) => setIncentives(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-[#17223a] mb-1">Deductions (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={deductions}
+                      onChange={(e) => setDeductions(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                    />
+                  </div>
                 </div>
+
+                <EmployeeSensitiveFields
+                  value={newEmployeeSensitive}
+                  mode="create"
+                  onChange={(field, value) =>
+                    setNewEmployeeSensitive((current) => ({
+                      ...current,
+                      [field]: value,
+                    }))
+                  }
+                />
 
                 <div className="pt-2 flex justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowEmpModal(false)}
+                    onClick={closeCreateEmployeeModal}
                     className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold hover:bg-[#edf6f4]/50 transition-colors"
                   >
                     Cancel

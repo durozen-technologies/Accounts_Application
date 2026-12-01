@@ -12,7 +12,8 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
-    "seed": "ts-node src/database/seeds/seed.ts"
+    "seed": "ts-node src/database/seeds/seed.ts",
+    "test:e2e": "set \"APP_TEST_MODE=e2e\" && set \"DB_NAME=Account_db_employee_test\" && vitest run --config vitest.config.e2e.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.10",
@@ -49,6 +50,7 @@
     "prettier": "^3.5.2",
     "source-map-support": "^0.5.21",
     "ts-node": "^10.9.2",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "5.1.2"
   }
 }

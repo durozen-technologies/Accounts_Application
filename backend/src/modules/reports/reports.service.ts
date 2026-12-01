@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
@@ -14,8 +14,44 @@ export class ReportsService {
     private readonly lineRepository: Repository<JournalEntryLine>,
   ) {}
 
+  private validateProfitLossDateRange(
+    startDate?: string,
+    endDate?: string,
+  ): void {
+    if (startDate === undefined && endDate === undefined) return;
+
+    if (startDate === undefined || endDate === undefined) {
+      throw new BadRequestException(
+        'startDate and endDate must be provided together',
+      );
+    }
+
+    const isValidCalendarDate = (value: string) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const date = new Date(`${value}T00:00:00.000Z`);
+      return !Number.isNaN(date.getTime())
+        && date.toISOString().slice(0, 10) === value;
+    };
+
+    if (!isValidCalendarDate(startDate)) {
+      throw new BadRequestException(
+        'startDate must be a valid calendar date in YYYY-MM-DD format',
+      );
+    }
+    if (!isValidCalendarDate(endDate)) {
+      throw new BadRequestException(
+        'endDate must be a valid calendar date in YYYY-MM-DD format',
+      );
+    }
+    if (startDate > endDate) {
+      throw new BadRequestException('startDate cannot be after endDate');
+    }
+  }
+
   // Profit and Loss Report
   async getProfitLoss(startDate?: string, endDate?: string) {
+    this.validateProfitLossDateRange(startDate, endDate);
+
     const incomeAccounts = await this.coaRepository.find({
       where: { account_type: 'INCOME' as any },
       order: { code: 'ASC' },

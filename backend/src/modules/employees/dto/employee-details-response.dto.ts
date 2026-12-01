@@ -12,4 +12,6 @@ export type EmployeeDetailsResponse = Pick<
   | 'basic_salary'
   | 'hra'
   | 'allowances'
+  | 'incentives'
+  | 'deductions'
 >;

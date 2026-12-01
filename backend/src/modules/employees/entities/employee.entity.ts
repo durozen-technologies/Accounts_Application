@@ -19,7 +19,7 @@ export class Employee extends BaseEntity {
   @Column({ type: 'date' })
   joining_date: Date;
 
-  @Column({ type: 'enum', enum: EmployeeStatus, default: EmployeeStatus.ACTIVE })
+  @Column({ type: 'enum', enum: EmployeeStatus })
   status: EmployeeStatus;
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
@@ -30,6 +30,12 @@ export class Employee extends BaseEntity {
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   allowances: number;
+
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  incentives: number;
+
+  @Column('numeric', { precision: 18, scale: 2, default: 0 })
+  deductions: number;
 
   @Column({ nullable: true })
   pan: string;

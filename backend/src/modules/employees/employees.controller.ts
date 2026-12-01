@@ -14,8 +14,11 @@ import { EmployeeDetailsResponse } from './dto/employee-details-response.dto';
 import { Employee } from './entities/employee.entity';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('employees')
 export class EmployeesController {
   constructor(private readonly employeesService: EmployeesService) {}
@@ -32,6 +35,8 @@ export class EmployeesController {
       basic_salary: employee.basic_salary,
       hra: employee.hra,
       allowances: employee.allowances,
+      incentives: employee.incentives,
+      deductions: employee.deductions,
     };
   }
 

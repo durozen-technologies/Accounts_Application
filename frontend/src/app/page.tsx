@@ -23,10 +23,54 @@ import Header from '../components/Header';
 import { formatDate, formatINR } from '../lib/format';
 import api from '../lib/api';
 import { useAuthStore } from '../store/auth.store';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ComposedChart,
+  Legend,
+  Line,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 
 type DashboardSummary = Record<string, number | string>;
-type AgeingSummary = Record<string, number | string>;
-type DashboardSection = 'summary' | 'transactions' | 'receivables' | 'payables';
+type AgeingBucketKey =
+  | 'current'
+  | 'days1_30'
+  | 'days31_60'
+  | 'days61_90'
+  | 'above90';
+type AgeingBuckets = Record<AgeingBucketKey, number>;
+type ReceivablesAgeingSummary = AgeingBuckets & { total_outstanding: number };
+type PayablesAgeingSummary = AgeingBuckets & { total_payable: number };
+type VendorPaymentCommitmentStatus = 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING';
+type VendorPaymentCommitment = {
+  id: string;
+  vendor_name: string;
+  bill_number: string | null;
+  bill_date: string;
+  due_date: string;
+  outstanding_balance: number;
+  status: VendorPaymentCommitmentStatus;
+};
+type IncomeExpenseTrendItem = {
+  period: string;
+  label: string;
+  month: string;
+  revenue: number;
+  expenses: number;
+  profit: number;
+};
+type DashboardSection =
+  | 'summary'
+  | 'transactions'
+  | 'receivables'
+  | 'payables'
+  | 'commitments'
+  | 'trend';
 type DateFilterPreset =
   | 'Today'
   | 'This Week'
@@ -45,6 +89,8 @@ const sectionErrorMessages: Record<DashboardSection, string> = {
   transactions: 'Recent transactions could not be loaded. Please try again.',
   receivables: 'Receivables ageing could not be loaded. Please try again.',
   payables: 'Payables ageing could not be loaded. Please try again.',
+  commitments: 'Vendor payment commitments could not be loaded. Please try again.',
+  trend: 'Income and expense trend could not be loaded. Please try again.',
 };
 
 const dateFilterOptions: DateFilterPreset[] = [
@@ -130,12 +176,78 @@ const initialSummary: DashboardSummary = {
 };
 
 const ageingBuckets = [
-  { key: 'current', label: 'Current', color: 'bg-[#edf6f4] text-[#173e48] border border-[#d5e0dd]' },
-  { key: 'days1_30', label: '1-30 days', color: 'bg-[#edf6f4] text-[#1b9e76] border border-[#1b9e76]/20' },
-  { key: 'days31_60', label: '31-60 days', color: 'bg-[#fff4df] text-[#c18a2a] border border-[#d49422]/20' },
-  { key: 'days61_90', label: '61-90 days', color: 'bg-[#fff1d9] text-[#94600f] border border-[#d49422]/30' },
-  { key: 'above90', label: 'Over 90 days', color: 'bg-[#feecef] text-[#d75a67] border border-[#d75a67]/20' },
+  { key: 'current', label: 'Current' },
+  { key: 'days1_30', label: '1-30 days' },
+  { key: 'days31_60', label: '31-60 days' },
+  { key: 'days61_90', label: '61-90 days' },
+  { key: 'above90', label: 'Over 90 days' },
 ] as const;
+
+function isFiniteAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isAgeingBuckets(value: unknown): value is AgeingBuckets {
+  if (typeof value !== 'object' || value === null) return false;
+  const amounts = value as Record<string, unknown>;
+  return ageingBuckets.every(({ key }) => isFiniteAmount(amounts[key]));
+}
+
+function isReceivablesAgeingSummary(value: unknown): value is ReceivablesAgeingSummary {
+  if (!isAgeingBuckets(value)) return false;
+  return isFiniteAmount((value as Record<string, unknown>).total_outstanding);
+}
+
+function isPayablesAgeingSummary(value: unknown): value is PayablesAgeingSummary {
+  if (!isAgeingBuckets(value)) return false;
+  return isFiniteAmount((value as Record<string, unknown>).total_payable);
+}
+
+function isVendorPaymentCommitment(value: unknown): value is VendorPaymentCommitment {
+  if (typeof value !== 'object' || value === null) return false;
+  const commitment = value as Record<string, unknown>;
+  return (
+    typeof commitment.id === 'string' &&
+    typeof commitment.vendor_name === 'string' &&
+    (typeof commitment.bill_number === 'string' || commitment.bill_number === null) &&
+    typeof commitment.bill_date === 'string' &&
+    typeof commitment.due_date === 'string' &&
+    isFiniteAmount(commitment.outstanding_balance) &&
+    (commitment.status === 'OVERDUE' ||
+      commitment.status === 'DUE_TODAY' ||
+      commitment.status === 'UPCOMING')
+  );
+}
+
+function formatCalendarDate(dateString: string): string {
+  const [year, month, day] = dateString.split('-').map(Number);
+  return formatDate(new Date(year, month - 1, day));
+}
+
+const commitmentStatusStyles: Record<VendorPaymentCommitmentStatus, string> = {
+  OVERDUE: 'bg-[#feecef] text-[#a63b48]',
+  DUE_TODAY: 'bg-[#fff4df] text-[#94600f]',
+  UPCOMING: 'bg-[#edf6f4] text-[#176b58]',
+};
+
+const commitmentStatusLabels: Record<VendorPaymentCommitmentStatus, string> = {
+  OVERDUE: 'Overdue',
+  DUE_TODAY: 'Due today',
+  UPCOMING: 'Upcoming',
+};
+
+function isTrendItem(item: unknown): item is IncomeExpenseTrendItem {
+  if (typeof item !== 'object' || item === null) return false;
+  const r = item as Record<string, unknown>;
+  return (
+    typeof r.period === 'string' &&
+    typeof r.label === 'string' &&
+    typeof r.month === 'string' &&
+    typeof r.revenue === 'number' &&
+    typeof r.expenses === 'number' &&
+    typeof r.profit === 'number'
+  );
+}
 
 export default function DashboardPage() {
   const checkAuth = useAuthStore((state) => state.checkAuth);
@@ -144,18 +256,32 @@ export default function DashboardPage() {
     transactions: true,
     receivables: true,
     payables: true,
+    commitments: true,
+    trend: true,
   });
   const [errors, setErrors] = useState<Record<DashboardSection, string | null>>({
     summary: null,
     transactions: null,
     receivables: null,
     payables: null,
+    commitments: null,
+    trend: null,
   });
-  const activeRequests = useRef(new Set<DashboardSection>());
+  const sectionRequestIds = useRef<Record<DashboardSection, number>>({
+    summary: 0,
+    transactions: 0,
+    receivables: 0,
+    payables: 0,
+    commitments: 0,
+    trend: 0,
+  });
   const [summary, setSummary] = useState<DashboardSummary>(initialSummary);
   const [recentTx, setRecentTx] = useState<any[]>([]);
-  const [recAgeing, setRecAgeing] = useState<AgeingSummary>({});
-  const [payAgeing, setPayAgeing] = useState<AgeingSummary>({});
+  const [recAgeing, setRecAgeing] = useState<ReceivablesAgeingSummary | null>(null);
+  const [payAgeing, setPayAgeing] = useState<PayablesAgeingSummary | null>(null);
+  const [vendorCommitments, setVendorCommitments] = useState<VendorPaymentCommitment[]>([]);
+  const [incomeExpenseTrend, setIncomeExpenseTrend] = useState<IncomeExpenseTrendItem[]>([]);
+  const trendGenRef = useRef(0);
   const [selectedFilter, setSelectedFilter] = useState<DateFilterPreset>('This Financial Year');
   const [customStartDate, setCustomStartDate] = useState(INITIAL_FY_RANGE.startDate);
   const [customEndDate, setCustomEndDate] = useState(INITIAL_FY_RANGE.endDate);
@@ -174,22 +300,24 @@ export default function DashboardPage() {
       request: () => Promise<{ data: { data: T } }>,
       onSuccess: (data: T) => void,
     ) => {
-      if (activeRequests.current.has(section)) return;
-      activeRequests.current.add(section);
+      const requestId = ++sectionRequestIds.current[section];
       setLoading((current) => ({ ...current, [section]: true }));
       setErrors((current) => ({ ...current, [section]: null }));
 
       try {
         const response = await request();
+        if (requestId !== sectionRequestIds.current[section]) return;
         onSuccess(response.data.data);
       } catch {
+        if (requestId !== sectionRequestIds.current[section]) return;
         setErrors((current) => ({
           ...current,
           [section]: sectionErrorMessages[section],
         }));
       } finally {
-        activeRequests.current.delete(section);
-        setLoading((current) => ({ ...current, [section]: false }));
+        if (requestId === sectionRequestIds.current[section]) {
+          setLoading((current) => ({ ...current, [section]: false }));
+        }
       }
     },
     [],
@@ -211,6 +339,36 @@ export default function DashboardPage() {
     [fetchSection],
   );
 
+  const loadIncomeExpenseTrend = useCallback(
+    async (range: DateRange = appliedSummaryRangeRef.current): Promise<void> => {
+      // Bump the generation counter. Any older in-flight response that arrives
+      // after this point will see a stale generation and discard itself, so the
+      // latest selected range always wins.
+      const gen = ++trendGenRef.current;
+      setLoading((prev) => ({ ...prev, trend: true }));
+      setErrors((prev) => ({ ...prev, trend: null }));
+      try {
+        const response = await api.get<{ data: unknown }>(
+          '/dashboard/income-expenses',
+          { params: { startDate: range.startDate, endDate: range.endDate } },
+        );
+        if (gen !== trendGenRef.current) return; // superseded — discard
+        const raw: unknown = response.data.data;
+        setIncomeExpenseTrend(Array.isArray(raw) ? raw.filter(isTrendItem) : []);
+      } catch {
+        if (gen !== trendGenRef.current) return; // superseded — discard
+        setErrors((prev) => ({ ...prev, trend: sectionErrorMessages.trend }));
+      } finally {
+        // Only clear the loading flag if no newer request has started. If a
+        // newer request is already in flight we leave loading=true for it.
+        if (gen === trendGenRef.current) {
+          setLoading((prev) => ({ ...prev, trend: false }));
+        }
+      }
+    },
+    [],
+  );
+
   const loadRecentTransactions = useCallback(
     () =>
       fetchSection<any[]>(
@@ -223,34 +381,63 @@ export default function DashboardPage() {
 
   const loadReceivablesAgeing = useCallback(
     () =>
-      fetchSection<AgeingSummary>(
+      fetchSection<unknown>(
         'receivables',
         () => api.get('/dashboard/receivables-ageing'),
-        (data) => setRecAgeing(data || {}),
+        (data) => {
+          if (!isReceivablesAgeingSummary(data)) {
+            throw new Error('Invalid receivables ageing response');
+          }
+          setRecAgeing(data);
+        },
       ),
     [fetchSection],
   );
 
   const loadPayablesAgeing = useCallback(
     () =>
-      fetchSection<AgeingSummary>(
+      fetchSection<unknown>(
         'payables',
         () => api.get('/dashboard/payables-ageing'),
-        (data) => setPayAgeing(data || {}),
+        (data) => {
+          if (!isPayablesAgeingSummary(data)) {
+            throw new Error('Invalid payables ageing response');
+          }
+          setPayAgeing(data);
+        },
+      ),
+    [fetchSection],
+  );
+
+  const loadVendorPaymentCommitments = useCallback(
+    () =>
+      fetchSection<unknown>(
+        'commitments',
+        () => api.get('/dashboard/vendor-payment-commitments'),
+        (data) => {
+          if (!Array.isArray(data) || !data.every(isVendorPaymentCommitment)) {
+            throw new Error('Invalid vendor payment commitments response');
+          }
+          setVendorCommitments(data);
+        },
       ),
     [fetchSection],
   );
 
   const loadData = useCallback(() => {
     void loadSummary();
+    void loadIncomeExpenseTrend();
     void loadRecentTransactions();
     void loadReceivablesAgeing();
     void loadPayablesAgeing();
+    void loadVendorPaymentCommitments();
   }, [
     loadSummary,
+    loadIncomeExpenseTrend,
     loadRecentTransactions,
     loadReceivablesAgeing,
     loadPayablesAgeing,
+    loadVendorPaymentCommitments,
   ]);
 
   const applySummaryFilter = useCallback(
@@ -272,8 +459,9 @@ export default function DashboardPage() {
           }),
         (data) => setSummary({ ...initialSummary, ...(data || {}) }),
       );
+      void loadIncomeExpenseTrend(range);
     },
-    [fetchSection],
+    [fetchSection, loadIncomeExpenseTrend],
   );
 
   const handlePresetFilterSelect = useCallback(
@@ -315,12 +503,12 @@ export default function DashboardPage() {
   }, [checkAuth, loadData]);
 
   const secondaryMetrics = [
-    { label: 'Receivables Due', value: summary.receivables, icon: ArrowDownRight, color: 'text-[#c18a2a] bg-[#fff4df]' },
-    { label: 'Vendor Payables', value: summary.payables, icon: ArrowUpRight, color: 'text-[#d75a67] bg-[#feecef]' },
-    { label: 'Cash in Hand', value: summary.cash_balance, icon: Building, color: 'text-[#173e48] bg-[#edf6f4]' },
-    { label: 'Bank Balance', value: summary.bank_balance, icon: CreditCard, color: 'text-[#2769d7] bg-[#e9f1ff]' },
-    { label: 'Salary Payable', value: summary.salary_payable, icon: Wallet, color: 'text-[#94600f] bg-[#fff4df]' },
-    { label: 'Net GST Position', value: summary.net_gst_payable, icon: Receipt, color: 'text-[#28606a] bg-[#edf6f4]' },
+    { label: 'Receivables Due (Current)', value: summary.receivables, icon: ArrowDownRight, color: 'text-[#c18a2a] bg-[#fff4df]' },
+    { label: 'Vendor Payables (Current)', value: summary.payables, icon: ArrowUpRight, color: 'text-[#d75a67] bg-[#feecef]' },
+    { label: 'Cash in Hand (Current)', value: summary.cash_balance, icon: Building, color: 'text-[#173e48] bg-[#edf6f4]' },
+    { label: 'Bank Balance (Current)', value: summary.bank_balance, icon: CreditCard, color: 'text-[#2769d7] bg-[#e9f1ff]' },
+    { label: 'Salary Payable (Current)', value: summary.salary_payable, icon: Wallet, color: 'text-[#94600f] bg-[#fff4df]' },
+    { label: 'Net GST Position (Selected Period)', value: summary.net_gst_payable, icon: Receipt, color: 'text-[#28606a] bg-[#edf6f4]' },
   ];
 
   const ageingCards = [
@@ -328,6 +516,9 @@ export default function DashboardPage() {
       title: 'Customer Receivables Ageing',
       href: '/receivables',
       values: recAgeing,
+      total: recAgeing?.total_outstanding ?? null,
+      totalLabel: 'Total outstanding',
+      barColor: '#1b9e76',
       loading: loading.receivables,
       error: errors.receivables,
       retry: loadReceivablesAgeing,
@@ -336,6 +527,9 @@ export default function DashboardPage() {
       title: 'Vendor Payables Ageing',
       href: '/payables',
       values: payAgeing,
+      total: payAgeing?.total_payable ?? null,
+      totalLabel: 'Total payable',
+      barColor: '#d75a67',
       loading: loading.payables,
       error: errors.payables,
       retry: loadPayablesAgeing,
@@ -370,6 +564,9 @@ export default function DashboardPage() {
                   <span className="font-semibold text-[#17223a]">
                     {appliedSummaryLabel} ({formatDate(appliedSummaryRange.startDate)} - {formatDate(appliedSummaryRange.endDate)})
                   </span>
+                </div>
+                <div className="mt-1 text-[11px] text-[#758195]">
+                  Revenue, expenses, profit/loss and GST use this period. Receivables, payables and balance snapshots are current, not historical at the selected period end.
                 </div>
               </div>
               <div className="flex flex-col gap-3 lg:items-end">
@@ -477,48 +674,130 @@ export default function DashboardPage() {
                 </button>
               </div>
             )}
-            <div className="p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-[#42636b]">
-              <span className="block text-[11px] text-[#bfd1d1] font-medium">Total Revenue</span>
-              <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.total_revenue)}</strong>
-              <small className="text-[11px] text-[#8faab0] mt-0.5 block">Earned this fiscal</small>
-            </div>
-            <div className="p-4 sm:p-5 border-b sm:border-b-0 lg:border-r border-[#42636b]">
-              <span className="block text-[11px] text-[#bfd1d1] font-medium">Total Expenses</span>
-              <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.total_expenses)}</strong>
-              <small className="text-[11px] text-[#8faab0] mt-0.5 block">Operating & Admin</small>
-            </div>
-            <div className="p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-[#42636b]">
-              <span className="block text-[11px] text-[#bfd1d1] font-medium">Net Profit / Loss</span>
-              <strong className={`block text-2xl font-bold mt-1 ${Number(summary.net_profit) >= 0 ? 'text-[#85e3c8]' : 'text-[#fca5a5]'}`}>
-                {formatINR(summary.net_profit)}
-              </strong>
-              <small className="text-[11px] text-[#8faab0] mt-0.5 block">Bottom line profit</small>
-            </div>
-            <div className="p-4 sm:p-5">
-              <span className="block text-[11px] text-[#bfd1d1] font-medium">Available Funds</span>
-              <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.available_funds)}</strong>
-              <small className="text-[11px] text-[#8faab0] mt-0.5 block">Cash + Bank liquidity</small>
-            </div>
+            {!loading.summary && !errors.summary && (
+              <>
+                <div className="p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-[#42636b]">
+                  <span className="block text-[11px] text-[#bfd1d1] font-medium">Total Revenue</span>
+                  <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.total_revenue)}</strong>
+                  <small className="text-[11px] text-[#8faab0] mt-0.5 block">Selected period</small>
+                </div>
+                <div className="p-4 sm:p-5 border-b sm:border-b-0 lg:border-r border-[#42636b]">
+                  <span className="block text-[11px] text-[#bfd1d1] font-medium">Total Expenses</span>
+                  <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.total_expenses)}</strong>
+                  <small className="text-[11px] text-[#8faab0] mt-0.5 block">Selected period</small>
+                </div>
+                <div className="p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-[#42636b]">
+                  <span className="block text-[11px] text-[#bfd1d1] font-medium">Net Profit / Loss</span>
+                  <strong className={`block text-2xl font-bold mt-1 ${Number(summary.net_profit) >= 0 ? 'text-[#85e3c8]' : 'text-[#fca5a5]'}`}>
+                    {formatINR(summary.net_profit)}
+                  </strong>
+                  <small className="text-[11px] text-[#8faab0] mt-0.5 block">Selected period</small>
+                </div>
+                <div className="p-4 sm:p-5">
+                  <span className="block text-[11px] text-[#bfd1d1] font-medium">Available Funds (Current)</span>
+                  <strong className="block text-2xl font-bold mt-1 text-white">{formatINR(summary.available_funds)}</strong>
+                  <small className="text-[11px] text-[#8faab0] mt-0.5 block">Cash + Bank liquidity</small>
+                </div>
+              </>
+            )}
           </section>
 
           {/* Secondary KPI Cards */}
-          <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            {secondaryMetrics.map(({ label, value, icon: Icon, color }) => (
-              <div
-                key={label}
-                className="flex items-center justify-between rounded-xl border border-[#e8edf3] bg-white p-4 shadow-[0_1px_2px_rgba(220,225,232,0.35)]"
-              >
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#8993a5]">
-                    {label}
+          {!loading.summary && !errors.summary && (
+            <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              {secondaryMetrics.map(({ label, value, icon: Icon, color }) => (
+                <div
+                  key={label}
+                  className="flex items-center justify-between rounded-xl border border-[#e8edf3] bg-white p-4 shadow-[0_1px_2px_rgba(220,225,232,0.35)]"
+                >
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#8993a5]">
+                      {label}
+                    </div>
+                    <div className="mt-1 text-lg font-bold text-[#17223a]">{formatINR(value)}</div>
                   </div>
-                  <div className="mt-1 text-lg font-bold text-[#17223a]">{formatINR(value)}</div>
+                  <span className={`flex h-9 w-9 items-center justify-center rounded-lg ${color}`}>
+                    <Icon className="h-4 w-4" />
+                  </span>
                 </div>
-                <span className={`flex h-9 w-9 items-center justify-center rounded-lg ${color}`}>
-                  <Icon className="h-4 w-4" />
-                </span>
+              ))}
+            </section>
+          )}
+
+          {/* Income & Expense Trend */}
+          <section className="rounded-xl border border-[#e8edf3] bg-white p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
+            <div className="mb-4 flex items-center justify-between border-b border-[#e8edf3] pb-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#17223a]">Income, Expenses &amp; Profit/Loss</h2>
+                <p className="mt-1 text-xs text-[#758195]">
+                  Posted financial activity for the selected range
+                </p>
               </div>
-            ))}
+            </div>
+            {loading.trend && (
+              <div className="flex h-64 items-center justify-center gap-2 text-xs text-[#758195]" role="status">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Loading income and expense trend...
+              </div>
+            )}
+            {!loading.trend && errors.trend && (
+              <div className="flex h-64 flex-col items-center justify-center gap-3 text-center">
+                <p className="text-xs text-[#a63b48]" role="alert">{errors.trend}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadIncomeExpenseTrend()}
+                  className="rounded-md border border-[#d75a67]/30 px-3 py-1.5 text-xs font-semibold text-[#a63b48] hover:bg-[#feecef]"
+                >
+                  Retry trend
+                </button>
+              </div>
+            )}
+            {!loading.trend && !errors.trend && incomeExpenseTrend.length === 0 && (
+              <div className="flex h-64 items-center justify-center text-sm text-[#758195]">
+                No income or expense activity for this period.
+              </div>
+            )}
+            {!loading.trend && !errors.trend && incomeExpenseTrend.length > 0 && (
+              <div className="h-72 w-full" aria-label="Income versus expense trend chart">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart
+                    data={incomeExpenseTrend}
+                    margin={{ top: 8, right: 12, left: 4, bottom: 8 }}
+                  >
+                    <CartesianGrid stroke="#e8edf3" strokeDasharray="3 3" />
+                    <XAxis
+                      dataKey="label"
+                      interval="preserveStartEnd"
+                      tick={{ fill: '#758195', fontSize: 10 }}
+                    />
+                    <YAxis
+                      tickFormatter={(value) => formatINR(value)}
+                      tick={{ fill: '#758195', fontSize: 11 }}
+                      width={92}
+                    />
+                    <Tooltip
+                      labelFormatter={(label) => String(label)}
+                      formatter={(value) =>
+                        typeof value === 'number' || typeof value === 'string'
+                          ? formatINR(value)
+                          : formatINR(0)
+                      }
+                    />
+                    <Legend />
+                    <Bar dataKey="revenue" name="Income" fill="#1b9e76" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="expenses" name="Expenses" fill="#d75a67" radius={[4, 4, 0, 0]} />
+                    <Line
+                      type="monotone"
+                      dataKey="profit"
+                      name="Profit"
+                      stroke="#173e48"
+                      strokeWidth={2}
+                      dot={{ r: 3, fill: '#173e48' }}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </section>
 
           {/* Quick Action Navigation */}
@@ -555,53 +834,205 @@ export default function DashboardPage() {
             </Link>
           </section>
 
+          {/* Current Vendor Payment Commitments */}
+          <section
+            aria-labelledby="vendor-commitments-heading"
+            className="overflow-hidden rounded-xl border border-[#e8edf3] bg-white shadow-[0_1px_2px_rgba(220,225,232,0.35)]"
+          >
+            <div className="flex flex-col gap-3 border-b border-[#e8edf3] p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 id="vendor-commitments-heading" className="text-sm font-bold text-[#17223a]">
+                  Vendor Payment Commitments
+                </h2>
+                <p className="mt-1 text-xs text-[#758195]">
+                  Current outstanding vendor bills; independent of the selected reporting period.
+                </p>
+              </div>
+              <Link
+                href="/vendor-bills"
+                className="flex items-center gap-1 self-start text-xs font-semibold text-[#2769d7] hover:text-[#1d4ed8] sm:self-auto"
+              >
+                View vendor bills <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+            {loading.commitments && (
+              <div className="flex items-center gap-2 p-5 text-xs text-[#758195]" role="status">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Loading current vendor commitments...
+              </div>
+            )}
+            {!loading.commitments && errors.commitments && (
+              <div className="flex flex-col gap-3 p-5 text-xs text-[#a63b48] sm:flex-row sm:items-center sm:justify-between">
+                <p role="alert">{errors.commitments}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadVendorPaymentCommitments()}
+                  className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-[#feecef] sm:self-auto"
+                >
+                  Retry commitments
+                </button>
+              </div>
+            )}
+            {!loading.commitments && !errors.commitments && vendorCommitments.length === 0 && (
+              <div className="p-8 text-center text-sm text-[#758195]" role="status">
+                No outstanding vendor payment commitments.
+              </div>
+            )}
+            {!loading.commitments && !errors.commitments && vendorCommitments.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left text-xs">
+                  <thead className="bg-[#f6f8fb] text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                    <tr>
+                      <th className="px-5 py-3">Vendor</th>
+                      <th className="px-5 py-3">Bill number</th>
+                      <th className="px-5 py-3">Due date</th>
+                      <th className="px-5 py-3">Status</th>
+                      <th className="px-5 py-3 text-right">Outstanding</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e8edf3]">
+                    {vendorCommitments.map((commitment) => (
+                      <tr key={commitment.id} className="text-[#17223a]">
+                        <td className="px-5 py-3 font-semibold">{commitment.vendor_name}</td>
+                        <td className="px-5 py-3 text-[#758195]">
+                          {commitment.bill_number?.trim() || 'Bill number unavailable'}
+                        </td>
+                        <td className="whitespace-nowrap px-5 py-3">
+                          {formatCalendarDate(commitment.due_date)}
+                        </td>
+                        <td className="px-5 py-3">
+                          <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-bold ${commitmentStatusStyles[commitment.status]}`}>
+                            {commitmentStatusLabels[commitment.status]}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-5 py-3 text-right font-semibold">
+                          {formatINR(commitment.outstanding_balance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
           {/* Ageing Summary Cards */}
           <section className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {ageingCards.map(({ title, href, values, loading: isSectionLoading, error, retry }) => (
-              <div key={title} className="rounded-xl border border-[#e8edf3] bg-white p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
-                <div className="mb-4 flex items-center justify-between border-b border-[#e8edf3] pb-3">
-                  <h2 className="text-sm font-bold text-[#17223a]">{title}</h2>
-                  <Link
-                    href={href}
-                    className="flex items-center gap-1 text-xs font-semibold text-[#2769d7] hover:text-[#1d4ed8]"
-                  >
-                    View all <ExternalLink className="h-3 w-3" />
-                  </Link>
-                </div>
-                {isSectionLoading && (
-                  <div
-                    className="mb-3 flex items-center gap-2 text-xs text-[#758195]"
-                    role="status"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                    Loading ageing summary...
-                  </div>
-                )}
-                {error && (
-                  <div className="mb-3 flex flex-col gap-2 rounded-lg border border-[#d75a67]/20 bg-[#feecef] p-3 text-xs text-[#a63b48] sm:flex-row sm:items-center sm:justify-between">
-                    <p role="alert">{error}</p>
-                    <button
-                      type="button"
-                      onClick={() => void retry()}
-                      disabled={isSectionLoading}
-                      className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-white/60 disabled:opacity-60 sm:self-auto"
+            {ageingCards.map(({
+              title,
+              href,
+              values,
+              total,
+              totalLabel,
+              barColor,
+              loading: isSectionLoading,
+              error,
+              retry,
+            }) => {
+              const chartData = values
+                ? ageingBuckets.map(({ key, label }) => ({
+                    label,
+                    amount: values[key],
+                  }))
+                : [];
+              const isEmpty = values !== null
+                && ageingBuckets.every(({ key }) => values[key] === 0);
+
+              return (
+                <div key={title} className="rounded-xl border border-[#e8edf3] bg-white p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
+                  <div className="mb-4 flex items-center justify-between border-b border-[#e8edf3] pb-3">
+                    <h2 className="text-sm font-bold text-[#17223a]">{title}</h2>
+                    <Link
+                      href={href}
+                      className="flex items-center gap-1 text-xs font-semibold text-[#2769d7] hover:text-[#1d4ed8]"
                     >
-                      Retry
-                    </button>
+                      View all <ExternalLink className="h-3 w-3" />
+                    </Link>
                   </div>
-                )}
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-                  {ageingBuckets.map(({ key, label, color }) => (
-                    <div key={key} className={`rounded-lg p-2.5 text-center ${color}`}>
-                      <div className="text-[10px] font-bold">{label}</div>
-                      <div className="mt-1 text-xs font-bold">
-                        {formatINR(values[key] || 0)}
-                      </div>
+                  {isSectionLoading && (
+                    <div
+                      className="mb-3 flex items-center gap-2 text-xs text-[#758195]"
+                      role="status"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      Loading ageing summary...
                     </div>
-                  ))}
+                  )}
+                  {error && (
+                    <div className="mb-3 flex flex-col gap-2 rounded-lg border border-[#d75a67]/20 bg-[#feecef] p-3 text-xs text-[#a63b48] sm:flex-row sm:items-center sm:justify-between">
+                      <p role="alert">{error}</p>
+                      <button
+                        type="button"
+                        onClick={() => void retry()}
+                        disabled={isSectionLoading}
+                        className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-white/60 disabled:opacity-60 sm:self-auto"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {!isSectionLoading && !error && values && (
+                    <>
+                      <div className="mb-3 flex items-center justify-between rounded-lg bg-[#f6f8fb] px-3 py-2">
+                        <span className="text-xs font-semibold text-[#758195]">{totalLabel}</span>
+                        <strong className="text-sm text-[#17223a]">{formatINR(total)}</strong>
+                      </div>
+                      {isEmpty ? (
+                        <div className="flex h-64 items-center justify-center text-sm text-[#758195]" role="status">
+                          No ageing amounts for this report.
+                        </div>
+                      ) : (
+                        <div
+                          className="h-64 w-full"
+                          role="img"
+                          aria-label={`${title} by ageing bucket, amounts in INR`}
+                        >
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart
+                              data={chartData}
+                              layout="vertical"
+                              margin={{ top: 8, right: 12, left: 8, bottom: 8 }}
+                            >
+                              <CartesianGrid stroke="#e8edf3" strokeDasharray="3 3" horizontal={false} />
+                              <XAxis
+                                type="number"
+                                tickFormatter={(value) => formatINR(value)}
+                                tick={{ fill: '#758195', fontSize: 10 }}
+                              />
+                              <YAxis
+                                type="category"
+                                dataKey="label"
+                                width={88}
+                                interval={0}
+                                tick={{ fill: '#758195', fontSize: 11 }}
+                              />
+                              <Tooltip
+                                formatter={(value) =>
+                                  typeof value === 'number' || typeof value === 'string'
+                                    ? formatINR(value)
+                                    : ''
+                                }
+                              />
+                              <Bar
+                                dataKey="amount"
+                                name="Amount"
+                                fill={barColor}
+                                radius={[0, 4, 4, 0]}
+                              />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {!isSectionLoading && !error && !values && (
+                    <div className="flex h-64 items-center justify-center text-sm text-[#758195]" role="status">
+                      Ageing data is unavailable.
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </section>
 
           {/* Recent Journal Transactions */}
