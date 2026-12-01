@@ -165,14 +165,18 @@ export class ReceivablesService {
     const arAccount = await this.accountingService.getAccountByCode('1100'); // Accounts Receivable
     if (!arAccount) throw new BadRequestException('Accounts Receivable account (1100) not found');
 
-    let advanceAccount = await this.accountingService.getAccountByCode('2500'); // Customer Advances
+        let advanceAccount = await this.accountingService.getAccountByCode('2500'); // Customer Advances
+
     if (!advanceAccount) {
-      advanceAccount = await this.accountingService.createAccount({
-        code: '2500',
-        name: 'Customer Advances',
-        account_type: AccountType.LIABILITY,
-        is_system_account: true,
-      });
+      advanceAccount = await this.accountingService.createAccount(
+        {
+          code: '2500',
+          name: 'Customer Advances',
+          account_type: AccountType.LIABILITY,
+          is_system_account: true,
+        },
+        userId,
+      );
     }
 
     const totalAmount = Number(amount.toFixed(2));

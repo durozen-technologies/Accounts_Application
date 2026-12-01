@@ -26,8 +26,10 @@ export default function AuthGuard({
   );
 
   useEffect(() => {
+    if (isPublicRoute) return;
+
     void checkAuth();
-  }, [checkAuth]);
+  }, [checkAuth, isPublicRoute]);
 
   useEffect(() => {
     if (isPublicRoute) return;

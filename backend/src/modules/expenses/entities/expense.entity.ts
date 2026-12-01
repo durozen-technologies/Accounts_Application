@@ -4,6 +4,7 @@ import {
   Column,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { ExpenseCategory } from './expense-category.entity';
@@ -26,9 +27,13 @@ export enum RecurringFrequency {
 }
 
 @Entity('expenses')
+@Index('IDX_expenses_draft_number', ['draft_number'], { unique: true })
 export class Expense extends BaseEntity {
   @Column({ unique: true })
   expense_number: string;
+
+  @Column({ type: 'varchar', length: 12, nullable: true })
+  draft_number: string | null;
 
   @Column({ type: 'uuid' })
   category_id: string;

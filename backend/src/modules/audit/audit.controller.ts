@@ -16,6 +16,7 @@ import { Request } from 'express';
 import {
   AuditService,
   AuditModule,
+  AccountingAuditTab,
 } from './audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -96,6 +97,7 @@ export class AuditController {
       'employees',
       'payroll',
       'reports',
+      'accounting',
       'all',
     ];
 
@@ -103,11 +105,48 @@ export class AuditController {
       !allowedModules.includes(normalized as AuditModule)
     ) {
       throw new BadRequestException(
-        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, all',
+        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, accounting, all',
       );
     }
 
     return normalized as AuditModule;
+  }
+
+  private parseAccountingTab(
+    value: string | undefined,
+    module: AuditModule,
+  ): AccountingAuditTab | undefined {
+    if (value === undefined || value === '') {
+      return undefined;
+    }
+
+    if (module !== 'accounting') {
+      throw new BadRequestException(
+        'The tab filter is only supported for the accounting module',
+      );
+    }
+
+    const normalized = value.trim().toUpperCase();
+
+    const allowedTabs: AccountingAuditTab[] = [
+      'TRIAL_BALANCE',
+      'LEDGER',
+      'JOURNALS',
+      'COA',
+      'AUDIT',
+    ];
+
+    if (
+      !allowedTabs.includes(
+        normalized as AccountingAuditTab,
+      )
+    ) {
+      throw new BadRequestException(
+        'Invalid accounting tab. Allowed values: TRIAL_BALANCE, LEDGER, JOURNALS, COA, AUDIT',
+      );
+    }
+
+    return normalized as AccountingAuditTab;
   }
 
   // GET /api/v1/audit
@@ -120,15 +159,12 @@ export class AuditController {
   // - Can only see their own activities.
   // - Client-supplied userId is ignored.
   //
-  // Module:
-  // - customers
-  // - vendors
-  // - expenses
-  // - invoices
-  // - employees
-  // - payroll
-  // - reports
-  // - all
+  // Accounting tabs:
+  // - TRIAL_BALANCE
+  // - LEDGER
+  // - JOURNALS
+  // - COA
+  // - AUDIT
 
   @Get()
   @Roles(Role.CEO, Role.ACCOUNTANT)
@@ -142,6 +178,7 @@ export class AuditController {
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('module') module?: string,
+    @Query('tab') tab?: string,
   ) {
     const role = req.user?.['role'] as Role;
 
@@ -158,6 +195,11 @@ export class AuditController {
     }
 
     const parsedModule = this.parseModule(module);
+
+    const parsedTab = this.parseAccountingTab(
+      tab,
+      parsedModule,
+    );
 
     const parsedPage = this.parsePositiveInteger(
       page,
@@ -194,7 +236,8 @@ export class AuditController {
 
     if (parsedEndDate) {
       endDateExclusive = new Date(
-        parsedEndDate.getTime() + 24 * 60 * 60 * 1000,
+        parsedEndDate.getTime() +
+          24 * 60 * 60 * 1000,
       );
     }
 
@@ -204,7 +247,10 @@ export class AuditController {
       );
     }
 
-    if (entityType !== undefined && !entityType.trim()) {
+    if (
+      entityType !== undefined &&
+      !entityType.trim()
+    ) {
       throw new BadRequestException(
         'Entity type cannot be empty',
       );
@@ -217,8 +263,6 @@ export class AuditController {
     }
 
     // Never trust an Accountant-supplied userId.
-    // Always use the authenticated user's ID.
-
     const effectiveUserId =
       role === Role.ACCOUNTANT
         ? authenticatedUserId
@@ -228,6 +272,7 @@ export class AuditController {
       action: action?.trim().toUpperCase(),
       entityType: entityType?.trim().toUpperCase(),
       module: parsedModule,
+      tab: parsedTab,
       userId: effectiveUserId,
       startDate: parsedStartDate,
       endDateExclusive,
@@ -237,16 +282,14 @@ export class AuditController {
   }
 
   // GET /api/v1/audit/entity/:entityType/:entityId
-  //
-  // CEO: complete entity history.
-  // Accountant: only their own activity for this entity.
 
   @Get('entity/:entityType/:entityId')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   async findByEntity(
     @Req() req: Request,
     @Param('entityType') entityType: string,
-    @Param('entityId', ParseUUIDPipe) entityId: string,
+    @Param('entityId', ParseUUIDPipe)
+    entityId: string,
   ) {
     const role = req.user?.['role'] as Role;
 

@@ -23,6 +23,8 @@ import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 
+import { AuditService } from '../audit/audit.service';
+
 export interface PostJournalDto {
   narration?: string;
   posting_date: Date;
@@ -52,6 +54,8 @@ export class AccountingService {
     private readonly lineRepository: Repository<JournalEntryLine>,
 
     private readonly dataSource: DataSource,
+
+    private readonly auditService: AuditService,
   ) {}
 
   // ==========================================
@@ -87,6 +91,7 @@ export class AccountingService {
 
   async createAccount(
     data: Partial<ChartOfAccounts>,
+    userId: string,
   ): Promise<ChartOfAccounts> {
     const existing = await this.coaRepository.findOne({
       where: { code: data.code },
@@ -99,8 +104,23 @@ export class AccountingService {
     }
 
     const account = this.coaRepository.create(data);
+    const savedAccount = await this.coaRepository.save(account);
 
-    return this.coaRepository.save(account);
+    // Audit Log
+    await this.auditService.log({
+      user_id: userId,
+      action: 'ACCOUNT_CREATED',
+      entity_type: 'ACCOUNT',
+      entity_id: savedAccount.id,
+      old_values: null,
+      new_values: {
+        code: savedAccount.code,
+        name: savedAccount.name,
+        account_type: savedAccount.account_type,
+      },
+    });
+
+    return savedAccount;
   }
 
   // ==========================================
@@ -111,7 +131,6 @@ export class AccountingService {
     dto: PostJournalDto,
     transactionManager?: EntityManager,
   ): Promise<JournalEntry> {
-    // Validate journal lines.
     if (!dto.lines || dto.lines.length < 2) {
       throw new BadRequestException(
         'A journal entry must contain at least two lines',
@@ -147,7 +166,6 @@ export class AccountingService {
       totalCredit += credit;
     }
 
-    // Compare amounts in paise to avoid floating-point differences.
     const debitPaise = Math.round(totalDebit * 100);
     const creditPaise = Math.round(totalCredit * 100);
 
@@ -157,10 +175,11 @@ export class AccountingService {
       );
     }
 
+    let createdNewEntry = false;
+
     const execute = async (
       manager: EntityManager,
     ): Promise<JournalEntry> => {
-      // Idempotency check inside the transaction.
       if (dto.idempotency_key) {
         const existing = await manager.findOne(JournalEntry, {
           where: {
@@ -174,7 +193,6 @@ export class AccountingService {
         }
       }
 
-      // Use the supplied financial year or find the active one.
       let financialYearId = dto.financial_year_id;
 
       if (!financialYearId) {
@@ -243,16 +261,40 @@ export class AccountingService {
         );
       }
 
+      createdNewEntry = true;
+
       return result;
     };
 
-    // Reuse an existing transaction when supplied.
+    let result: JournalEntry;
+
     if (transactionManager) {
-      return execute(transactionManager);
+      result = await execute(transactionManager);
+    } else {
+      result = await this.dataSource.transaction(execute);
     }
 
-    // Otherwise create a new transaction.
-    return this.dataSource.transaction(execute);
+    // Audit only when a new journal entry was created.
+    // Existing idempotency entries are not logged again.
+    if (createdNewEntry) {
+      await this.auditService.log({
+        user_id: dto.created_by_id,
+        action: 'JOURNAL_POSTED',
+        entity_type: 'JOURNAL_ENTRY',
+        entity_id: result.id,
+        old_values: null,
+        new_values: {
+          entry_number: result.entry_number,
+          narration: result.narration,
+          source_type: result.source_type,
+          status: result.status,
+          financial_year_id: result.financial_year_id,
+          line_count: dto.lines.length,
+        },
+      });
+    }
+
+    return result;
   }
 
   // ==========================================
@@ -271,10 +313,11 @@ export class AccountingService {
       );
     }
 
+    let originalEntry: JournalEntry | null = null;
+
     const execute = async (
       manager: EntityManager,
     ): Promise<JournalEntry> => {
-      // Lock the original journal entry during reversal.
       const entry = await manager.findOne(JournalEntry, {
         where: { id },
         relations: ['lines'],
@@ -301,6 +344,8 @@ export class AccountingService {
         );
       }
 
+      originalEntry = entry;
+
       const count = await manager.count(JournalEntry);
 
       const reversalNumber =
@@ -324,7 +369,6 @@ export class AccountingService {
         reversalEntry,
       );
 
-      // Reverse the original debit and credit amounts.
       const reversedLines = entry.lines.map((line) =>
         manager.create(JournalEntryLine, {
           journal_entry_id: savedReversal.id,
@@ -339,7 +383,6 @@ export class AccountingService {
         reversedLines,
       );
 
-      // Mark the original journal as reversed.
       entry.status = JournalStatus.REVERSED;
       entry.reversed_by_id = savedReversal.id;
 
@@ -361,11 +404,32 @@ export class AccountingService {
       return result;
     };
 
+    let result: JournalEntry;
+
     if (transactionManager) {
-      return execute(transactionManager);
+      result = await execute(transactionManager);
+    } else {
+      result = await this.dataSource.transaction(execute);
     }
 
-    return this.dataSource.transaction(execute);
+    // Audit Log for journal reversal
+    await this.auditService.log({
+      user_id: userId,
+      action: 'JOURNAL_REVERSED',
+      entity_type: 'JOURNAL_ENTRY',
+      entity_id: id,
+      old_values: {
+        status: JournalStatus.POSTED,
+      },
+      new_values: {
+        status: JournalStatus.REVERSED,
+        reversal_entry_id: result.id,
+        reversal_entry_number: result.entry_number,
+        reason: reason.trim(),
+      },
+    });
+
+    return result;
   }
 
   // ==========================================
@@ -458,8 +522,6 @@ export class AccountingService {
       const debit = Number(line.debit);
       const credit = Number(line.credit);
 
-      // Assets and Expenses increase with debit.
-      // Liabilities, Equity and Income increase with credit.
       if (
         ['ASSET', 'EXPENSE'].includes(
           account.account_type,

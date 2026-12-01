@@ -31,8 +31,14 @@ export class AccountingController {
 
   @Post('accounts')
   @Roles(Role.CEO)
-  createAccount(@Body() data: any) {
-    return this.accountingService.createAccount(data);
+  createAccount(
+    @Body() data: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.accountingService.createAccount(
+      data,
+      user.id,
+    );
   }
 
   // Journal Register

@@ -6,6 +6,7 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { useFinancialYearStore } from '../../store/financial-year.store';
 import {
   PlusCircle,
   ShoppingCart,
@@ -19,6 +20,7 @@ import {
   Receipt,
   CreditCard,
   Wallet,
+  Search,
 } from 'lucide-react';
 
 interface Vendor {
@@ -54,6 +56,7 @@ interface BillItem {
 interface VendorBill {
   id: string;
   bill_number: string;
+  draft_number?: string | null;
   vendor_bill_number?: string;
   vendor_id?: string;
   vendor?: {
@@ -100,6 +103,28 @@ interface BillSummary {
   draft_bills: number;
   posted_bills: number;
   total_outstanding: number;
+}
+
+function getDisplayedBillNumber(
+  bill: Pick<VendorBill, 'bill_number' | 'draft_number' | 'status'>,
+) {
+  return bill.status === 'DRAFT'
+    ? bill.draft_number || bill.bill_number
+    : bill.bill_number;
+}
+
+function isOverdueBill(
+  bill: Pick<VendorBill, 'status' | 'due_date' | 'balance_due'>,
+) {
+  if (
+    !['POSTED', 'PARTIALLY_PAID'].includes(bill.status) ||
+    Number(bill.balance_due) <= 0 ||
+    !bill.due_date
+  ) {
+    return false;
+  }
+
+  return String(bill.due_date).slice(0, 10) < new Date().toISOString().slice(0, 10);
 }
 
 function getErrorMessage(err: unknown, fallback: string): string {
@@ -163,6 +188,12 @@ function getResponseData<T>(response: unknown): T {
 }
 
 export default function VendorBillsPage() {
+  const activeFinancialYear = useFinancialYearStore(
+    (state) => state.activeFinancialYear,
+  );
+  const fetchFinancialYears = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
   const [bills, setBills] = useState<VendorBill[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -195,6 +226,8 @@ export default function VendorBillsPage() {
     createEmptyItem(),
   ]);
 
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [search, setSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [pageError, setPageError] = useState('');
@@ -205,14 +238,39 @@ export default function VendorBillsPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
 
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredBills = bills.filter((bill) => {
+    const matchesStatus =
+      statusFilter === 'ALL' ||
+      (statusFilter === 'OVERDUE'
+        ? isOverdueBill(bill)
+        : bill.status === statusFilter);
+    const matchesSearch =
+      !normalizedSearch ||
+      [
+        getDisplayedBillNumber(bill),
+        bill.bill_number,
+        bill.draft_number,
+        bill.vendor_bill_number,
+        bill.vendor?.name,
+        bill.status?.replace(/_/g, ' '),
+      ].some((value) =>
+        String(value ?? '')
+          .toLowerCase()
+          .includes(normalizedSearch),
+      );
+
+    return matchesStatus && matchesSearch;
+  });
+
   const totalPages = Math.max(
     1,
-    Math.ceil(bills.length / itemsPerPage),
+    Math.ceil(filteredBills.length / itemsPerPage),
   );
 
   const startIndex = (currentPage - 1) * itemsPerPage;
 
-  const paginatedBills = bills.slice(
+  const paginatedBills = filteredBills.slice(
     startIndex,
     startIndex + itemsPerPage,
   );
@@ -288,16 +346,23 @@ export default function VendorBillsPage() {
   }, []);
 
   useEffect(() => {
+    void fetchFinancialYears();
     void Promise.resolve().then(() => loadData());
-  }, [loadData]);
+  }, [loadData, fetchFinancialYears]);
 
   const resetForm = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const defaultDate =
+      activeFinancialYear &&
+      today >= activeFinancialYear.start_date &&
+      today <= activeFinancialYear.end_date
+        ? today
+        : activeFinancialYear?.start_date || today;
 
     setVendorId(vendors[0]?.id || '');
     setVendorBillNumber('');
-    setBillDate(today);
-    setDueDate(today);
+    setBillDate(defaultDate);
+    setDueDate(defaultDate);
     setNotes('');
     setStatus('DRAFT');
     setItems([createEmptyItem(accounts[0]?.id || '')]);
@@ -386,6 +451,19 @@ export default function VendorBillsPage() {
 
     if (!billDate || !dueDate) {
       setError('Bill date and due date are required.');
+      return false;
+    }
+
+    if (
+      activeFinancialYear &&
+      (billDate < activeFinancialYear.start_date ||
+        billDate > activeFinancialYear.end_date ||
+        dueDate < activeFinancialYear.start_date ||
+        dueDate > activeFinancialYear.end_date)
+    ) {
+      setError(
+        `Bill dates must be within active financial year ${activeFinancialYear.name}`,
+      );
       return false;
     }
 
@@ -483,7 +561,7 @@ export default function VendorBillsPage() {
         window.alert(
           status === 'POSTED'
             ? `Vendor purchase bill posted successfully.\nInternal Bill #: ${savedBill?.bill_number || 'Generated automatically'}`
-            : `Vendor purchase bill saved as draft.\nInternal Bill #: ${savedBill?.bill_number || 'Generated automatically'}`,
+            : `Vendor purchase bill saved as draft.\nInternal Bill #: ${savedBill?.draft_number || savedBill?.bill_number || 'Generated automatically'}`,
         );
       }
 
@@ -547,7 +625,7 @@ export default function VendorBillsPage() {
       }
 
       setEditingBillId(bill.id);
-      setEditingBillNumber(bill.bill_number || '');
+      setEditingBillNumber(getDisplayedBillNumber(bill));
       setVendorId(bill.vendor_id || bill.vendor?.id || '');
       setVendorBillNumber(bill.vendor_bill_number || '');
       setBillDate(getDateInputValue(bill.bill_date));
@@ -614,7 +692,7 @@ export default function VendorBillsPage() {
 
     const confirmed = window.confirm(
       `Are you sure you want to permanently delete this draft?\n\n` +
-      `Bill: ${bill.bill_number}\n` +
+      `Bill: ${getDisplayedBillNumber(bill)}\n` +
       `Supplier Invoice: ${bill.vendor_bill_number || '-'}\n` +
       `Vendor: ${bill.vendor?.name || '-'}\n` +
       `Amount: ${formatINR(bill.total_amount)}\n\n` +
@@ -674,7 +752,7 @@ export default function VendorBillsPage() {
               </p>
             </div>
 
-            <div className="flex items-center gap-3 justify-end">
+            <div className="flex flex-wrap items-center gap-3 justify-end">
               <div className="flex items-center gap-2 text-xs text-[#758195]">
                 <span>Rows per page:</span>
                 <select
@@ -690,6 +768,39 @@ export default function VendorBillsPage() {
                   <option value={50}>50</option>
                 </select>
               </div>
+
+              <div className="relative w-full sm:w-56">
+                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8993a5]" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  placeholder="Search bill number or vendor..."
+                  aria-label="Search purchase bills"
+                  className="w-full rounded-lg border border-[#e8edf3] bg-white py-2 pl-9 pr-3 text-xs text-[#17223a] outline-none focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20"
+                />
+              </div>
+
+              <select
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="border border-[#e8edf3] rounded-lg px-2 py-2 text-[#17223a] bg-white"
+                aria-label="Purchase bill status"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="DRAFT">Draft</option>
+                <option value="POSTED">Posted</option>
+                <option value="PARTIALLY_PAID">Partially Paid</option>
+                <option value="PAID">Paid</option>
+                <option value="OVERDUE">Overdue</option>
+                <option value="CANCELLED">Cancelled</option>
+              </select>
 
               <button
                 onClick={openRecordModal}
@@ -781,10 +892,12 @@ export default function VendorBillsPage() {
                         Loading purchase bills...
                       </td>
                     </tr>
-                  ) : bills.length === 0 ? (
+                  ) : filteredBills.length === 0 ? (
                     <tr>
                       <td colSpan={10} className="py-12 text-center text-[#758195]">
-                        No purchase bills recorded yet. Click Record Purchase Bill to add one.
+                        {bills.length === 0
+                          ? 'No purchase bills recorded yet. Click Record Purchase Bill to add one.'
+                          : 'No purchase bills match the selected status.'}
                       </td>
                     </tr>
                   ) : (
@@ -794,7 +907,7 @@ export default function VendorBillsPage() {
                         className="hover:bg-[#edf6f4]/40 transition-colors"
                       >
                         <td className="py-3.5 px-4 font-mono font-bold text-[#173e48]">
-                          {bill.bill_number}
+                          {getDisplayedBillNumber(bill)}
                         </td>
 
                         <td className="py-3.5 px-4 font-mono text-[#758195]">
@@ -901,12 +1014,12 @@ export default function VendorBillsPage() {
             </div>
 
             {/* Pagination controls - added only for pagination */}
-            {!loading && bills.length > 0 && (
+            {!loading && filteredBills.length > 0 && (
               <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-[#e8edf3] text-xs">
                 <span className="text-[#758195]">
                   Showing {startIndex + 1}–
-                  {Math.min(startIndex + itemsPerPage, bills.length)} of{' '}
-                  {bills.length}
+                  {Math.min(startIndex + itemsPerPage, filteredBills.length)} of{' '}
+                  {filteredBills.length}
                 </span>
 
                 <div className="flex items-center gap-2">
@@ -958,6 +1071,11 @@ export default function VendorBillsPage() {
                       ? 'Changes are allowed only before posting.'
                       : 'Enter supplier invoice and purchase item details.'}
                   </p>
+                  {activeFinancialYear && (
+                    <p className="text-[11px] font-semibold text-[#758195] mt-1">
+                      Active FY: {activeFinancialYear.name}
+                    </p>
+                  )}
                 </div>
 
                 <button
@@ -1022,6 +1140,8 @@ export default function VendorBillsPage() {
                     <input
                       type="date"
                       required
+                      min={activeFinancialYear?.start_date}
+                      max={activeFinancialYear?.end_date}
                       value={billDate}
                       onChange={(e) => setBillDate(e.target.value)}
                       className={inputClass}
@@ -1033,7 +1153,8 @@ export default function VendorBillsPage() {
                     <input
                       type="date"
                       required
-                      min={billDate || undefined}
+                      min={billDate || activeFinancialYear?.start_date}
+                      max={activeFinancialYear?.end_date}
                       value={dueDate}
                       onChange={(e) => setDueDate(e.target.value)}
                       className={inputClass}
@@ -1356,7 +1477,7 @@ export default function VendorBillsPage() {
                     <div>
                       <p className="text-[#8993a5]">Internal Bill Number</p>
                       <p className="font-bold text-[#173e48] mt-1">
-                        {viewBill.bill_number}
+                        {getDisplayedBillNumber(viewBill)}
                       </p>
                     </div>
 

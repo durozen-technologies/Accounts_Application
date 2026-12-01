@@ -5,6 +5,7 @@ import { DataSource, LessThanOrEqual } from 'typeorm';
 import { Expense, RecurringFrequency } from './entities/expense.entity';
 import { ExpenseStatus } from '../../shared/enums/expense-status.enum';
 import { ExpenseType } from '../../shared/enums/expense-type.enum';
+import { generateDraftNumber } from '../../shared/utils/draft-number.util';
 
 @Injectable()
 export class RecurringExpenseService {
@@ -148,6 +149,7 @@ export class RecurringExpenseService {
         if (!existingOccurrence) {
           const generated = manager.create(Expense, {
             expense_number: generatedNumber,
+            draft_number: await generateDraftNumber(manager),
             category_id: template.category_id,
             vendor_id: template.vendor_id,
             employee_id: template.employee_id,

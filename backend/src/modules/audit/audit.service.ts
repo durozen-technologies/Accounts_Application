@@ -31,7 +31,15 @@ export type AuditModule =
   | 'employees'
   | 'payroll'
   | 'reports'
+  | 'accounting'
   | 'all';
+
+export type AccountingAuditTab =
+  | 'TRIAL_BALANCE'
+  | 'LEDGER'
+  | 'JOURNALS'
+  | 'COA'
+  | 'AUDIT';
 
 // Entity types must match the values saved in audit_logs.
 export const AUDIT_MODULE_ENTITY_TYPES: Record<
@@ -75,6 +83,11 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
     'FINANCIAL_REPORT',
   ],
 
+  accounting: [
+    'ACCOUNT',
+    'JOURNAL_ENTRY',
+  ],
+
   all: [],
 };
 
@@ -82,6 +95,7 @@ export interface AuditFilterOptions {
   action?: string;
   entityType?: string;
   module: AuditModule;
+  tab?: AccountingAuditTab;
   userId?: string;
   startDate?: Date;
   endDateExclusive?: Date;
@@ -239,8 +253,47 @@ export class AuditService {
       ]);
   }
 
+  // Apply accounting tab entity filtering.
+  private applyAccountingTabFilter(
+    query: SelectQueryBuilder<AuditLog>,
+    tab: AccountingAuditTab,
+  ): void {
+    const tabEntityTypes: Record<
+      AccountingAuditTab,
+      string[]
+    > = {
+      TRIAL_BALANCE: [
+        'JOURNAL_ENTRY',
+      ],
+
+      LEDGER: [
+        'JOURNAL_ENTRY',
+      ],
+
+      JOURNALS: [
+        'JOURNAL_ENTRY',
+      ],
+
+      COA: [
+        'ACCOUNT',
+      ],
+
+      AUDIT: [
+        'ACCOUNT',
+        'JOURNAL_ENTRY',
+      ],
+    };
+
+    query.andWhere(
+      'audit.entity_type IN (:...tabEntityTypes)',
+      {
+        tabEntityTypes: tabEntityTypes[tab],
+      },
+    );
+  }
+
   // Retrieve audit logs with module filters,
-  // additional filters and pagination.
+  // tab filters, action filters and pagination.
   async findAll(
     filters: AuditFilterOptions,
   ) {
@@ -248,6 +301,7 @@ export class AuditService {
       action,
       entityType,
       module,
+      tab,
       userId,
       startDate,
       endDateExclusive,
@@ -298,11 +352,15 @@ export class AuditService {
       }
     }
 
-    if (action) {
-      query.andWhere(
-        'audit.action = :action',
-        { action },
-      );
+    // Tab filter is supported only for accounting.
+    if (tab) {
+      if (module !== 'accounting') {
+        throw new BadRequestException(
+          'Tab filter is only supported for the accounting module',
+        );
+      }
+
+      this.applyAccountingTabFilter(query, tab);
     }
 
     if (entityType) {
@@ -335,6 +393,28 @@ export class AuditService {
       );
     }
 
+    // Get available actions for the selected module/tab.
+    // This query intentionally excludes the selected action
+    // so the dropdown continues showing all available options.
+    const actionsQuery = query.clone();
+
+    const actionsResult = await actionsQuery
+      .select('DISTINCT audit.action', 'action')
+      .orderBy('audit.action', 'ASC')
+      .getRawMany<{ action: string }>();
+
+    const actions = actionsResult
+      .map((item) => item.action)
+      .filter(Boolean);
+
+    // Apply selected action only to the actual log results.
+    if (action) {
+      query.andWhere(
+        'audit.action = :action',
+        { action },
+      );
+    }
+
     const [data, total] = await query
       .orderBy('audit.created_at', 'DESC')
       .skip((safePage - 1) * safeLimit)
@@ -343,6 +423,7 @@ export class AuditService {
 
     return {
       data,
+      actions,
       pagination: {
         total,
         page: safePage,

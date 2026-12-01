@@ -13,6 +13,7 @@ export interface FinancialYear {
 interface FinancialYearState {
   financialYears: FinancialYear[];
   selectedFinancialYear: FinancialYear | null;
+  activeFinancialYear: FinancialYear | null;
   isLoading: boolean;
   error: string | null;
 
@@ -24,6 +25,7 @@ export const useFinancialYearStore =
   create<FinancialYearState>((set, get) => ({
     financialYears: [],
     selectedFinancialYear: null,
+    activeFinancialYear: null,
     isLoading: false,
     error: null,
 
@@ -57,6 +59,8 @@ export const useFinancialYearStore =
         set({
           financialYears: years,
           selectedFinancialYear: selectedYear,
+          activeFinancialYear:
+            years.find((year) => year.status === 'ACTIVE') || null,
           isLoading: false,
           error: null,
         });

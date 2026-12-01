@@ -92,6 +92,7 @@ async function runTests() {
     dataSource.getRepository(JournalEntry),
     dataSource.getRepository(JournalEntryLine),
     dataSource,
+    mockAuditService as any,
   );
 
  const companyService = new CompanyService(

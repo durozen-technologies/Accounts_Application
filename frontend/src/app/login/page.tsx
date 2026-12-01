@@ -94,8 +94,15 @@ function LoginForm() {
       return;
     }
 
-    // Other authentication errors
-    setError('Invalid email address or password.');
+    if (
+      normalizedMessage.includes('invalid email or password') ||
+      normalizedMessage.includes('invalid credentials')
+    ) {
+      setError('Invalid email address or password.');
+      return;
+    }
+
+    setError(message);
   };
 
   const handleSubmit = async (
