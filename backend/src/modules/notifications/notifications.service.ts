@@ -18,6 +18,10 @@ export interface CreateNotificationDto {
   user_id: string;
   message: string;
   type?: string;
+  title?: string;
+  module?: string;
+  related_record_id?: string | null;
+  event_key?: string | null;
 }
 
 @Injectable()
@@ -45,21 +49,65 @@ export class NotificationsService {
       throw new BadRequestException('Notification message is required');
     }
 
-    const notification = this.notificationRepository.create({
+    const notificationData = {
       user_id: data.user_id,
       message: data.message.trim(),
       type: data.type || 'INFO',
       read_at: null,
-    });
+      ...(data.title !== undefined && { title: data.title }),
+      ...(data.module !== undefined && { module: data.module }),
+      ...(data.related_record_id !== undefined && {
+        related_record_id: data.related_record_id,
+      }),
+      ...(data.event_key !== undefined && { event_key: data.event_key }),
+    };
+    const notification =
+      this.notificationRepository.create(notificationData);
 
     return this.notificationRepository.save(notification);
+  }
+
+  private async createNotificationOnce(
+    data: CreateNotificationDto,
+  ): Promise<void> {
+    if (!data.event_key) {
+      await this.createNotification(data);
+      return;
+    }
+
+    if (!data.user_id) {
+      throw new BadRequestException('User ID is required');
+    }
+
+    if (!data.message?.trim()) {
+      throw new BadRequestException('Notification message is required');
+    }
+
+    const notification = this.notificationRepository.create({
+      user_id: data.user_id,
+      message: data.message.trim(),
+      type: data.type || 'INFO',
+      title: data.title,
+      module: data.module,
+      related_record_id: data.related_record_id,
+      event_key: data.event_key,
+      read_at: null,
+    });
+
+    await this.notificationRepository
+      .createQueryBuilder()
+      .insert()
+      .into(Notification)
+      .values(notification)
+      .orIgnore()
+      .execute();
   }
 
   async createNotificationSafely(
     data: CreateNotificationDto,
   ): Promise<void> {
     try {
-      await this.createNotification(data);
+      await this.createNotificationOnce(data);
     } catch (error) {
       this.logger.error(
         `Failed to create notification for user ${data.user_id}: ${
@@ -112,7 +160,7 @@ export class NotificationsService {
           const message = data.message.trim();
           const { deduplicate, ...notificationData } = data;
 
-          if (deduplicate) {
+          if (deduplicate && !notificationData.event_key) {
             const existing =
               await this.notificationRepository.findOne({
                 where: {

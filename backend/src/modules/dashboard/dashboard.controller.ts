@@ -39,8 +39,8 @@ export class DashboardController {
   }
 
   @Get('income-expenses')
-  getIncomeExpenses() {
-    return this.dashboardService.getIncomeExpensesTrend();
+  getIncomeExpenses(@Query('startDate') startDate?: string, @Query('endDate') endDate?: string) {
+    return this.dashboardService.getIncomeExpensesTrend(startDate, endDate);
   }
 
   @Get('receivables-ageing')
@@ -68,5 +68,10 @@ export class DashboardController {
     return this.dashboardService.getRecentTransactions(
       financialYearId,
     );
+  }
+
+  @Get('vendor-payment-commitments')
+  getVendorPaymentCommitments() {
+    return this.dashboardService.getVendorPaymentCommitments();
   }
 }

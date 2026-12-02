@@ -31,8 +31,11 @@ import api from '../../lib/api';
 interface Notification {
   id: string;
   user_id: string;
+  title: string | null;
   message: string;
   type: string;
+  module: string | null;
+  related_record_id: string | null;
   read_at: string | null;
   created_at: string;
 }
@@ -169,6 +172,17 @@ function getNotificationTitle(type: string) {
       .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
       .join(' ')
   );
+}
+
+function getNotificationModule(module: string | null) {
+  switch (module) {
+    case 'employees':
+      return 'Employees';
+    case 'payroll':
+      return 'Monthly Payroll';
+    default:
+      return null;
+  }
 }
 
 function formatNotificationDate(date: string) {
@@ -477,12 +491,18 @@ export default function NotificationDropdown({
                             color: style.textColor,
                           }}
                         >
-                          {getNotificationTitle(notification.type)}
+                          {notification.title ||
+                            getNotificationTitle(notification.type)}
                         </span>
                       </p>
                       <p className="break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
                         {notification.message}
                       </p>
+                      {getNotificationModule(notification.module) && (
+                        <p className="mt-1 text-[10px] text-[#758195]">
+                          {getNotificationModule(notification.module)}
+                        </p>
+                      )}
                     </div>
 
                     {!notification.read_at && (

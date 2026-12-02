@@ -13,7 +13,7 @@ const dataSource = new DataSource({
 
   entities: [__dirname + '/../modules/**/*.entity{.ts,.js}'],
 
-  migrations: [__dirname + '/migrations/*{.ts,.js}'],
+  migrations: [__dirname + '/migrations/[0-9]*{.ts,.js}'],
 
   migrationsTableName: 'typeorm_migrations',
 

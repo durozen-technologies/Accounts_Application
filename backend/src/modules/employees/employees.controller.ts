@@ -7,10 +7,7 @@ import {
   Param,
   Body,
   UseGuards,
-  Req,
 } from '@nestjs/common';
-
-import { Request } from 'express';
 
 import { EmployeesService } from './employees.service';
 
@@ -25,8 +22,12 @@ import { Employee } from './entities/employee.entity';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 
 import { RolesGuard } from '../auth/guards/roles.guard';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('employees')
 export class EmployeesController {
   constructor(
@@ -47,6 +48,8 @@ export class EmployeesController {
       basic_salary: employee.basic_salary,
       hra: employee.hra,
       allowances: employee.allowances,
+      incentives: employee.incentives,
+      deductions: employee.deductions,
     };
   }
 
@@ -57,11 +60,9 @@ export class EmployeesController {
 
   @Post()
   async create(
-    @Req() req: Request,
+    @CurrentUser() user: { id: string },
     @Body() createEmployeeDto: CreateEmployeeDto,
   ): Promise<EmployeeDetailsResponse> {
-    const userId = req.user?.['id'] as string;
-
     const employee = await this.employeesService.create(
       {
         ...createEmployeeDto,
@@ -69,7 +70,7 @@ export class EmployeesController {
           createEmployeeDto.joining_date,
         ),
       },
-      userId,
+      user.id,
     );
 
     return this.toSafeResponse(employee);
@@ -82,12 +83,10 @@ export class EmployeesController {
 
   @Put(':id')
   async update(
-    @Req() req: Request,
+    @CurrentUser() user: { id: string },
     @Param('id') id: string,
     @Body() updateEmployeeDto: UpdateEmployeeDto,
   ): Promise<EmployeeDetailsResponse> {
-    const userId = req.user?.['id'] as string;
-
     const {
       joining_date,
       ...employeeData
@@ -103,7 +102,7 @@ export class EmployeesController {
             }
           : {}),
       },
-      userId,
+      user.id,
     );
 
     return this.toSafeResponse(employee);

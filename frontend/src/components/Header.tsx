@@ -95,17 +95,17 @@ export default function Header({
     }
 
     if (
-      pageContext.includes('employee') ||
-      pageContext.includes('staff')
-    ) {
-      return 'employees';
-    }
-
-    if (
       pageContext.includes('payroll') ||
       pageContext.includes('salary')
     ) {
       return 'payroll';
+    }
+
+    if (
+      pageContext.includes('employee') ||
+      pageContext.includes('staff')
+    ) {
+      return 'employees';
     }
 
     return 'all';

@@ -149,6 +149,7 @@ export class AuditService {
     'basicsalary',
     'hra',
     'allowances',
+    'incentives',
 
     'grosssalary',
     'netsalary',

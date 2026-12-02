@@ -260,12 +260,19 @@ const actionGroups = [
     actions: [
       'CREATE_EMPLOYEE',
       'UPDATE_EMPLOYEE',
+      'EMPLOYEE_ACTIVATED',
+      'EMPLOYEE_DEACTIVATED',
+      'UPDATE_EMPLOYEE_COMPENSATION',
+      'UPDATE_EMPLOYEE_SENSITIVE_INFO',
     ],
   },
   {
     label: 'Monthly Payroll',
     actions: [
+      'CREATE_PAYROLL_RUN',
       'CALCULATE_PAYROLL',
+      'RECALCULATE_PAYROLL',
+      'PAYROLL_APPROVED',
       'POST_PAYROLL',
       'RECORD_SALARY_PAYMENT',
     ],
@@ -332,10 +339,17 @@ const moduleActions: Record<AuditModule, string[]> = {
   employees: [
     'CREATE_EMPLOYEE',
     'UPDATE_EMPLOYEE',
+    'EMPLOYEE_ACTIVATED',
+    'EMPLOYEE_DEACTIVATED',
+    'UPDATE_EMPLOYEE_COMPENSATION',
+    'UPDATE_EMPLOYEE_SENSITIVE_INFO',
   ],
 
   payroll: [
+    'CREATE_PAYROLL_RUN',
     'CALCULATE_PAYROLL',
+    'RECALCULATE_PAYROLL',
+    'PAYROLL_APPROVED',
     'POST_PAYROLL',
     'RECORD_SALARY_PAYMENT',
   ],
