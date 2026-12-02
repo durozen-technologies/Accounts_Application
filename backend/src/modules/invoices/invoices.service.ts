@@ -1225,37 +1225,87 @@ export class InvoicesService {
    * Cancellations remain in the audit trail.
    */
   async cancelInvoice(id: string, reason: string, userId: string): Promise<Invoice> {
-    const invoice = await this.findById(id);
-    if (invoice.status === InvoiceStatus.CANCELLED) {
-      throw new BadRequestException('Invoice is already cancelled');
-    }
-    if (Number(invoice.amount_paid) > 0) {
-      throw new BadRequestException('Cannot cancel invoice with recorded payments. Reverse payments or issue a Credit Note first.');
+    const cancellationReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!cancellationReason) {
+      throw new BadRequestException('A cancellation reason is required.');
     }
 
-    const saved = await this.dataSource.transaction(async (manager) => {
+    return this.dataSource.transaction(async (manager) => {
+      const lockedPaymentIds =
+        await this.receivablesService.lockInvoicePaymentReceiptsForCancellation(
+          id,
+          manager,
+        );
+      const invoice = await manager.findOne(Invoice, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!invoice) {
+        throw new NotFoundException('Invoice not found');
+      }
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        throw new BadRequestException('Invoice is already cancelled');
+      }
+
+      const previousStatus = invoice.status;
+      if (
+        invoice.status !== InvoiceStatus.DRAFT &&
+        !invoice.journal_entry_id
+      ) {
+        throw new BadRequestException(
+          'Posted invoice does not have a journal entry to reverse.',
+        );
+      }
+
+      const cancellationDate = new Date();
+      const releasedAllocations =
+        await this.receivablesService.releaseInvoiceAllocationsForCancellation(
+          invoice,
+          userId,
+          cancellationDate,
+          manager,
+          lockedPaymentIds,
+        );
+
       if (invoice.journal_entry_id) {
         await this.accountingService.reverseJournalEntry(
           invoice.journal_entry_id,
           userId,
-          `Invoice cancelled: ${reason}`,
+          `Invoice cancelled: ${cancellationReason}`,
           manager,
         );
       }
       invoice.status = InvoiceStatus.CANCELLED;
-      return manager.save(Invoice, invoice);
-    });
+      const saved = await manager.save(Invoice, invoice);
 
-    await this.auditService.log({
-      user_id: userId,
-      action: 'INVOICE_CANCELLED',
-      entity_type: 'INVOICE',
-      entity_id: invoice.id,
-      old_values: { status: InvoiceStatus.POSTED },
-      new_values: { status: InvoiceStatus.CANCELLED, cancellation_reason: reason },
-    });
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'INVOICE_CANCELLED',
+          entity_type: 'INVOICE',
+          entity_id: invoice.id,
+          old_values: {
+            status: previousStatus,
+            amount_paid: Number(invoice.amount_paid) || 0,
+            balance_due: Number(invoice.balance_due) || 0,
+          },
+          new_values: {
+            status: InvoiceStatus.CANCELLED,
+            cancellation_reason: cancellationReason,
+            cancellation_date: cancellationDate.toISOString(),
+            cancelled_by_id: userId,
+            released_payment_allocations:
+              releasedAllocations.released_allocations,
+            released_allocation_total: releasedAllocations.released_total,
+            allocation_reclassification_journal_entry_id:
+              releasedAllocations.reclassification_journal_entry_id,
+          },
+        },
+        manager,
+      );
 
-    return saved;
+      return saved;
+    });
   }
 
   /**

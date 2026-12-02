@@ -130,3 +130,22 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+## Login Failure Lockout
+
+Three consecutive failed logins from the same client IP activate a 60-second
+lock. Failed and successful attempts, including the expiration timestamp, are
+stored in the existing PostgreSQL `audit_logs` table. PostgreSQL transaction
+advisory locks serialize attempt updates across backend processes. This uses
+the existing schema and does not add lockout fields or migrations.
+
+The backend defaults to not trusting forwarded IP headers. When running behind
+a reverse proxy, set `TRUST_PROXY` to a comma-separated list of trusted proxy
+IP addresses or CIDRs (for example, `loopback,10.0.0.0/8`). Do not use
+`TRUST_PROXY=true`; trust only the actual proxy addresses to prevent spoofed
+`X-Forwarded-For` values.
+
+The current audit table has no IP/action lookup index, so lock-status checks
+scan existing audit events. For high-volume deployments, provision a dedicated
+shared rate-limit store (such as Redis) or an approved indexed lock-state table
+before audit-log volume becomes large.

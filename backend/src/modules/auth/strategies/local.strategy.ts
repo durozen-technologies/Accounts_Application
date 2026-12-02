@@ -7,8 +7,10 @@ import {
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy } from 'passport-local';
 import { Request } from 'express';
+import { isEmail } from 'class-validator';
 
 import { AuthService } from '../auth.service';
+import { getClientIpAddress } from '../client-ip';
 
 @Injectable()
 export class LocalStrategy extends PassportStrategy(Strategy) {
@@ -26,24 +28,21 @@ export class LocalStrategy extends PassportStrategy(Strategy) {
     email: string,
     password: string,
   ): Promise<any> {
-    // Debug: inspect the incoming request IP values
-    console.log('LOGIN REQUEST IP DEBUG:', {
-      ip: request.ip,
-      socketAddress: request.socket?.remoteAddress,
-      connectionAddress: request.connection?.remoteAddress,
-      forwardedFor: request.headers['x-forwarded-for'],
-    });
-
-    const ipAddress =
-      request.ip ||
-      request.socket?.remoteAddress ||
-      request.connection?.remoteAddress ||
-      undefined;
+    if (
+      typeof email !== 'string' ||
+      !isEmail(email) ||
+      typeof password !== 'string' ||
+      password.length < 6
+    ) {
+      throw new UnauthorizedException(
+        'Invalid email or password',
+      );
+    }
 
     const user = await this.authService.validateUser(
       email,
       password,
-      ipAddress,
+      getClientIpAddress(request),
     );
 
     if (!user) {

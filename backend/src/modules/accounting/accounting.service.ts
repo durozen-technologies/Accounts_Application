@@ -339,7 +339,6 @@ export class AccountingService {
     ): Promise<JournalEntry> => {
       const entry = await manager.findOne(JournalEntry, {
         where: { id },
-        relations: ['lines'],
         lock: {
           mode: 'pessimistic_write',
         },
@@ -350,6 +349,10 @@ export class AccountingService {
           'Journal entry not found',
         );
       }
+
+      entry.lines = await manager.find(JournalEntryLine, {
+        where: { journal_entry_id: entry.id },
+      });
 
       const financialYear = await manager.findOne(FinancialYear, {
         where: { id: entry.financial_year_id },

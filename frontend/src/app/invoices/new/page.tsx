@@ -5,7 +5,10 @@ import { useRouter } from "next/navigation";
 import axios from "axios";
 import Sidebar from "../../../components/Sidebar";
 import Header from "../../../components/Header";
-import { formatINR } from "../../../lib/format";
+import {
+  formatINR,
+  getBusinessDateInputValue,
+} from "../../../lib/format";
 import api from "../../../lib/api";
 import {
   Plus,
@@ -203,6 +206,9 @@ export default function NewInvoicePage() {
           return;
         }
         setActiveFinancialYear(financialYear);
+        setInvoiceDate(
+          (currentDate) => currentDate || getBusinessDateInputValue(),
+        );
         setActiveFinancialYearError("");
       })
       .catch(() => {

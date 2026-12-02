@@ -10,7 +10,7 @@ interface PaginationControlsProps {
   totalItems: number;
   itemLabel: string;
   onPageChange: (page: number) => void;
-  onPageSizeChange: (pageSize: number) => void;
+  onPageSizeChange?: (pageSize: number) => void;
 }
 
 export default function PaginationControls({
@@ -49,11 +49,13 @@ export default function PaginationControls({
       </span>
 
       <div className="flex flex-wrap items-center gap-3 sm:justify-end">
-        <RowsPerPageSelect
-          pageSize={pageSize}
-          itemLabel={itemLabel}
-          onPageSizeChange={onPageSizeChange}
-        />
+        {onPageSizeChange && (
+          <RowsPerPageSelect
+            pageSize={pageSize}
+            itemLabel={itemLabel}
+            onPageSizeChange={onPageSizeChange}
+          />
+        )}
 
         <nav
           aria-label={`${itemLabel} pagination`}

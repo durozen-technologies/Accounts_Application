@@ -16,8 +16,11 @@ import { randomBytes } from 'crypto';
 import { ConfigService } from '@nestjs/config';
 
 import { AuthService } from './auth.service';
+import { AuthLoginLockService } from './auth-login-lock.service';
 import { LocalAuthGuard } from './guards/local-auth.guard';
+import { LoginLockGuard } from './guards/login-lock.guard';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+import { getClientIpAddress } from './client-ip';
 import { CurrentUser } from '../../shared/decorators/current-user.decorator';
 //import { CurrentUser } from '../../shared/decorators/current-user.decorator';
 
@@ -25,12 +28,6 @@ import { LoginDto } from './dto/login.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 
 import { AuditService } from '../audit/audit.service';
-
-import {
-  Throttle,
-} from '@nestjs/throttler';
-
-import { CustomThrottlerGuard } from '../../shared/guards/custom-throttler.guard';
 
 type AuthenticatedSessionUser = {
   id: string;
@@ -44,6 +41,7 @@ type AuthenticatedSessionUser = {
 export class AuthController {
   constructor(
     private readonly authService: AuthService,
+    private readonly loginLockService: AuthLoginLockService,
     private readonly configService: ConfigService,
     private readonly auditService: AuditService,
   ) {}
@@ -67,12 +65,14 @@ export class AuthController {
   }
 
   // Access token cookie options
-  private getCookieOptions() {
+  private getCookieOptions(expiresAt?: Date) {
     return {
       httpOnly: true,
       secure: this.configService.get<string>('NODE_ENV') === 'production',
       sameSite: 'lax' as const,
-      maxAge: this.getSessionExpirySeconds() * 1000,
+      maxAge: expiresAt
+        ? Math.max(0, expiresAt.getTime() - Date.now())
+        : this.getSessionExpirySeconds() * 1000,
       path: '/',
     };
   }
@@ -89,8 +89,8 @@ export class AuthController {
   }
 
   // Get client IP address
-  private getIpAddress(req: Request): string | undefined {
-    return req.ip;
+  private getIpAddress(req: Request): string {
+    return getClientIpAddress(req);
   }
 
   // Generate CSRF token
@@ -110,15 +110,20 @@ export class AuthController {
     };
   }
 
+  @Get('login-lock')
+  async getLoginLockStatus(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    res.setHeader('Cache-Control', 'no-store');
+    return this.loginLockService.getStatus(
+      getClientIpAddress(req),
+    );
+  }
+
   // Login
   @Post('login')
-  @UseGuards(CustomThrottlerGuard, LocalAuthGuard)
-  @Throttle({
-    default: {
-      limit: 5,
-      ttl: 60000,
-    },
-  })
+  @UseGuards(LoginLockGuard, LocalAuthGuard)
   @HttpCode(HttpStatus.OK)
   async login(
     @Body() loginDto: LoginDto,
@@ -133,7 +138,7 @@ export class AuthController {
     res.cookie(
       'access_token',
       result.access_token,
-      this.getCookieOptions(),
+      this.getCookieOptions(result.session_expires_at),
     );
 
     return {
@@ -227,7 +232,7 @@ export class AuthController {
     res.cookie(
       'access_token',
       result.access_token,
-      this.getCookieOptions(),
+      this.getCookieOptions(result.session_expires_at),
     );
 
     return {

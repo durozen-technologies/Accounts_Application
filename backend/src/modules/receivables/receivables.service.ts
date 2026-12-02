@@ -5,12 +5,13 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, EntityManager } from 'typeorm';
 import { CustomerPayment } from './entities/customer-payment.entity';
 import { PaymentAllocation } from './entities/payment-allocation.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { AccountingService } from '../accounting/accounting.service';
+import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
 import { CompanyService } from '../company/company.service';
 import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
@@ -585,6 +586,181 @@ export class ReceivablesService {
     });
 
     return this.findById(payment.id);
+  }
+
+  async lockInvoicePaymentReceiptsForCancellation(
+    invoiceId: string,
+    manager: EntityManager,
+  ): Promise<Set<string>> {
+    const allocations = await manager.find(PaymentAllocation, {
+      where: { invoice_id: invoiceId },
+      order: { payment_id: 'ASC', id: 'ASC' },
+    });
+    const paymentIds = Array.from(
+      new Set(
+        allocations
+          .filter((allocation) => Number(allocation.allocated_amount) > 0)
+          .map((allocation) => allocation.payment_id),
+      ),
+    ).sort();
+
+    for (const paymentId of paymentIds) {
+      await manager.findOne(CustomerPayment, {
+        where: { id: paymentId },
+        lock: { mode: 'pessimistic_write' },
+      });
+    }
+
+    return new Set(paymentIds);
+  }
+
+  async releaseInvoiceAllocationsForCancellation(
+    invoice: Invoice,
+    userId: string,
+    cancellationDate: Date,
+    manager: EntityManager,
+    lockedPaymentIds: ReadonlySet<string>,
+  ): Promise<{
+    released_total: number;
+    released_allocations: {
+      allocation_id: string;
+      payment_id: string;
+      allocated_amount: number;
+    }[];
+    reclassification_journal_entry_id: string | null;
+  }> {
+    const allocations = await manager.find(PaymentAllocation, {
+      where: { invoice_id: invoice.id },
+      order: { payment_id: 'ASC', id: 'ASC' },
+    });
+    const paymentGroups = new Map<
+      string,
+      {
+        payment: CustomerPayment;
+        allocations: PaymentAllocation[];
+        total: number;
+      }
+    >();
+
+    for (const allocation of allocations) {
+      const amount = Number(allocation.allocated_amount) || 0;
+      if (amount <= 0) continue;
+
+      if (!lockedPaymentIds.has(allocation.payment_id)) {
+        throw new ConflictException(
+          'Invoice payment allocations changed during cancellation. Please retry.',
+        );
+      }
+
+      let group = paymentGroups.get(allocation.payment_id);
+      if (!group) {
+        const payment = await manager.findOne(CustomerPayment, {
+          where: { id: allocation.payment_id },
+        });
+        if (!payment) {
+          throw new BadRequestException(
+            'A payment receipt linked to this invoice could not be found.',
+          );
+        }
+        if (payment.status !== PaymentStatus.POSTED) continue;
+
+        group = { payment, allocations: [], total: 0 };
+        paymentGroups.set(allocation.payment_id, group);
+      }
+
+      group.allocations.push(allocation);
+      group.total = Number((group.total + amount).toFixed(2));
+    }
+
+    const releasedTotal = Number(
+      Array.from(paymentGroups.values())
+        .reduce((sum, group) => sum + group.total, 0)
+        .toFixed(2),
+    );
+    const recordedAmountPaid = Number(invoice.amount_paid) || 0;
+    if (Math.abs(releasedTotal - recordedAmountPaid) > 0.01) {
+      throw new BadRequestException(
+        'Posted receipt allocations do not match the invoice amount paid. Reconcile the allocations before cancelling this invoice.',
+      );
+    }
+
+    const releasedAllocations: {
+      allocation_id: string;
+      payment_id: string;
+      allocated_amount: number;
+    }[] = [];
+
+    for (const [paymentId, group] of paymentGroups) {
+      const nextUnallocatedAmount = Number(
+        (Number(group.payment.unallocated_amount || 0) + group.total).toFixed(2),
+      );
+      if (nextUnallocatedAmount > Number(group.payment.amount) + 0.01) {
+        throw new BadRequestException(
+          `Released allocations exceed the receipt amount for payment ${paymentId}.`,
+        );
+      }
+
+      group.payment.unallocated_amount = nextUnallocatedAmount;
+      await manager.save(CustomerPayment, group.payment);
+
+      for (const allocation of group.allocations) {
+        const amount = Number(allocation.allocated_amount);
+        allocation.allocated_amount = 0;
+        await manager.save(PaymentAllocation, allocation);
+        releasedAllocations.push({
+          allocation_id: allocation.id,
+          payment_id: paymentId,
+          allocated_amount: amount,
+        });
+      }
+    }
+
+    let reclassificationJournalEntryId: string | null = null;
+    if (releasedTotal > 0) {
+      const arAccount = await manager.findOne(ChartOfAccounts, {
+        where: { code: '1100' },
+      });
+      const advanceAccount = await manager.findOne(ChartOfAccounts, {
+        where: { code: '2500' },
+      });
+      if (!arAccount || !advanceAccount) {
+        throw new BadRequestException(
+          'Accounts Receivable (1100) and Customer Advances (2500) accounts must be configured to release invoice payments.',
+        );
+      }
+
+      const reclassification = await this.accountingService.postJournalEntry(
+        {
+          narration: `Reclassification of released allocations for cancelled invoice ${invoice.invoice_number}`,
+          posting_date: cancellationDate,
+          source_type: JournalSourceType.INVOICE,
+          source_id: invoice.id,
+          financial_year_id: invoice.financial_year_id,
+          created_by_id: userId,
+          idempotency_key: `invoice-cancel-reclass:${invoice.id}`,
+          lines: [
+            {
+              account_id: arAccount.id,
+              debit: releasedTotal,
+              credit: 0,
+            },
+            {
+              account_id: advanceAccount.id,
+              debit: 0,
+              credit: releasedTotal,
+            },
+          ],
+        },
+        manager,
+      );
+      reclassificationJournalEntryId = reclassification.id;
+    }
+
+    return {
+      released_total: releasedTotal,
+      released_allocations: releasedAllocations,
+      reclassification_journal_entry_id: reclassificationJournalEntryId,
+    };
   }
 
   async reverseReceipt(

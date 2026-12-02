@@ -6,7 +6,12 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import PaginationControls from '../../components/PaginationControls';
 import RowsPerPageSelect from '../../components/RowsPerPageSelect';
-import { formatINR, formatDate, numberToIndianWords } from '../../lib/format';
+import {
+  formatINR,
+  formatDate,
+  getBusinessDateInputValue,
+  numberToIndianWords,
+} from '../../lib/format';
 import api from '../../lib/api';
 import {
   PlusCircle,
@@ -131,7 +136,8 @@ interface HistoryRecord {
 interface RequestError {
   response?: {
     data?: {
-      error?: { message?: string };
+      message?: string | string[];
+      error?: { message?: string | string[] };
     };
   };
 }
@@ -186,7 +192,7 @@ export default function InvoicesPage() {
   // Credit Note Modal State
   const [creditNoteModalOpen, setCreditNoteModalOpen] = useState(false);
   const [creditNoteInvoice, setCreditNoteInvoice] = useState<InvoiceRecord | null>(null);
-  const [creditNoteDate, setCreditNoteDate] = useState('2026-11-18');
+  const [creditNoteDate, setCreditNoteDate] = useState('');
   const [creditNoteReason, setCreditNoteReason] = useState('Sales Return / Deficiency in Service');
   const [creditTaxable, setCreditTaxable] = useState('');
   const [creditTax, setCreditTax] = useState('');
@@ -369,16 +375,38 @@ export default function InvoicesPage() {
       setCancelError('Please enter a reason for cancelling this invoice.');
       return;
     }
+    if (
+      !window.confirm(
+        `Are you sure you want to cancel invoice ${cancelModalInvoice.invoice_number}? This action cannot be undone.`,
+      )
+    ) {
+      return;
+    }
+
     setSubmittingCancelInvoice(true);
     setCancelError('');
     try {
-      await api.post(`/invoices/${cancelModalInvoice.id}/cancel`, { reason });
-      alert('Invoice cancelled and ledger journal reversed. Cancellations remain in the audit trail and do not count as revenue.');
+      const response = await api.post<{
+        data?: { message?: string };
+      }>(`/invoices/${cancelModalInvoice.id}/cancel`, { reason });
       setCancelModalInvoice(null);
-      loadInvoices();
       setSelectedInvoice(null);
+      await loadInvoices();
+      alert(
+        response.data.data?.message || 'Invoice cancelled successfully.',
+      );
     } catch (err: unknown) {
-      alert((err as RequestError).response?.data?.error?.message || 'Failed to cancel invoice');
+      const requestError = err as RequestError;
+      const backendMessage =
+        requestError.response?.data?.error?.message ??
+        requestError.response?.data?.message;
+      const errorMessage = Array.isArray(backendMessage)
+        ? backendMessage.join(', ')
+        : backendMessage;
+      alert(
+        errorMessage ||
+          (err instanceof Error ? err.message : 'Failed to cancel invoice'),
+      );
     } finally {
       setSubmittingCancelInvoice(false);
     }
@@ -495,6 +523,7 @@ export default function InvoicesPage() {
   // Open Credit Note Modal
   const openCreditNoteModal = (inv: InvoiceRecord) => {
     setCreditNoteInvoice(inv);
+    setCreditNoteDate(getBusinessDateInputValue());
     setCreditTaxable(String(inv.taxable_amount || 0));
     const taxAmt = Number(inv.cgst_amount || 0) + Number(inv.sgst_amount || 0) + Number(inv.igst_amount || 0);
     setCreditTax(String(taxAmt));
@@ -760,10 +789,6 @@ export default function InvoicesPage() {
     totalItems={filteredInvoices.length}
     itemLabel="invoices"
     onPageChange={setInvoicePage}
-    onPageSizeChange={(newPageSize: number) => {
-      setInvoicePageSize(newPageSize);
-      setInvoicePage(1);
-    }}
   />
 )}
           </div>

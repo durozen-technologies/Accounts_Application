@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import PaginationControls from '../../components/PaginationControls';
+import RowsPerPageSelect from '../../components/RowsPerPageSelect';
 import {
   formatINR,
   formatDate,
@@ -1067,22 +1068,19 @@ export default function ReceivablesPage() {
               </button>
             </div>
 
-            <div className="flex w-full items-center justify-end gap-3 md:w-auto">
+            <div className="flex w-full flex-col items-stretch justify-end gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3">
               {activeTab !== 'CUSTOMER_LEDGER' && (
-                <div className="flex shrink-0 items-center gap-2 text-xs text-[#758195]">
-                  <label htmlFor="receivables-rows-per-page">Rows per page:</label>
-                  <select
-                    id="receivables-rows-per-page"
-                    value={activeTablePageSize}
-                    onChange={(e) => handleActiveTablePageSizeChange(Number(e.target.value))}
-                    className="rounded-lg border border-[#e8edf3] bg-white px-2.5 py-2 text-xs font-semibold text-[#17223a]"
-                  >
-                    <option value={4}>4</option>
-                    <option value={10}>10</option>
-                    <option value={20}>20</option>
-                    <option value={30}>30</option>
-                  </select>
-                </div>
+                <RowsPerPageSelect
+                  pageSize={activeTablePageSize}
+                  itemLabel={
+                    activeTab === 'INVOICES'
+                      ? 'invoices'
+                      : activeTab === 'RECEIPTS'
+                        ? 'receipts'
+                        : 'customers'
+                  }
+                  onPageSizeChange={handleActiveTablePageSizeChange}
+                />
               )}
               <button
                 onClick={() => openReceiptModalForInvoice()}
@@ -1302,7 +1300,6 @@ export default function ReceivablesPage() {
                   totalItems={filteredInvoices.length}
                   itemLabel="invoices"
                   onPageChange={setInvoiceTablePage}
-                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1416,7 +1413,6 @@ export default function ReceivablesPage() {
                   totalItems={filteredReceipts.length}
                   itemLabel="receipts"
                   onPageChange={setReceiptTablePage}
-                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1529,7 +1525,6 @@ export default function ReceivablesPage() {
                   totalItems={filteredCustomerAgeing.length}
                   itemLabel="customers"
                   onPageChange={setAgeingTablePage}
-                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>

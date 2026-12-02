@@ -18,7 +18,13 @@ interface AuthState {
   login: (
     email: string,
     password: string,
-  ) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{
+    success: boolean;
+    error?: string;
+    status?: number;
+    retryAfter?: number;
+    retryAfterMs?: number;
+  }>;
 
   logout: () => Promise<void>;
   checkAuth: () => Promise<void>;
@@ -78,19 +84,44 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
 
       let message = 'Invalid email or password';
+      let status: number | undefined;
+      let retryAfter: number | undefined;
+      let retryAfterMs: number | undefined;
 
       if (axios.isAxiosError(error)) {
+        status = error.response?.status;
         message =
           error.response?.data?.error?.message ||
           error.response?.data?.message ||
           message;
+        const headerRetryAfter = Number(
+          error.response?.headers?.['retry-after'],
+        );
+        retryAfter =
+          Number(error.response?.data?.retryAfter) ||
+          (Number.isFinite(headerRetryAfter)
+            ? headerRetryAfter
+            : undefined);
+        retryAfterMs = Number(
+          error.response?.data?.retryAfterMs,
+        );
       } else if (error instanceof Error) {
         message = error.message;
       }
 
+      const validRetryAfterMs =
+        typeof retryAfterMs === 'number' &&
+        Number.isFinite(retryAfterMs) &&
+        retryAfterMs > 0
+          ? retryAfterMs
+          : undefined;
+
       return {
         success: false,
         error: message,
+        status,
+        retryAfter,
+        retryAfterMs: validRetryAfterMs,
       };
     }
   },

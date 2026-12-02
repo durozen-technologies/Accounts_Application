@@ -1295,7 +1295,7 @@ export default function AuditPage() {
               ))}
 
               {/* IP address is hidden for UPDATE and VIEW actions */}
-              {!['UPDATE', 'VIEW'].includes(selectedRecord.action) && (
+              {/* {!['UPDATE', 'VIEW'].includes(selectedRecord.action) && (
                 <div>
                   <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
                     IP Address
@@ -1305,7 +1305,7 @@ export default function AuditPage() {
                     {selectedRecord.ip_address || '—'}
                   </p>
                 </div>
-              )}
+              )} */}
             </div>
           </div>
         </div>
