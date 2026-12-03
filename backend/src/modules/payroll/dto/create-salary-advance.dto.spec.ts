@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { describe, expect, it } from 'vitest';
 import {
@@ -43,6 +44,18 @@ describe('CreateSalaryAdvanceDto', () => {
     expect(properties).toContain('recovery_start_month');
   });
 
+  it.each([0, -1, 'not-a-number', 1.001])(
+    'rejects invalid advance amount %s',
+    async (advanceAmount) => {
+      const dto = Object.assign(createDto(), {
+        advance_amount: advanceAmount,
+      });
+      const errors = await validate(dto);
+
+      expect(errors.map((error) => error.property)).toContain('advance_amount');
+    },
+  );
+
   it('rejects amounts above the safe supported limit and over-precision values', async () => {
     const errors = await validate(
       createDto({
@@ -67,5 +80,30 @@ describe('CreateSalaryAdvanceDto', () => {
 
     expect(properties).toContain('request_date');
     expect(properties).toContain('reason');
+  });
+
+  it('trims reasons and enforces the 5-to-500 character limit', async () => {
+    const trimmed = plainToInstance(
+      CreateSalaryAdvanceDto,
+      createDto({ reason: '  Valid reason  ' }),
+    );
+    expect(await validate(trimmed)).toHaveLength(0);
+    expect(trimmed.reason).toBe('Valid reason');
+
+    const tooShort = await validate(
+      plainToInstance(
+        CreateSalaryAdvanceDto,
+        createDto({ reason: '  abc  ' }),
+      ),
+    );
+    expect(tooShort.map((error) => error.property)).toContain('reason');
+
+    const tooLong = await validate(
+      plainToInstance(
+        CreateSalaryAdvanceDto,
+        createDto({ reason: 'x'.repeat(501) }),
+      ),
+    );
+    expect(tooLong.map((error) => error.property)).toContain('reason');
   });
 });

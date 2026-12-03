@@ -33,9 +33,6 @@ export default function SessionActivityMonitor() {
 
     lastActivityRef.current = now;
     lastHeartbeatRef.current = now;
-
-    // Restore authentication state after a browser refresh.
-    void useAuthStore.getState().checkAuth();
   }, []);
 
   useEffect(() => {

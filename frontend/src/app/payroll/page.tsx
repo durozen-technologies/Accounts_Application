@@ -112,6 +112,16 @@ type SalaryAdvanceSchedule = {
   finalInstalmentAmount: string;
 };
 
+type SalaryAdvanceField =
+  | 'employee_id'
+  | 'advance_amount'
+  | 'reason'
+  | 'request_date'
+  | 'recovery_start_month'
+  | 'number_of_instalments';
+
+type SalaryAdvanceFormErrors = Partial<Record<SalaryAdvanceField, string>>;
+
 type SalaryAdvanceAction =
   | 'approve'
   | 'reject'
@@ -153,9 +163,17 @@ const salaryAdvanceReasonOptions = [
 
 const MAX_SUPPORTED_SALARY_ADVANCE_CENTS = BigInt(2 ** 45) * BigInt(100);
 
-function getLocalDateInputValue(): string {
-  const date = new Date();
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+function getBusinessDateInputValue(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((value) => value.type === type)?.value ?? '';
+
+  return `${part('year')}-${part('month')}-${part('day')}`;
 }
 
 function emptySalaryAdvanceForm(): SalaryAdvanceForm {
@@ -207,6 +225,150 @@ function calculateSalaryAdvanceSchedule(
     monthlyRecoveryAmount: centsToSalaryAdvanceAmount(monthlyCents),
     finalInstalmentAmount: centsToSalaryAdvanceAmount(finalInstalmentCents),
   };
+}
+
+function isValidSalaryAdvanceDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12) return false;
+
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [
+    31,
+    leapYear ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+function getNextSalaryAdvanceMonth(value: string): string | undefined {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(value);
+  if (!match) return undefined;
+
+  let year = Number(match[1]);
+  let month = Number(match[2]) + 1;
+  if (month === 13) {
+    year += 1;
+    month = 1;
+  }
+  if (year > 9999) return undefined;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+}
+
+function getExpectedSalaryAdvanceFinalMonth(
+  recoveryStartMonth: string,
+  instalments: string,
+): string | null {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(recoveryStartMonth);
+  const count = Number(instalments);
+  if (!match || Number(match[1]) < 1 || !Number.isSafeInteger(count) || count < 1) {
+    return null;
+  }
+
+  const finalMonthIndex =
+    Number(match[1]) * 12 + Number(match[2]) - 1 + count - 1;
+  const finalYear = Math.floor(finalMonthIndex / 12);
+  if (finalYear > 9999) return null;
+  return `${String(finalYear).padStart(4, '0')}-${String((finalMonthIndex % 12) + 1).padStart(2, '0')}`;
+}
+
+function getSalaryAdvanceFormErrors(
+  form: SalaryAdvanceForm,
+  employeeId: string | null,
+  employeeStatus: EmployeeEmploymentStatus | undefined,
+  today = getBusinessDateInputValue(),
+): SalaryAdvanceFormErrors {
+  const errors: SalaryAdvanceFormErrors = {};
+  const advanceCents = salaryAdvanceAmountToCents(form.advance_amount);
+  const reasonCategory = form.reasonCategory.trim();
+  const additionalDetails = form.additionalDetails.trim();
+  const reason = additionalDetails
+    ? `${reasonCategory} - ${additionalDetails}`.trim()
+    : reasonCategory;
+
+  if (!employeeId) {
+    errors.employee_id = 'Select an employee for this request.';
+  } else if (employeeStatus !== 'ACTIVE') {
+    errors.employee_id = 'Salary advances are only available for active employees.';
+  }
+
+  if (advanceCents === null) {
+    errors.advance_amount =
+      'Enter a positive amount within the supported range, with no more than two decimal places.';
+  }
+
+  if (!reasonCategory) {
+    errors.reason = 'Select a reason for the salary advance.';
+  } else if (reasonCategory === 'Other' && !additionalDetails) {
+    errors.reason = 'Additional details are required when the reason is Other.';
+  } else if (reason.length < 5 || reason.length > 500) {
+    errors.reason = 'Reason must be between 5 and 500 characters.';
+  }
+
+  const validRequestDate = isValidSalaryAdvanceDate(form.request_date);
+  if (!validRequestDate) {
+    errors.request_date = 'Enter a valid request date.';
+  } else if (form.request_date > today) {
+    errors.request_date = 'Request date cannot be in the future.';
+  }
+
+  const recoveryMonthMatch = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(
+    form.recovery_start_month,
+  );
+  const validRecoveryMonth =
+    recoveryMonthMatch !== null && Number(recoveryMonthMatch[1]) >= 1;
+  if (!validRecoveryMonth) {
+    errors.recovery_start_month = 'Select a valid recovery start month.';
+  } else if (
+    validRequestDate &&
+    form.recovery_start_month <= form.request_date.slice(0, 7)
+  ) {
+    errors.recovery_start_month =
+      'Recovery must start after the request month.';
+  }
+
+  if (!/^[1-9]\d*$/.test(form.number_of_instalments)) {
+    errors.number_of_instalments = 'Enter a positive whole number of instalments.';
+  } else if (!Number.isSafeInteger(Number(form.number_of_instalments))) {
+    errors.number_of_instalments = 'Instalment count is outside the supported range.';
+  } else if (
+    advanceCents !== null &&
+    !calculateSalaryAdvanceSchedule(
+      form.advance_amount,
+      form.number_of_instalments,
+    )
+  ) {
+    errors.number_of_instalments =
+      'Instalment count cannot fully recover the advance.';
+  }
+
+  if (
+    validRecoveryMonth &&
+    /^[1-9]\d*$/.test(form.number_of_instalments) &&
+    Number.isSafeInteger(Number(form.number_of_instalments)) &&
+    !getExpectedSalaryAdvanceFinalMonth(
+      form.recovery_start_month,
+      form.number_of_instalments,
+    )
+  ) {
+    errors.number_of_instalments =
+      'The expected final recovery month is outside the supported date range.';
+  }
+
+  return errors;
 }
 
 function formatSalaryAdvanceAmount(value: string): string {
@@ -507,7 +669,7 @@ export default function PayrollPage() {
       setSalaryAdvanceForm((current) =>
         current.request_date
           ? current
-          : { ...current, request_date: getLocalDateInputValue() },
+          : { ...current, request_date: getBusinessDateInputValue() },
       );
     });
   }, []);
@@ -738,59 +900,27 @@ export default function PayrollPage() {
     event: React.FormEvent<HTMLFormElement>,
   ) => {
     event.preventDefault();
+    if (isCreatingSalaryAdvance) return;
     setSalaryAdvanceFormError(null);
-    if (!employeeDetailsEmployeeId || employeeDetails?.status !== 'ACTIVE') {
-      setSalaryAdvanceFormError('A salary advance request requires an active employee.');
-      return;
-    }
-    if (salaryAdvanceAmountToCents(salaryAdvanceForm.advance_amount) === null) {
-      setSalaryAdvanceFormError(
-        'Enter a positive advance amount within the supported limit, with up to two decimal places.',
-      );
-      return;
-    }
+    const errors = getSalaryAdvanceFormErrors(
+      salaryAdvanceForm,
+      employeeDetailsEmployeeId,
+      employeeDetails?.status,
+    );
+    if (Object.keys(errors).length > 0) return;
+
     const reasonCategory = salaryAdvanceForm.reasonCategory.trim();
     const additionalDetails = salaryAdvanceForm.additionalDetails.trim();
-    if (!reasonCategory) {
-      setSalaryAdvanceFormError('Select a reason for the salary advance.');
-      return;
-    }
-    if (reasonCategory === 'Other' && !additionalDetails) {
-      setSalaryAdvanceFormError(
-        'Additional Details are required when the reason is Other.',
-      );
-      return;
-    }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(salaryAdvanceForm.request_date)) {
-      setSalaryAdvanceFormError('Enter a valid request date.');
-      return;
-    }
-    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(salaryAdvanceForm.recovery_start_month)) {
-      setSalaryAdvanceFormError('Select a valid recovery start month.');
-      return;
-    }
-    if (!/^[1-9]\d*$/.test(salaryAdvanceForm.number_of_instalments)) {
-      setSalaryAdvanceFormError('Enter a positive whole number of instalments.');
-      return;
-    }
     const instalments = Number(salaryAdvanceForm.number_of_instalments);
-    if (!Number.isSafeInteger(instalments)) {
-      setSalaryAdvanceFormError('The instalment count is outside the supported range.');
-      return;
-    }
     const schedule = calculateSalaryAdvanceSchedule(
       salaryAdvanceForm.advance_amount,
       salaryAdvanceForm.number_of_instalments,
     );
-    if (!schedule) {
-      setSalaryAdvanceFormError(
-        'The advance amount and instalment count cannot form a valid recovery schedule.',
-      );
-      return;
-    }
     const reason = additionalDetails
       ? `${reasonCategory} - ${additionalDetails}`
       : reasonCategory;
+
+    if (!schedule || !employeeDetailsEmployeeId) return;
 
     setIsCreatingSalaryAdvance(true);
     try {
@@ -1414,6 +1544,17 @@ export default function PayrollPage() {
 
   const salaryAdvanceSchedule = calculateSalaryAdvanceSchedule(
     salaryAdvanceForm.advance_amount,
+    salaryAdvanceForm.number_of_instalments,
+  );
+  const salaryAdvanceBusinessToday = getBusinessDateInputValue();
+  const salaryAdvanceFormValidationErrors = getSalaryAdvanceFormErrors(
+    salaryAdvanceForm,
+    employeeDetailsEmployeeId,
+    employeeDetails?.status,
+    salaryAdvanceBusinessToday,
+  );
+  const salaryAdvanceFinalRecoveryMonth = getExpectedSalaryAdvanceFinalMonth(
+    salaryAdvanceForm.recovery_start_month,
     salaryAdvanceForm.number_of_instalments,
   );
 
@@ -2173,7 +2314,7 @@ export default function PayrollPage() {
                       onClick={() => {
                         setSalaryAdvanceForm({
                           ...emptySalaryAdvanceForm(),
-                          request_date: getLocalDateInputValue(),
+                          request_date: getBusinessDateInputValue(),
                         });
                         setSalaryAdvanceFormError(null);
                         setSalaryAdvanceNotice(null);
@@ -2215,6 +2356,14 @@ export default function PayrollPage() {
                           ? ` (${employeeDetails.employee_code})`
                           : ''}
                       </div>
+                      {salaryAdvanceFormValidationErrors.employee_id && (
+                        <p
+                          className="text-xs text-[#b84855]"
+                          role="alert"
+                        >
+                          {salaryAdvanceFormValidationErrors.employee_id}
+                        </p>
+                      )}
                       <div className="grid gap-3 sm:grid-cols-2">
                         <label className="block">
                           <span className="mb-1 block text-xs font-semibold text-[#17223a]">
@@ -2225,15 +2374,32 @@ export default function PayrollPage() {
                             type="text"
                             inputMode="decimal"
                             value={salaryAdvanceForm.advance_amount}
-                            onChange={(event) =>
+                            onChange={(event) => {
                               setSalaryAdvanceForm((current) => ({
                                 ...current,
                                 advance_amount: event.target.value,
-                              }))
-                            }
+                              }));
+                              setSalaryAdvanceFormError(null);
+                            }}
                             placeholder="0.00"
+                            aria-invalid={Boolean(
+                              salaryAdvanceFormValidationErrors.advance_amount,
+                            )}
+                            aria-describedby={
+                              salaryAdvanceFormValidationErrors.advance_amount
+                                ? 'salary-advance-amount-error'
+                                : undefined
+                            }
                             className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                           />
+                          {salaryAdvanceFormValidationErrors.advance_amount && (
+                              <span
+                                id="salary-advance-amount-error"
+                                className="mt-1 block text-[11px] text-[#b84855]"
+                              >
+                                {salaryAdvanceFormValidationErrors.advance_amount}
+                              </span>
+                            )}
                         </label>
                         <label className="block">
                           <span className="mb-1 block text-xs font-semibold text-[#17223a]">
@@ -2284,14 +2450,34 @@ export default function PayrollPage() {
                             min="1"
                             step="1"
                             value={salaryAdvanceForm.number_of_instalments}
-                            onChange={(event) =>
+                            onChange={(event) => {
                               setSalaryAdvanceForm((current) => ({
                                 ...current,
                                 number_of_instalments: event.target.value,
-                              }))
+                              }));
+                              setSalaryAdvanceFormError(null);
+                            }}
+                            aria-invalid={Boolean(
+                              salaryAdvanceFormValidationErrors.number_of_instalments,
+                            )}
+                            aria-describedby={
+                              salaryAdvanceFormValidationErrors.number_of_instalments
+                                ? 'salary-advance-instalments-error'
+                                : undefined
                             }
                             className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                           />
+                          {salaryAdvanceFormValidationErrors.number_of_instalments && (
+                              <span
+                                id="salary-advance-instalments-error"
+                                className="mt-1 block text-[11px] text-[#b84855]"
+                              >
+                                {
+                                  salaryAdvanceFormValidationErrors
+                                    .number_of_instalments
+                                }
+                              </span>
+                            )}
                         </label>
                         <label className="block">
                           <span className="mb-1 block text-xs font-semibold text-[#17223a]">
@@ -2300,15 +2486,33 @@ export default function PayrollPage() {
                           <input
                             required
                             type="date"
+                            max={salaryAdvanceBusinessToday}
                             value={salaryAdvanceForm.request_date}
-                            onChange={(event) =>
+                            onChange={(event) => {
                               setSalaryAdvanceForm((current) => ({
                                 ...current,
                                 request_date: event.target.value,
-                              }))
+                              }));
+                              setSalaryAdvanceFormError(null);
+                            }}
+                            aria-invalid={Boolean(
+                              salaryAdvanceFormValidationErrors.request_date,
+                            )}
+                            aria-describedby={
+                              salaryAdvanceFormValidationErrors.request_date
+                                ? 'salary-advance-request-date-error'
+                                : undefined
                             }
                             className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                           />
+                          {salaryAdvanceFormValidationErrors.request_date && (
+                              <span
+                                id="salary-advance-request-date-error"
+                                className="mt-1 block text-[11px] text-[#b84855]"
+                              >
+                                {salaryAdvanceFormValidationErrors.request_date}
+                              </span>
+                            )}
                         </label>
                         <label className="block sm:col-span-2">
                           <span className="mb-1 block text-xs font-semibold text-[#17223a]">
@@ -2317,17 +2521,59 @@ export default function PayrollPage() {
                           <input
                             required
                             type="month"
+                            min={getNextSalaryAdvanceMonth(
+                              salaryAdvanceForm.request_date,
+                            )}
                             value={salaryAdvanceForm.recovery_start_month}
-                            onChange={(event) =>
+                            onChange={(event) => {
                               setSalaryAdvanceForm((current) => ({
                                 ...current,
                                 recovery_start_month: event.target.value,
-                              }))
+                              }));
+                              setSalaryAdvanceFormError(null);
+                            }}
+                            aria-invalid={Boolean(
+                              salaryAdvanceFormValidationErrors.recovery_start_month,
+                            )}
+                            aria-describedby={
+                              salaryAdvanceFormValidationErrors.recovery_start_month
+                                ? 'salary-advance-start-month-error'
+                                : undefined
                             }
                             className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                           />
+                          {salaryAdvanceFormValidationErrors.recovery_start_month && (
+                              <span
+                                id="salary-advance-start-month-error"
+                                className="mt-1 block text-[11px] text-[#b84855]"
+                              >
+                                {
+                                  salaryAdvanceFormValidationErrors
+                                    .recovery_start_month
+                                }
+                              </span>
+                            )}
                         </label>
                       </div>
+                      {salaryAdvanceSchedule &&
+                        salaryAdvanceFinalRecoveryMonth &&
+                        !salaryAdvanceFormValidationErrors.recovery_start_month && (
+                          <p
+                            className="rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs text-[#526174]"
+                            role="status"
+                          >
+                            Recovery schedule: {salaryAdvanceForm.number_of_instalments}{' '}
+                            instalments, expected to finish in{' '}
+                            {formatSalaryAdvanceMonth(
+                              salaryAdvanceFinalRecoveryMonth,
+                            )}
+                            . Final instalment:{' '}
+                            {formatSalaryAdvanceAmount(
+                              salaryAdvanceSchedule.finalInstalmentAmount,
+                            )}
+                            .
+                          </p>
+                        )}
                       <label className="block">
                         <span className="mb-1 block text-xs font-semibold text-[#17223a]">
                           Reason
@@ -2335,11 +2581,20 @@ export default function PayrollPage() {
                         <select
                           required
                           value={salaryAdvanceForm.reasonCategory}
-                          onChange={(event) =>
+                          onChange={(event) => {
                             setSalaryAdvanceForm((current) => ({
                               ...current,
                               reasonCategory: event.target.value,
-                            }))
+                            }));
+                            setSalaryAdvanceFormError(null);
+                          }}
+                          aria-invalid={Boolean(
+                            salaryAdvanceFormValidationErrors.reason,
+                          )}
+                          aria-describedby={
+                            salaryAdvanceFormValidationErrors.reason
+                              ? 'salary-advance-reason-error'
+                              : undefined
                           }
                           className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                         >
@@ -2365,15 +2620,33 @@ export default function PayrollPage() {
                             salaryAdvanceForm.reasonCategory === 'Other'
                           }
                           rows={2}
+                          maxLength={500}
                           value={salaryAdvanceForm.additionalDetails}
-                          onChange={(event) =>
+                          onChange={(event) => {
                             setSalaryAdvanceForm((current) => ({
                               ...current,
                               additionalDetails: event.target.value,
-                            }))
+                            }));
+                            setSalaryAdvanceFormError(null);
+                          }}
+                          aria-invalid={Boolean(
+                            salaryAdvanceFormValidationErrors.reason,
+                          )}
+                          aria-describedby={
+                            salaryAdvanceFormValidationErrors.reason
+                              ? 'salary-advance-reason-error'
+                              : undefined
                           }
                           className="w-full resize-y rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs outline-none focus:border-[#173e48]"
                         />
+                        {salaryAdvanceFormValidationErrors.reason && (
+                            <span
+                              id="salary-advance-reason-error"
+                              className="mt-1 block text-[11px] text-[#b84855]"
+                            >
+                              {salaryAdvanceFormValidationErrors.reason}
+                            </span>
+                          )}
                       </label>
                       {salaryAdvanceFormError && (
                         <p
@@ -2396,7 +2669,10 @@ export default function PayrollPage() {
                         </button>
                         <button
                           type="submit"
-                          disabled={isCreatingSalaryAdvance}
+                          disabled={
+                            isCreatingSalaryAdvance ||
+                            Object.keys(salaryAdvanceFormValidationErrors).length > 0
+                          }
                           className="rounded-lg bg-[#173e48] px-3 py-2 text-xs font-semibold text-white hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-60"
                         >
                           {isCreatingSalaryAdvance

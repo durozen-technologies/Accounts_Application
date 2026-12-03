@@ -14,6 +14,7 @@ export interface FinancialYear {
 interface FinancialYearState {
   financialYears: FinancialYear[];
   selectedFinancialYear: FinancialYear | null;
+  activeFinancialYear: FinancialYear | null;
   isLoading: boolean;
   error: string | null;
 
@@ -24,10 +25,11 @@ interface FinancialYearState {
 export const useFinancialYearStore = create<FinancialYearState>()(
   persist(
     (set, get) => ({
-      financialYears: [],
-      selectedFinancialYear: null,
-      isLoading: false,
-      error: null,
+    financialYears: [],
+    selectedFinancialYear: null,
+    activeFinancialYear: null,
+    isLoading: false,
+    error: null,
 
       // Load all financial years
       fetchFinancialYears: async (preferActive = false) => {
@@ -47,16 +49,19 @@ export const useFinancialYearStore = create<FinancialYearState>()(
 
           // After closing, select the newly active year.
           // Otherwise, preserve the user's existing selection.
+          const activeYear =
+            years.find((year) => year.status === 'ACTIVE') || null;
           const selectedYear = preferActive
-            ? years.find((year) => year.status === 'ACTIVE') || null
+            ? activeYear
             : years.find((year) => year.id === previousSelectedId) ||
-              years.find((year) => year.status === 'ACTIVE') ||
+              activeYear ||
               years[0] ||
               null;
 
           set({
             financialYears: years,
             selectedFinancialYear: selectedYear,
+            activeFinancialYear: activeYear,
             isLoading: false,
             error: null,
           });

@@ -28,8 +28,10 @@ export default function AuthGuard({
     pathname === '/gst' || pathname.startsWith('/gst/');
 
   useEffect(() => {
+    if (isPublicRoute) return;
+
     void checkAuth();
-  }, [checkAuth]);
+  }, [checkAuth, isPublicRoute]);
 
   useEffect(() => {
     if (isPublicRoute) return;

@@ -4,11 +4,17 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsEnum,
   Matches,
   ValidateIf,
 } from 'class-validator';
+import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
 
 export class UpdateVendorDto {
+  @IsOptional()
+  @IsEnum(CustomerStatus)
+  status?: CustomerStatus;
+
   @IsOptional()
   @IsString()
   @IsNotEmpty({ message: 'Vendor name cannot be empty.' })

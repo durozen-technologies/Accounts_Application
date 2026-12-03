@@ -5,6 +5,7 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { useFinancialYearStore } from '../../store/financial-year.store';
 import {
   PlusCircle,
   Receipt,
@@ -42,6 +43,13 @@ interface Vendor {
   status?: string;
 }
 
+interface Employee {
+  id: string;
+  employee_code: string;
+  name: string;
+  status: string;
+}
+
 interface BankAccount {
   id: string;
   account_name: string;
@@ -53,10 +61,15 @@ interface BankAccount {
 interface Expense {
   id: string;
   expense_number: string;
+  draft_number?: string | null;
   category_id: string;
   category?: ExpenseCategory;
   vendor_id?: string | null;
   vendor?: Vendor | null;
+  employee_id?: string | null;
+  recurring_frequency?: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY' | null;
+  next_recurring_date?: string | null;
+  recurring_end_date?: string | null;
   description: string;
   expense_date: string;
   payment_account_id?: string | null;
@@ -80,9 +93,16 @@ interface ApiEnvelope<T> {
   success?: boolean;
 }
 
+function getDisplayedExpenseNumber(expense: Expense) {
+  return expense.status === 'DRAFT'
+    ? expense.draft_number || expense.expense_number
+    : expense.expense_number;
+}
+
 type ExpenseForm = {
   category_id: string;
   vendor_id: string;
+  employee_id: string;
   description: string;
   expense_date: string;
   taxable_amount: string;
@@ -93,6 +113,9 @@ type ExpenseForm = {
   bill_number: string;
   remarks: string;
   expense_type: string;
+  recurring_frequency: '' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY';
+  next_recurring_date: string;
+  recurring_end_date: string;
   fixed_asset_account_id: string;
   status: 'DRAFT' | 'POSTED';
 };
@@ -100,6 +123,7 @@ type ExpenseForm = {
 const initialForm: ExpenseForm = {
   category_id: '',
   vendor_id: '',
+  employee_id: '',
   description: '',
   expense_date: new Date().toISOString().slice(0, 10),
   taxable_amount: '0',
@@ -110,6 +134,9 @@ const initialForm: ExpenseForm = {
   bill_number: '',
   remarks: '',
   expense_type: 'CASH_BANK',
+  recurring_frequency: '',
+  next_recurring_date: '',
+  recurring_end_date: '',
   fixed_asset_account_id: '',
   status: 'DRAFT',
 };
@@ -166,10 +193,17 @@ function money(value: number | string | undefined): string {
 }
 
 export default function ExpensesPage() {
+  const activeFinancialYear = useFinancialYearStore(
+    (state) => state.activeFinancialYear,
+  );
+  const fetchFinancialYears = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [categories, setCategories] = useState<ExpenseCategory[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [employees, setEmployees] = useState<Employee[]>([]);
   const [ledgerAccounts, setLedgerAccounts] = useState<LedgerAccount[]>([]);
   const [assetLedgerAccounts, setAssetLedgerAccounts] = useState<LedgerAccount[]>([]);
 
@@ -211,12 +245,14 @@ export default function ExpensesPage() {
         categoryResponse,
         bankResponse,
         vendorResponse,
+        employeeResponse,
         accountResponse,
       ] = await Promise.all([
         api.get('/expenses'),
         api.get('/expenses/categories'),
         api.get('/cash-bank/accounts'),
         api.get('/vendors'),
+        api.get('/employees'),
         api.get('/accounts'),
       ]);
 
@@ -234,6 +270,7 @@ export default function ExpensesPage() {
           (vendor) => !vendor.status || vendor.status === 'ACTIVE',
         ),
       );
+      setEmployees(unwrapList<Employee>(employeeResponse.data));
 
       setLedgerAccounts(
         unwrapList<LedgerAccount>(accountResponse.data).filter(
@@ -257,16 +294,25 @@ export default function ExpensesPage() {
   }, []);
 
   useEffect(() => {
+    void fetchFinancialYears();
     const timer = window.setTimeout(() => {
       void loadData();
     }, 0);
 
     return () => window.clearTimeout(timer);
-  }, [loadData]);
+  }, [loadData, fetchFinancialYears]);
 
   const resetForm = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const defaultExpenseDate =
+      activeFinancialYear &&
+      today >= activeFinancialYear.start_date &&
+      today <= activeFinancialYear.end_date
+        ? today
+        : activeFinancialYear?.start_date || today;
     setForm({
       ...initialForm,
+      expense_date: defaultExpenseDate,
       category_id: categories[0]?.id || '',
       payment_account_id: bankAccounts[0]?.id || '',
     });
@@ -294,6 +340,7 @@ export default function ExpensesPage() {
     setForm({
       category_id: expense.category_id || expense.category?.id || '',
       vendor_id: expense.vendor_id || '',
+      employee_id: expense.employee_id || '',
       description: expense.description || '',
       expense_date: toDateInput(expense.expense_date),
       taxable_amount: String(taxable),
@@ -304,6 +351,13 @@ export default function ExpensesPage() {
       bill_number: expense.bill_number || '',
       remarks: expense.remarks || '',
       expense_type: expense.expense_type || 'CASH_BANK',
+      recurring_frequency: expense.recurring_frequency || '',
+      next_recurring_date: expense.next_recurring_date
+        ? toDateInput(expense.next_recurring_date)
+        : '',
+      recurring_end_date: expense.recurring_end_date
+        ? toDateInput(expense.recurring_end_date)
+        : '',
       fixed_asset_account_id: expense.fixed_asset_account_id || '',
       status: 'DRAFT',
     });
@@ -348,6 +402,16 @@ export default function ExpensesPage() {
       setError('Expense date is required');
       return;
     }
+    if (
+      activeFinancialYear &&
+      (form.expense_date < activeFinancialYear.start_date ||
+        form.expense_date > activeFinancialYear.end_date)
+    ) {
+      setError(
+        `Expense date must be within active financial year ${activeFinancialYear.name}`,
+      );
+      return;
+    }
 
     if (!Number.isFinite(taxable) || taxable <= 0) {
       setError('Enter a valid taxable amount');
@@ -368,6 +432,30 @@ export default function ExpensesPage() {
     }
 
     if (
+      form.expense_type === 'REIMBURSEMENT' &&
+      !form.employee_id
+    ) {
+      setError('Select an employee for this reimbursement expense');
+      return;
+    }
+
+    if (
+      form.expense_type === 'RECURRING' &&
+      !form.recurring_frequency
+    ) {
+      setError('Select a recurring frequency');
+      return;
+    }
+
+    if (
+      form.expense_type === 'RECURRING' &&
+      !form.next_recurring_date
+    ) {
+      setError('Select the next recurring date');
+      return;
+    }
+
+    if (
       form.expense_type === 'RECURRING' &&
       form.status === 'POSTED'
     ) {
@@ -383,18 +471,41 @@ export default function ExpensesPage() {
       return;
     }
 
+    if (
+      form.expense_type === 'CAPITAL_PURCHASE' &&
+      form.status === 'POSTED' &&
+      !form.payment_account_id &&
+      !form.vendor_id
+    ) {
+      setError('Select a payment account or vendor for this capital purchase');
+      return;
+    }
+
     setSubmitting(true);
 
     const payload = {
       category_id: form.category_id,
-      vendor_id: form.vendor_id || undefined,
+      vendor_id: form.vendor_id || (editingExpense ? null : undefined),
+      employee_id:
+        form.expense_type === 'REIMBURSEMENT' ||
+        form.expense_type === 'RECURRING'
+          ? form.employee_id || (editingExpense ? null : undefined)
+          : editingExpense
+            ? null
+            : undefined,
       description: form.description.trim(),
       expense_date: form.expense_date,
       taxable_amount: taxable,
       cgst_amount: cgst,
       sgst_amount: sgst,
       igst_amount: igst,
-      payment_account_id: form.payment_account_id || undefined,
+      payment_account_id:
+        form.expense_type === 'CASH_BANK' ||
+        form.expense_type === 'CAPITAL_PURCHASE'
+          ? form.payment_account_id || (editingExpense ? null : undefined)
+          : editingExpense
+            ? null
+            : undefined,
       payment_mode:
         form.expense_type === 'CASH_BANK'
           ? form.payment_mode
@@ -402,6 +513,24 @@ export default function ExpensesPage() {
       bill_number: form.bill_number.trim() || undefined,
       remarks: form.remarks.trim() || undefined,
       expense_type: form.expense_type,
+      recurring_frequency:
+        form.expense_type === 'RECURRING'
+          ? form.recurring_frequency || (editingExpense ? null : undefined)
+          : editingExpense
+            ? null
+            : undefined,
+      next_recurring_date:
+        form.expense_type === 'RECURRING'
+          ? form.next_recurring_date || (editingExpense ? null : undefined)
+          : editingExpense
+            ? null
+            : undefined,
+      recurring_end_date:
+        form.expense_type === 'RECURRING'
+          ? form.recurring_end_date || (editingExpense ? null : undefined)
+          : editingExpense
+            ? null
+            : undefined,
       fixed_asset_account_id:
         form.expense_type === 'CAPITAL_PURCHASE'
           ? form.fixed_asset_account_id || undefined
@@ -474,7 +603,7 @@ export default function ExpensesPage() {
   const handlePostExpense = async (expense: Expense) => {
     if (
       !window.confirm(
-        `Post expense ${expense.expense_number} to accounting?`,
+        `Post expense ${getDisplayedExpenseNumber(expense)} to accounting?`,
       )
     ) {
       return;
@@ -499,7 +628,7 @@ export default function ExpensesPage() {
 
     const confirmed = window.confirm(
       `Are you sure you want to permanently delete this draft expense?\n\n` +
-      `Expense: ${expense.expense_number}\n` +
+      `Expense: ${getDisplayedExpenseNumber(expense)}\n` +
       `Description: ${expense.description}\n` +
       `Amount: ${formatINR(Number(expense.total_amount || 0))}\n\n` +
       `This action cannot be undone.`,
@@ -577,7 +706,7 @@ export default function ExpensesPage() {
 
     const matchesSearch =
       !query ||
-      expense.expense_number.toLowerCase().includes(query) ||
+      getDisplayedExpenseNumber(expense).toLowerCase().includes(query) ||
       expense.description.toLowerCase().includes(query) ||
       (expense.category?.name || '').toLowerCase().includes(query) ||
       (expense.vendor?.name || '').toLowerCase().includes(query);
@@ -793,7 +922,7 @@ export default function ExpensesPage() {
                         className="transition-colors hover:bg-[#edf6f4]/40"
                       >
                         <td className="px-4 py-3.5 font-mono font-bold text-[#173e48]">
-                          {expense.expense_number}
+                          {getDisplayedExpenseNumber(expense)}
                         </td>
 
                         <td className="px-4 py-3.5 font-semibold text-[#17223a]">
@@ -948,6 +1077,11 @@ export default function ExpensesPage() {
                     <Receipt className="h-5 w-5 text-[#173e48]" />
                     {editingExpense ? 'Edit Draft Expense' : 'Record Expense'}
                   </h3>
+                  {activeFinancialYear && (
+                    <p className="text-[11px] font-semibold text-[#758195]">
+                      Active FY: {activeFinancialYear.name}
+                    </p>
+                  )}
 
                   <button
                     type="button"
@@ -1028,6 +1162,8 @@ export default function ExpensesPage() {
                       <input
                         required
                         type="date"
+                        min={activeFinancialYear?.start_date}
+                        max={activeFinancialYear?.end_date}
                         value={form.expense_date}
                         onChange={(event) =>
                           setField('expense_date', event.target.value)
@@ -1122,6 +1258,86 @@ export default function ExpensesPage() {
                       </div>
                     )}
                   </div>
+
+                  {(form.expense_type === 'REIMBURSEMENT' ||
+                    form.expense_type === 'RECURRING') && (
+                    <div>
+                      <label className="mb-1 block font-bold text-[#17223a]">
+                        Employee
+                        {form.expense_type === 'REIMBURSEMENT' ? ' *' : ' (optional)'}
+                      </label>
+                      <select
+                        required={form.expense_type === 'REIMBURSEMENT'}
+                        value={form.employee_id}
+                        onChange={(event) =>
+                          setField('employee_id', event.target.value)
+                        }
+                        className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48]"
+                      >
+                        <option value="">Select employee</option>
+                        {employees.map((employee) => (
+                          <option key={employee.id} value={employee.id}>
+                            {employee.name} ({employee.employee_code})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {form.expense_type === 'RECURRING' && (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block font-bold text-[#17223a]">
+                          Recurring Frequency *
+                        </label>
+                        <select
+                          required
+                          value={form.recurring_frequency}
+                          onChange={(event) =>
+                            setField(
+                              'recurring_frequency',
+                              event.target.value as ExpenseForm['recurring_frequency'],
+                            )
+                          }
+                          className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48]"
+                        >
+                          <option value="">Select frequency</option>
+                          <option value="DAILY">Daily</option>
+                          <option value="WEEKLY">Weekly</option>
+                          <option value="MONTHLY">Monthly</option>
+                          <option value="QUARTERLY">Quarterly</option>
+                          <option value="YEARLY">Yearly</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-bold text-[#17223a]">
+                          Next Recurring Date *
+                        </label>
+                        <input
+                          required
+                          type="date"
+                          value={form.next_recurring_date}
+                          onChange={(event) =>
+                            setField('next_recurring_date', event.target.value)
+                          }
+                          className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-bold text-[#17223a]">
+                          Recurring End Date
+                        </label>
+                        <input
+                          type="date"
+                          value={form.recurring_end_date}
+                          onChange={(event) =>
+                            setField('recurring_end_date', event.target.value)
+                          }
+                          className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48]"
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   <div className="rounded-lg border border-[#e8edf3] bg-[#f9fafc] p-4">
                     <h4 className="mb-3 font-bold text-[#17223a]">
@@ -1423,7 +1639,7 @@ export default function ExpensesPage() {
                       Expense Details
                     </h3>
                     <p className="mt-1 font-mono text-xs text-[#173e48]">
-                      {selectedExpense.expense_number}
+                      {getDisplayedExpenseNumber(selectedExpense)}
                     </p>
                   </div>
 

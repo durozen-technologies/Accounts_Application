@@ -1,12 +1,14 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsDateString,
   IsInt,
   IsNumber,
   IsString,
   IsUUID,
+  MaxLength,
   Max,
   Matches,
+  MinLength,
   Min,
 } from 'class-validator';
 
@@ -22,7 +24,10 @@ export class CreateSalaryAdvanceDto {
   @Max(MAX_SUPPORTED_AMOUNT)
   advance_amount: number;
 
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
+  @MinLength(5, { message: 'reason must be at least 5 characters long' })
+  @MaxLength(500, { message: 'reason must be at most 500 characters long' })
   @Matches(/\S/, { message: 'reason must contain a non-whitespace character' })
   reason: string;
 

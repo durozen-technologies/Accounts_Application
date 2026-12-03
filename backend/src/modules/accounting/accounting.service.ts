@@ -116,7 +116,7 @@ export class AccountingService {
 
   async createAccount(
     data: Partial<ChartOfAccounts>,
-    userId?: string,
+    userId: string,
     ipAddress?: string,
   ): Promise<ChartOfAccounts> {
     const existing = await this.coaRepository.findOne({
@@ -140,10 +140,15 @@ export class AccountingService {
       await this.auditService.log(
         {
           user_id: userId || null,
-          action: 'CREATE',
-          entity_type: 'CHART_OF_ACCOUNT',
+          action: 'ACCOUNT_CREATED',
+          entity_type: 'ACCOUNT',
           entity_id: savedAccount.id,
-          new_values: savedAccount,
+          new_values: {
+            code: savedAccount.code,
+            name: savedAccount.name,
+            account_type: savedAccount.account_type,
+          },
+          old_values: null,
           ip_address: ipAddress || null,
         },
         manager,
@@ -298,10 +303,18 @@ export class AccountingService {
       await this.auditService.log(
         {
           user_id: dto.created_by_id || null,
-          action: 'POST',
+          action: 'JOURNAL_POSTED',
           entity_type: 'JOURNAL_ENTRY',
           entity_id: result.id,
-          new_values: result,
+          old_values: null,
+          new_values: {
+            entry_number: result.entry_number,
+            narration: result.narration,
+            source_type: result.source_type,
+            status: result.status,
+            financial_year_id: result.financial_year_id,
+            line_count: dto.lines.length,
+          },
           ip_address: auditContext?.ip_address || null,
         },
         manager,
@@ -310,11 +323,15 @@ export class AccountingService {
       return result;
     };
 
+    let result: JournalEntry;
+
     if (transactionManager) {
-      return execute(transactionManager);
+      result = await execute(transactionManager);
+    } else {
+      result = await this.dataSource.transaction(execute);
     }
 
-    return this.dataSource.transaction(execute);
+    return result;
   }
 
   // ==========================================
@@ -333,6 +350,8 @@ export class AccountingService {
         'Reversal reason is required',
       );
     }
+
+    let originalEntry: JournalEntry | null = null;
 
     const execute = async (
       manager: EntityManager,
@@ -383,6 +402,8 @@ export class AccountingService {
           'Journal entry has no valid lines to reverse',
         );
       }
+
+      originalEntry = entry;
 
       const count = await manager.count(JournalEntry);
 
@@ -473,11 +494,32 @@ export class AccountingService {
       return result;
     };
 
+    let result: JournalEntry;
+
     if (transactionManager) {
-      return execute(transactionManager);
+      result = await execute(transactionManager);
+    } else {
+      result = await this.dataSource.transaction(execute);
     }
 
-    return this.dataSource.transaction(execute);
+    // Audit Log for journal reversal
+    await this.auditService.log({
+      user_id: userId,
+      action: 'JOURNAL_REVERSED',
+      entity_type: 'JOURNAL_ENTRY',
+      entity_id: id,
+      old_values: {
+        status: JournalStatus.POSTED,
+      },
+      new_values: {
+        status: JournalStatus.REVERSED,
+        reversal_entry_id: result.id,
+        reversal_entry_number: result.entry_number,
+        reason: reason.trim(),
+      },
+    });
+
+    return result;
   }
 
   // ==========================================

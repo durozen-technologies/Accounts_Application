@@ -59,11 +59,22 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
         _alias: string,
       ) => transitionQueryBuilder,
     ),
+    create: vi.fn(
+      (
+        _entity: typeof EmployeeSalaryAdvance,
+        values: Partial<EmployeeSalaryAdvance>,
+      ) => Object.assign(new EmployeeSalaryAdvance(), values),
+    ),
     findOne: vi.fn(
-      async (_entity: typeof Employee, options: { where: { id: string } }) =>
+      async (
+        _entity: typeof Employee,
+        options: { where: { id: string }; lock?: { mode: string } },
+      ) =>
         options.where.id === employeeId ? employee : null,
     ),
     save: vi.fn(async (advance: EmployeeSalaryAdvance) => {
+      advance.id = advanceId;
+      advance.employee = employee;
       saved = advance;
       return advance;
     }),
@@ -101,15 +112,8 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
     ),
   };
 
-  const employeeRepository = {
-    findOne: vi.fn(async ({ where }: { where: { id: string } }) =>
-      where.id === employeeId ? employee : null,
-    ),
-  };
-
   const service = new SalaryAdvancesService(
     advanceRepository as never,
-    employeeRepository as never,
     dataSource as never,
   );
 
@@ -135,7 +139,6 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
     service,
     employee,
     advanceRepository,
-    employeeRepository,
     dataSource,
     transactionManager,
     transitionQueryBuilder,
@@ -156,9 +159,11 @@ async function expectOneConflict(results: PromiseSettledResult<unknown>[]) {
 
 describe('SalaryAdvancesService', () => {
   it('creates a pending agreement with derived final month and initial balances', async () => {
-    const { service, advanceRepository } = createHarness();
+    const { service, transactionManager } = createHarness();
 
-    const result = await service.create(validDto());
+    const result = await service.create(
+      validDto({ reason: '  Emergency expense  ' }),
+    );
 
     expect(result.status).toBe(SalaryAdvanceStatus.PENDING_APPROVAL);
     expect(result.expected_final_recovery_month).toBe('2027-02');
@@ -170,14 +175,19 @@ describe('SalaryAdvancesService', () => {
       employee_code: 'EMP-0001',
     });
     expect(result.employee).not.toHaveProperty('bank_account_number');
-    expect(advanceRepository.save).toHaveBeenCalledOnce();
+    expect(result.reason).toBe('Emergency expense');
+    expect(transactionManager.save).toHaveBeenCalledOnce();
+    expect(transactionManager.findOne).toHaveBeenCalledWith(Employee, {
+      where: { id: employeeId },
+      lock: { mode: 'pessimistic_write' },
+    });
   });
 
   it.each([
     EmployeeStatus.INACTIVE,
     EmployeeStatus.TERMINATED,
   ])('rejects salary advance creation for %s employees', async (status) => {
-    const { service, employee, advanceRepository } = createHarness();
+    const { service, employee, transactionManager } = createHarness();
 
     employee.status = status;
 
@@ -185,11 +195,11 @@ describe('SalaryAdvancesService', () => {
       BadRequestException,
     );
 
-    expect(advanceRepository.save).not.toHaveBeenCalled();
+    expect(transactionManager.save).not.toHaveBeenCalled();
   });
 
   it('rejects inconsistent instalments and monthly recovery above the balance', async () => {
-    const { service, advanceRepository } = createHarness();
+    const { service, transactionManager } = createHarness();
 
     await expect(
       service.create(
@@ -203,8 +213,36 @@ describe('SalaryAdvancesService', () => {
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
 
-    expect(advanceRepository.save).not.toHaveBeenCalled();
+    expect(transactionManager.save).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['invalid calendar date', { request_date: '2026-02-30' }],
+    ['future date', { request_date: '9999-12-31' }],
+    ['same-month recovery', { recovery_start_month: '2026-11' }],
+    ['earlier recovery month', { recovery_start_month: '2026-10' }],
+  ])('rejects %s', async (_title, overrides) => {
+    const { service, transactionManager } = createHarness();
+
+    await expect(service.create(validDto(overrides))).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+
+    expect(transactionManager.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['', '    ', 'abcd', 'x'.repeat(501)])(
+    'rejects reason text outside 5 to 500 trimmed characters',
+    async (reason) => {
+      const { service, transactionManager } = createHarness();
+
+      await expect(
+        service.create(validDto({ reason })),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(transactionManager.save).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     {
@@ -213,6 +251,7 @@ describe('SalaryAdvancesService', () => {
       monthly: 500,
       count: 1,
       start: '2026-01',
+      requestDate: '2025-12-15',
       finalMonth: '2026-01',
       finalAmount: 500,
     },
@@ -222,6 +261,7 @@ describe('SalaryAdvancesService', () => {
       monthly: 250,
       count: 4,
       start: '2026-02',
+      requestDate: '2026-01-15',
       finalMonth: '2026-05',
       finalAmount: 250,
     },
@@ -231,6 +271,7 @@ describe('SalaryAdvancesService', () => {
       monthly: 350,
       count: 3,
       start: '2026-12',
+      requestDate: '2026-11-15',
       finalMonth: '2027-02',
       finalAmount: 300,
     },
@@ -243,6 +284,7 @@ describe('SalaryAdvancesService', () => {
         monthly_recovery_amount: scenario.monthly,
         number_of_instalments: scenario.count,
         recovery_start_month: scenario.start,
+        request_date: scenario.requestDate,
       }),
     );
 
@@ -284,7 +326,7 @@ describe('SalaryAdvancesService', () => {
   });
 
   it('rejects creation for an unknown employee', async () => {
-    const { service, advanceRepository } = createHarness();
+    const { service, transactionManager } = createHarness();
 
     await expect(
       service.create(
@@ -294,7 +336,18 @@ describe('SalaryAdvancesService', () => {
       ),
     ).rejects.toBeInstanceOf(NotFoundException);
 
-    expect(advanceRepository.save).not.toHaveBeenCalled();
+    expect(transactionManager.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed employee ID before querying the database', async () => {
+    const { service, transactionManager } = createHarness();
+
+    await expect(
+      service.create(validDto({ employee_id: 'not-a-uuid' })),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(transactionManager.findOne).not.toHaveBeenCalled();
+    expect(transactionManager.save).not.toHaveBeenCalled();
   });
 
   it('records approver identity and time and rejects concurrent duplicate approvals', async () => {

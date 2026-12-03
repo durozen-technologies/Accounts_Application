@@ -446,3 +446,104 @@ runSeed().catch((err) => {
   console.error('❌ Seeding error:', err);
   process.exit(1);
 });
+
+
+
+// import { DataSource } from 'typeorm';
+// import * as bcrypt from 'bcrypt';
+// import * as dotenv from 'dotenv';
+
+// import { User } from '../../modules/users/entities/user.entity';
+// import { Role } from '../../shared/enums/role.enum';
+// import { UserStatus } from '../../shared/enums/user-status.enum';
+
+// dotenv.config();
+
+// async function runSeed() {
+//   const ceoPassword = process.env.CEO_PASSWORD;
+//   const accountantPassword = process.env.ACCOUNTANT_PASSWORD;
+
+//   if (!ceoPassword || !accountantPassword) {
+//     throw new Error(
+//       'CEO_PASSWORD and ACCOUNTANT_PASSWORD must be set in .env',
+//     );
+//   }
+
+//   if (ceoPassword.length < 12 || accountantPassword.length < 12) {
+//     throw new Error('Both passwords must contain at least 12 characters.');
+//   }
+
+//   if (ceoPassword === accountantPassword) {
+//     throw new Error('CEO and Accountant passwords must be different.');
+//   }
+
+//   const dataSource = new DataSource({
+//     type: 'postgres',
+//     host: process.env.DB_HOST,
+//     port: Number(process.env.DB_PORT || 5432),
+//     username: process.env.DB_USER,
+//     password: process.env.DB_PASSWORD,
+//     database: process.env.DB_NAME,
+//     ssl:
+//       process.env.DB_SSL === 'true'
+//         ? { rejectUnauthorized: true }
+//         : false,
+//     entities: [User],
+//     synchronize: false,
+//   });
+
+//   try {
+//     console.log('Connecting to database...');
+//     await dataSource.initialize();
+
+//     await dataSource.transaction(async (manager) => {
+//       const userRepo = manager.getRepository(User);
+
+//       const existingCEO = await userRepo.findOneBy({
+//         email: 'admin@durozen.com',
+//       });
+
+//       const existingAccountant = await userRepo.findOneBy({
+//         email: 'accountant@durozen.com',
+//       });
+
+//       if (existingCEO || existingAccountant) {
+//         throw new Error(
+//           'One or both accounts already exist. No changes were made.',
+//         );
+//       }
+
+//       const ceo = userRepo.create({
+//         name: 'CEO Administrator',
+//         email: 'admin@durozen.com',
+//         password_hash: await bcrypt.hash(ceoPassword, 12),
+//         role: Role.CEO,
+//         status: UserStatus.ACTIVE,
+//       });
+
+//       const accountant = userRepo.create({
+//         name: 'Chief Accountant',
+//         email: 'accountant@durozen.com',
+//         password_hash: await bcrypt.hash(accountantPassword, 12),
+//         role: Role.ACCOUNTANT,
+//         status: UserStatus.ACTIVE,
+//       });
+
+//       await userRepo.save([ceo, accountant]);
+//     });
+
+//     console.log('Successfully created both user accounts.');
+//     console.log('CEO: admin@durozen.com');
+//     console.log('Accountant: accountant@durozen.com');
+//     console.log('No sample business records were created.');
+//   } finally {
+//     if (dataSource.isInitialized) {
+//       await dataSource.destroy();
+//     }
+//   }
+// }
+
+// runSeed().catch((error) => {
+//   console.error('Seeding failed:', error.message);
+//   process.exitCode = 1;
+// });

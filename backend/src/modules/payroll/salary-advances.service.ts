@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { isUUID } from 'class-validator';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Employee } from '../employees/entities/employee.entity';
@@ -24,8 +25,6 @@ export class SalaryAdvancesService {
   constructor(
     @InjectRepository(EmployeeSalaryAdvance)
     private readonly advanceRepository: Repository<EmployeeSalaryAdvance>,
-    @InjectRepository(Employee)
-    private readonly employeeRepository: Repository<Employee>,
     private readonly dataSource: DataSource,
   ) {}
 
@@ -33,42 +32,47 @@ export class SalaryAdvancesService {
     dto: CreateSalaryAdvanceDto,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     const expectedFinalMonth = this.validateTerms(dto);
-
-    const employee = await this.employeeRepository.findOne({
-      where: { id: dto.employee_id },
-    });
-
-    if (!employee) {
-      throw new NotFoundException('Employee not found');
+    if (typeof dto.employee_id !== 'string' || !isUUID(dto.employee_id)) {
+      throw new BadRequestException('employee_id must be a valid UUID');
     }
 
-    // Only active employees can request salary advances.
-    if (employee.status !== EmployeeStatus.ACTIVE) {
-      throw new BadRequestException(
-        'Salary advances can only be requested for active employees',
-      );
-    }
+    const savedId = await this.dataSource.transaction(async (manager) => {
+      const employee = await manager.findOne(Employee, {
+        where: { id: dto.employee_id },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    const advance = this.advanceRepository.create({
-      employee_id: employee.id,
-      advance_amount: centsToNumber(
-        amountToCents(dto.advance_amount),
-      ),
-      reason: dto.reason.trim(),
-      request_date: new Date(`${dto.request_date}T00:00:00.000Z`),
-      recovery_start_month: dto.recovery_start_month,
-      monthly_recovery_amount: centsToNumber(
-        amountToCents(dto.monthly_recovery_amount),
-      ),
-      number_of_instalments: dto.number_of_instalments,
-      expected_final_recovery_month: expectedFinalMonth,
-      recovered_amount: 0,
-      outstanding_balance: dto.advance_amount,
-      status: SalaryAdvanceStatus.PENDING_APPROVAL,
+      if (!employee) {
+        throw new NotFoundException('Employee not found');
+      }
+
+      if (employee.status !== EmployeeStatus.ACTIVE) {
+        throw new BadRequestException(
+          'Salary advances can only be requested for active employees',
+        );
+      }
+
+      const advance = manager.create(EmployeeSalaryAdvance, {
+        employee_id: employee.id,
+        advance_amount: centsToNumber(amountToCents(dto.advance_amount)),
+        reason: dto.reason.trim(),
+        request_date: new Date(`${dto.request_date}T00:00:00.000Z`),
+        recovery_start_month: dto.recovery_start_month,
+        monthly_recovery_amount: centsToNumber(
+          amountToCents(dto.monthly_recovery_amount),
+        ),
+        number_of_instalments: dto.number_of_instalments,
+        expected_final_recovery_month: expectedFinalMonth,
+        recovered_amount: 0,
+        outstanding_balance: centsToNumber(amountToCents(dto.advance_amount)),
+        status: SalaryAdvanceStatus.PENDING_APPROVAL,
+      });
+
+      const saved = await manager.save(advance);
+      return saved.id;
     });
 
-    const saved = await this.advanceRepository.save(advance);
-    return this.findById(saved.id);
+    return this.findById(savedId);
   }
 
   async findAll(): Promise<EmployeeSalaryAdvanceResponse[]> {
@@ -197,6 +201,27 @@ export class SalaryAdvancesService {
   }
 
   private validateTerms(dto: CreateSalaryAdvanceDto): string {
+    if (typeof dto.reason !== 'string') {
+      throw new BadRequestException('reason is required');
+    }
+
+    const reason = dto.reason.trim();
+    if (reason.length < 5 || reason.length > 500) {
+      throw new BadRequestException(
+        'reason must be between 5 and 500 characters',
+      );
+    }
+
+    if (!isValidDateOnly(dto.request_date)) {
+      throw new BadRequestException(
+        'request_date must use a valid YYYY-MM-DD date',
+      );
+    }
+
+    if (dto.request_date > getBusinessDate()) {
+      throw new BadRequestException('request_date cannot be in the future');
+    }
+
     const advanceCents = amountToCents(dto.advance_amount);
     const monthlyCents = amountToCents(dto.monthly_recovery_amount);
     const instalments = dto.number_of_instalments;
@@ -234,6 +259,12 @@ export class SalaryAdvancesService {
       );
     }
 
+    if (dto.recovery_start_month <= dto.request_date.slice(0, 7)) {
+      throw new BadRequestException(
+        'recovery_start_month must be after the request month',
+      );
+    }
+
     const startMonthIndex =
       Number(startMatch[1]) * 12 + Number(startMatch[2]) - 1;
 
@@ -249,4 +280,45 @@ export class SalaryAdvancesService {
 
     return `${String(finalYear).padStart(4, '0')}-${String(finalMonth).padStart(2, '0')}`;
   }
+}
+
+function isValidDateOnly(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12) return false;
+
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [
+    31,
+    leapYear ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+function getBusinessDate(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((value) => value.type === type)?.value ?? '';
+
+  return `${part('year')}-${part('month')}-${part('day')}`;
 }

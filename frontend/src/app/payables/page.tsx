@@ -5,16 +5,19 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { useFinancialYearStore } from '../../store/financial-year.store';
 import {
   PlusCircle,
   ArrowUpRight,
   X,
   Wallet,
   Clock,
+  
   FileText,
   Users,
   RefreshCw,
   RotateCcw,
+  Search,
 } from 'lucide-react';
 
 interface Vendor {
@@ -194,6 +197,12 @@ const getErrorMessage = (err: unknown): string => {
 };
 
 export default function PayablesPage() {
+  const activeFinancialYear = useFinancialYearStore(
+    (state) => state.activeFinancialYear,
+  );
+  const fetchFinancialYears = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
   const [payments, setPayments] = useState<VendorPayment[]>([]);
   const [bills, setBills] = useState<VendorBill[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -204,6 +213,8 @@ export default function PayablesPage() {
 
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState('ALL');
+  const [paymentSearch, setPaymentSearch] = useState('');
 
   // Active payments pagination
   const [activeCurrentPage, setActiveCurrentPage] = useState(1);
@@ -214,6 +225,7 @@ export default function PayablesPage() {
   const [reversedItemsPerPage, setReversedItemsPerPage] = useState(10);
 
   const [vendorId, setVendorId] = useState('');
+  const [paymentDate, setPaymentDate] = useState('');
   const [amount, setAmount] = useState('');
   const [accountId, setAccountId] = useState('');
   const [paymentMode, setPaymentMode] = useState('BANK_TRANSFER');
@@ -232,6 +244,19 @@ export default function PayablesPage() {
 
   const [reversingId, setReversingId] = useState('');
   const [reverseError, setReverseError] = useState('');
+  const today = new Date().toISOString().slice(0, 10);
+  const defaultPaymentDate = activeFinancialYear
+    ? today >= activeFinancialYear.start_date &&
+      today <= activeFinancialYear.end_date
+      ? today
+      : activeFinancialYear.start_date
+    : '';
+  const effectivePaymentDate =
+    activeFinancialYear &&
+    paymentDate >= activeFinancialYear.start_date &&
+    paymentDate <= activeFinancialYear.end_date
+      ? paymentDate
+      : defaultPaymentDate;
 
   const loadData = async () => {
     try {
@@ -287,15 +312,44 @@ export default function PayablesPage() {
   };
 
   useEffect(() => {
+    void fetchFinancialYears();
     const timer = window.setTimeout(() => {
       void loadData();
     }, 0);
 
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [fetchFinancialYears]);
 
-  const activePayments = payments.filter((p) => p.status !== 'REVERSED');
-  const reversedPayments = payments.filter((p) => p.status === 'REVERSED');
+  const normalizedPaymentSearch = paymentSearch.trim().toLowerCase();
+  const matchesPaymentSearch = (payment: VendorPayment) =>
+    !normalizedPaymentSearch ||
+    [
+      payment.payment_number,
+      payment.vendor?.name,
+      payment.payment_date,
+      payment.payment_mode,
+      payment.paying_account?.account_name,
+      payment.reference_number,
+      payment.amount,
+      payment.status,
+    ].some((value) =>
+      String(value ?? '')
+        .toLowerCase()
+        .includes(normalizedPaymentSearch),
+    );
+
+  const activePayments = payments.filter(
+    (p) =>
+      p.status !== 'REVERSED' &&
+      (paymentStatusFilter === 'ALL' || p.status === paymentStatusFilter) &&
+      matchesPaymentSearch(p),
+  );
+  const reversedPayments = payments.filter(
+    (p) =>
+      p.status === 'REVERSED' &&
+      (paymentStatusFilter === 'ALL' || p.status === paymentStatusFilter) &&
+      matchesPaymentSearch(p),
+  );
 
   // Active payments pagination calculation
   const activeTotalPages = Math.max(
@@ -339,6 +393,23 @@ export default function PayablesPage() {
     return Math.max(0, Number(payment.amount || 0) - allocated);
   };
 
+  const hasAvailableAdvancePayment = (vendorId: string) =>
+    payments.some(
+      (payment) =>
+        payment.status === 'POSTED' &&
+        payment.vendor?.id === vendorId &&
+        getAvailableAdvance(payment) > 0,
+    );
+
+  const hasOutstandingVendorBill = (vendorId: string) =>
+    bills.some(
+      (bill) =>
+        bill.vendor_id === vendorId &&
+        Number(bill.balance_due) > 0 &&
+        bill.status !== 'DRAFT' &&
+        bill.status !== 'CANCELLED',
+    );
+
   const applyVendorPayments = payments.filter(
     (payment) =>
       payment.status === 'POSTED' &&
@@ -380,6 +451,22 @@ export default function PayablesPage() {
       return;
     }
 
+    if (!activeFinancialYear) {
+      setError('Active financial year is not available');
+      return;
+    }
+
+    if (
+      !effectivePaymentDate ||
+      effectivePaymentDate < activeFinancialYear.start_date ||
+      effectivePaymentDate > activeFinancialYear.end_date
+    ) {
+      setError(
+        `Payment date must be within active financial year ${activeFinancialYear.name}`,
+      );
+      return;
+    }
+
     setSubmitting(true);
 
     try {
@@ -392,7 +479,7 @@ export default function PayablesPage() {
 
       await api.post('/vendor-payments', {
         vendor_id: vendorId,
-        payment_date: new Date(),
+        payment_date: effectivePaymentDate,
         amount: Number(amount),
         payment_mode: paymentMode,
         paying_account_id: accountId,
@@ -768,42 +855,58 @@ export default function PayablesPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {advanceSummary.vendors.map((item) => (
-                      <tr key={item.vendor_id} className="border-b last:border-0">
-                        <td className="py-3 font-semibold text-[#17223a]">
-                          {item.vendor?.name || 'Unknown Vendor'}
-                        </td>
-                        <td className="py-3">{item.payment_count}</td>
-                        <td className="py-3 text-right font-bold text-[#173e48]">
-                          {formatINR(item.advance_balance)}
-                        </td>
-                        <td className="py-3 text-right">
-                          <button
-                            type="button"
-                            disabled={
-                              Number(item.advance_balance) <= 0 ||
-                              !payments.some(
-                                (p) =>
-                                  p.status === 'POSTED' &&
-                                  p.vendor?.id === item.vendor_id &&
-                                  getAvailableAdvance(p) > 0,
-                              )
-                            }
-                            onClick={() => {
-                              setApplyVendorId(item.vendor_id);
-                              setApplyPaymentId('');
-                              setApplyBillId('');
-                              setApplyAmount('');
-                              setApplyError('');
-                              setShowApplyModal(true);
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-[#173e48] text-white text-[10px] font-bold disabled:opacity-40"
-                          >
-                            Apply Advance
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {advanceSummary.vendors.map((item) => {
+                      const hasOutstandingBill = hasOutstandingVendorBill(
+                        item.vendor_id,
+                      );
+                      const hasUnallocatedPayment =
+                        hasAvailableAdvancePayment(item.vendor_id);
+                      const canApplyAdvance =
+                        Number(item.advance_balance) > 0 &&
+                        hasUnallocatedPayment &&
+                        hasOutstandingBill;
+
+                      return (
+                        <tr
+                          key={item.vendor_id}
+                          className="border-b last:border-0"
+                        >
+                          <td className="py-3 font-semibold text-[#17223a]">
+                            {item.vendor?.name || 'Unknown Vendor'}
+                          </td>
+                          <td className="py-3">{item.payment_count}</td>
+                          <td className="py-3 text-right font-bold text-[#173e48]">
+                            {formatINR(item.advance_balance)}
+                          </td>
+                          <td className="py-3 text-right">
+                            <button
+                              type="button"
+                              disabled={!canApplyAdvance}
+                              title={
+                                !hasOutstandingBill
+                                  ? 'This vendor has no outstanding bills.'
+                                  : !hasUnallocatedPayment
+                                    ? 'No unallocated advance payment is available.'
+                                    : undefined
+                              }
+                              onClick={() => {
+                                setApplyVendorId(item.vendor_id);
+                                setApplyPaymentId('');
+                                setApplyBillId('');
+                                setApplyAmount('');
+                                setApplyError('');
+                                setShowApplyModal(true);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#173e48] text-white text-[10px] font-bold disabled:opacity-40"
+                            >
+                              {hasOutstandingBill
+                                ? 'Apply Advance'
+                                : 'No Bills Due'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -821,6 +924,22 @@ export default function PayablesPage() {
             </h2>
 
             <div className="flex flex-wrap items-center gap-3">
+              <div className="relative w-full sm:w-56">
+                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8993a5]" />
+                <input
+                  type="search"
+                  value={paymentSearch}
+                  onChange={(e) => {
+                    setPaymentSearch(e.target.value);
+                    setActiveCurrentPage(1);
+                    setReversedCurrentPage(1);
+                  }}
+                  placeholder="Search payment, vendor, reference..."
+                  aria-label="Search vendor payments"
+                  className="w-full rounded-lg border border-[#e8edf3] bg-white py-2 pl-9 pr-3 text-xs text-[#17223a] outline-none focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20"
+                />
+              </div>
+
               <div className="flex items-center gap-2 text-xs text-[#758195]">
                 <span>Rows per page:</span>
                 <select
@@ -836,6 +955,22 @@ export default function PayablesPage() {
                   <option value={50}>50</option>
                 </select>
               </div>
+
+              <select
+                value={paymentStatusFilter}
+                onChange={(e) => {
+                  setPaymentStatusFilter(e.target.value);
+                  setActiveCurrentPage(1);
+                  setReversedCurrentPage(1);
+                }}
+                className="rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-xs text-[#17223a]"
+                aria-label="Vendor payment status"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="DRAFT">Draft</option>
+                <option value="POSTED">Posted</option>
+                <option value="REVERSED">Reversed</option>
+              </select>
 
               <button
                 onClick={() => {
@@ -1077,10 +1212,15 @@ export default function PayablesPage() {
                       setApplyPaymentId(e.target.value);
                       setApplyAmount('');
                     }}
+                    disabled={applyVendorPayments.length === 0}
                     required
                     className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-[#17223a]"
                   >
-                    <option value="">Select Advance Payment</option>
+                    <option value="">
+                      {applyVendorPayments.length > 0
+                        ? 'Select Advance Payment'
+                        : 'No unallocated advance payment available'}
+                    </option>
                     {applyVendorPayments.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.payment_number || p.id.slice(0, 8)}
@@ -1124,10 +1264,15 @@ export default function PayablesPage() {
                         setApplyAmount('');
                       }
                     }}
+                    disabled={applyVendorBills.length === 0}
                     required
                     className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-[#17223a]"
                   >
-                    <option value="">Select Outstanding Bill</option>
+                    <option value="">
+                      {applyVendorBills.length > 0
+                        ? 'Select Outstanding Bill'
+                        : 'No outstanding bills available'}
+                    </option>
                     {applyVendorBills.map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.bill_number || b.vendor_bill_number || b.id}
@@ -1205,6 +1350,25 @@ export default function PayablesPage() {
               </div>
 
               <form onSubmit={handleRecordPayment} className="space-y-3.5 text-xs">
+                {activeFinancialYear && (
+                  <p className="text-[11px] font-semibold text-[#758195]">
+                    Active Financial Year: {activeFinancialYear.name}
+                  </p>
+                )}
+                <div>
+                  <label className="block font-bold text-[#17223a] mb-1">
+                    Payment Date *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    min={activeFinancialYear?.start_date}
+                    max={activeFinancialYear?.end_date}
+                    value={effectivePaymentDate}
+                    onChange={(e) => setPaymentDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-[#17223a]"
+                  />
+                </div>
                 <div>
                   <label className="block font-bold text-[#17223a] mb-1">
                     Vendor *
