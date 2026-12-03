@@ -3,6 +3,7 @@ import { Entity, Column } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { Role } from '../../../shared/enums/role.enum';
 import { UserStatus } from '../../../shared/enums/user-status.enum';
+import { ReversalPage } from '../../../shared/enums/reversal-page.enum';
 
 @Entity('users')
 export class User extends BaseEntity {
@@ -27,6 +28,19 @@ export class User extends BaseEntity {
   // Used to invalidate previously issued JWT tokens
   @Column({ type: 'integer', default: 0 })
   token_version: number;
+
+  @Column({
+    type: 'jsonb',
+    default: {
+      JOURNAL_ENTRIES: true,
+      INVOICES: false,
+      EXPENSES: true,
+      RECEIVABLES: false,
+      PAYABLES: true,
+      VENDOR_BILLS: false,
+    },
+  })
+  reversal_page_permissions: Record<ReversalPage, boolean>;
 
   // Number of consecutive failed login attempts
   // @Column({ type: 'integer', default: 0 })

@@ -5,30 +5,61 @@ import {
   IsBoolean,
   IsDateString,
   IsEnum,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
   Length,
+  Matches,
   Max,
   Min,
+  Validate,
+  ValidateIf,
   ValidateNested,
+  ValidationArguments,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
 
 const GST_RATES = [0, 5, 12, 18, 28];
 
+@ValidatorConstraint({ name: 'dueDateAfterInvoiceDate', async: false })
+class DueDateAfterInvoiceDateConstraint implements ValidatorConstraintInterface {
+  validate(dueDateValue: string, args: ValidationArguments) {
+    const invoiceDateValue = (args.object as { invoice_date?: string }).invoice_date;
+    if (!invoiceDateValue || !dueDateValue) return true;
+
+    const invoiceDate = new Date(invoiceDateValue).getTime();
+    const dueDate = new Date(dueDateValue).getTime();
+    if (Number.isNaN(invoiceDate) || Number.isNaN(dueDate)) return true;
+    return (
+      new Date(dueDate).toISOString().slice(0, 10) >
+      new Date(invoiceDate).toISOString().slice(0, 10)
+    );
+  }
+
+  defaultMessage() {
+    return 'Due Date must be later than Invoice Date.';
+  }
+}
+
 export class InvoiceItemDto {
   @IsString()
   description: string;
 
-  @IsOptional()
+  @ValidateIf((_item, value) => value !== undefined && value !== null && value !== '')
   @IsString()
+  @Matches(/^\d{6}$/, {
+    message: 'HSN/SAC must contain exactly 6 digits.',
+  })
   hsn_sac?: string;
 
   @Type(() => Number)
-  @IsNumber({ maxDecimalPlaces: 3 })
-  @Min(0.001)
+  @IsInt({ message: 'Quantity must be between 1 and 100.' })
+  @Min(1, { message: 'Quantity must be between 1 and 100.' })
+  @Max(100, { message: 'Quantity must be between 1 and 100.' })
   quantity: number;
 
   @IsOptional()
@@ -44,8 +75,8 @@ export class InvoiceItemDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(100)
+  @Min(0, { message: 'Discount must be between 0% and 20%.' })
+  @Max(20, { message: 'Discount must be between 0% and 20%.' })
   discount_percent?: number;
 
   @IsOptional()
@@ -62,7 +93,8 @@ export class InvoiceItemDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
+  @Min(0, { message: 'Cess must be between 0% and 20%.' })
+  @Max(20, { message: 'Cess must be between 0% and 20%.' })
   cess_rate?: number;
 }
 
@@ -74,6 +106,7 @@ export class CreateInvoiceDto {
   invoice_date: string;
 
   @IsDateString()
+  @Validate(DueDateAfterInvoiceDateConstraint)
   due_date: string;
 
   @IsOptional()
@@ -90,7 +123,12 @@ export class CreateInvoiceDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
+  @Min(0, {
+    message: 'Invoice-level additional discount must be between ₹0 and ₹20.',
+  })
+  @Max(20, {
+    message: 'Invoice-level additional discount must be between ₹0 and ₹20.',
+  })
   discount_amount?: number;
 
   @IsOptional()
@@ -119,6 +157,7 @@ export class UpdateInvoiceDto {
 
   @IsOptional()
   @IsDateString()
+  @Validate(DueDateAfterInvoiceDateConstraint)
   due_date?: string;
 
   @IsOptional()
@@ -136,7 +175,12 @@ export class UpdateInvoiceDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
+  @Min(0, {
+    message: 'Invoice-level additional discount must be between ₹0 and ₹20.',
+  })
+  @Max(20, {
+    message: 'Invoice-level additional discount must be between ₹0 and ₹20.',
+  })
   discount_amount?: number;
 
   @IsOptional()

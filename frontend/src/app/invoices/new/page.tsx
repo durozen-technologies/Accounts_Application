@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import axios from "axios";
 import Sidebar from "../../../components/Sidebar";
 import Header from "../../../components/Header";
 import { formatINR } from "../../../lib/format";
@@ -22,6 +23,12 @@ interface Customer {
   gstin?: string;
   billing_address?: string;
   state_code?: string | number;
+}
+
+interface ActiveFinancialYear {
+  name: string;
+  start_date: string;
+  end_date: string;
 }
 
 interface ApiError {
@@ -46,6 +53,47 @@ interface LineItem {
 }
 
 const MAX_UNIT_PRICE = 500000;
+const HSN_SAC_ERROR = "HSN/SAC must contain exactly 6 digits.";
+const QUANTITY_ERROR = "Quantity must be between 1 and 100.";
+const QUANTITY_MAX_ERROR = "Quantity cannot exceed 100.";
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const dateOnly = (value: string) => value.slice(0, 10);
+
+const formatFinancialYearDate = (value: string) => {
+  const [year, month, day] = dateOnly(value).split("-");
+  return `${day}-${MONTH_NAMES[Number(month) - 1]}-${year}`;
+};
+
+const financialYearDateError = (
+  fieldName: "Invoice Date" | "Due Date" | "Supply Date",
+  value: string,
+  financialYear: ActiveFinancialYear,
+) => {
+  const date = dateOnly(value);
+  const startDate = dateOnly(financialYear.start_date);
+  const endDate = dateOnly(financialYear.end_date);
+  if (date < startDate || date > endDate) {
+    return `${fieldName} must be within the active Financial Year (${formatFinancialYearDate(financialYear.start_date)} to ${formatFinancialYearDate(financialYear.end_date)}).`;
+  }
+  return "";
+};
+
+const shiftDate = (value: string, days: number) => {
+  const date = new Date(`${dateOnly(value)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+
+const getHsnSacError = (value: string) => {
+  if (!value) return "";
+  if (/\p{L}/u.test(value)) return "Letters are not allowed in HSN/SAC; enter numbers only.";
+  if (/\s/u.test(value)) return "Spaces are not allowed in HSN/SAC.";
+  if (/[^0-9]/u.test(value)) return "Special characters are not allowed in HSN/SAC.";
+  if (value.length > 6) return "HSN/SAC cannot exceed 6 digits.";
+  if (value.length !== 6) return HSN_SAC_ERROR;
+  return "";
+};
 
 const INDIAN_STATES = [
   { code: "33", name: "Tamil Nadu" },
@@ -100,6 +148,8 @@ const GST_UNITS = [
 export default function NewInvoicePage() {
   const router = useRouter();
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [activeFinancialYear, setActiveFinancialYear] = useState<ActiveFinancialYear | null>(null);
+  const [activeFinancialYearError, setActiveFinancialYearError] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
   const [dueDate, setDueDate] = useState("");
@@ -109,7 +159,7 @@ export default function NewInvoicePage() {
   const [notes, setNotes] = useState("");
   const [terms, setTerms] = useState("");
 
-  const [invoiceDiscount, setInvoiceDiscount] = useState<number>(0);
+  const [invoiceDiscount, setInvoiceDiscount] = useState<number | "">(0);
   const [errors, setErrors] = useState<{ [key: string]: string }>({});
   const [formError, setFormError] = useState("");
 
@@ -130,10 +180,37 @@ export default function NewInvoicePage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    api.get("/customers").then((res) => {
-      const custs = res.data.data || [];
-      setCustomers(custs);
-    });
+    let active = true;
+    api.get("/customers")
+      .then((res) => {
+        if (active) setCustomers(res.data.data || []);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        if (axios.isAxiosError(err) && !err.response) {
+          setFormError("Unable to connect to the server. Check that the backend API is running and try again.");
+          return;
+        }
+        const requestError = typeof err === "object" && err !== null ? err as ApiError : {};
+        setFormError(requestError.response?.data?.error?.message || "Unable to load customers.");
+      });
+    api.get("/company/financial-years/active")
+      .then((res) => {
+        if (!active) return;
+        const financialYear = res.data?.data as ActiveFinancialYear | null;
+        if (!financialYear?.start_date || !financialYear?.end_date) {
+          setActiveFinancialYearError("No active Financial Year is configured.");
+          return;
+        }
+        setActiveFinancialYear(financialYear);
+        setActiveFinancialYearError("");
+      })
+      .catch(() => {
+        if (active) setActiveFinancialYearError("Unable to load the active Financial Year.");
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleCustomerChange = (custId: string) => {
@@ -150,6 +227,17 @@ export default function NewInvoicePage() {
   };
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
+  const financialYearStart = activeFinancialYear
+    ? dateOnly(activeFinancialYear.start_date)
+    : undefined;
+  const financialYearEnd = activeFinancialYear
+    ? dateOnly(activeFinancialYear.end_date)
+    : undefined;
+  const invoiceDateDueMinimum = invoiceDate ? shiftDate(invoiceDate, 1) : financialYearStart;
+  const dueDateMinimum =
+    financialYearStart && invoiceDateDueMinimum && invoiceDateDueMinimum < financialYearStart
+      ? financialYearStart
+      : invoiceDateDueMinimum;
   // Inter-state supply if Place of Supply is not Tamil Nadu (Code 33)
   const isInterState = placeOfSupply !== "Tamil Nadu";
 
@@ -173,9 +261,55 @@ export default function NewInvoicePage() {
   const removeItem = (idx: number) => {
     if (items.length === 1) return;
     setItems(items.filter((_, i) => i !== idx));
+    setErrors((previous) =>
+      Object.entries(previous).reduce<{ [key: string]: string }>(
+        (next, [key, message]) => {
+          const match = key.match(/^item_(\d+)_(.+)$/);
+          if (!match) {
+            next[key] = message;
+            return next;
+          }
+
+          const itemIndex = Number(match[1]);
+          if (itemIndex !== idx) {
+            const adjustedIndex = itemIndex > idx ? itemIndex - 1 : itemIndex;
+            next[`item_${adjustedIndex}_${match[2]}`] = message;
+          }
+          return next;
+        },
+        {},
+      ),
+    );
   };
 
   const updateItem = (idx: number, field: keyof LineItem, val: LineItem[keyof LineItem]) => {
+    if (field === "hsn_sac") {
+      const hsnValue = typeof val === "string" ? val : String(val);
+      const hsnError = getHsnSacError(hsnValue);
+      const updated = [...items];
+      updated[idx] = {
+        ...updated[idx],
+        hsn_sac: hsnValue.replace(/\D/g, "").slice(0, 6),
+      };
+      setItems(updated);
+      setErrors((prev) => {
+        const copy = { ...prev };
+        const errorKey = `item_${idx}_hsn_sac`;
+        delete copy[errorKey];
+        if (hsnError) copy[errorKey] = hsnError;
+        return copy;
+      });
+      return;
+    }
+
+    if (field === "quantity" && Number(val) > 100) {
+      setErrors((prev) => ({
+        ...prev,
+        [`item_${idx}_quantity`]: QUANTITY_MAX_ERROR,
+      }));
+      return;
+    }
+
     if (field === "unit_price" && Number(val) > MAX_UNIT_PRICE) {
       setErrors((prev) => ({
         ...prev,
@@ -189,13 +323,44 @@ export default function NewInvoicePage() {
     setItems(updated);
     setErrors((prev) => {
       const copy = { ...prev };
-      delete copy[`item_${idx}_description`];
-      delete copy[`item_${idx}_quantity`];
-      delete copy[`item_${idx}_unit_price`];
-      delete copy[`item_${idx}_discount_percent`];
-      delete copy[`item_${idx}_tax_rate`];
+      const errorKey = `item_${idx}_${field}`;
+      delete copy[errorKey];
+
+      if (
+        field === "quantity" &&
+        (val === "" ||
+          !Number.isInteger(Number(val)) ||
+          Number(val) < 1 ||
+          Number(val) > 100)
+      ) {
+        copy[errorKey] = QUANTITY_ERROR;
+      }
+      if (field === "discount_percent" && val !== "") {
+        const discountPercent = Number(val);
+        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 20) {
+          copy[errorKey] = "Discount must be between 0% and 20%.";
+        }
+      }
+      if (field === "cess_rate" && val !== "") {
+        const cessRate = Number(val);
+        if (!Number.isFinite(cessRate) || cessRate < 0 || cessRate > 20) {
+          copy[errorKey] = "Cess must be between 0% and 20%.";
+        }
+      }
       return copy;
     });
+  };
+
+  const dueDateError = (invoiceDateValue: string, dueDateValue: string) => {
+    if (!dueDateValue) return "Please enter the due date.";
+    if (activeFinancialYear) {
+      const rangeError = financialYearDateError("Due Date", dueDateValue, activeFinancialYear);
+      if (rangeError) return rangeError;
+    }
+    if (invoiceDateValue && dueDateValue <= invoiceDateValue) {
+      return "Due Date must be later than Invoice Date.";
+    }
+    return "";
   };
 
   // Defined Calculation Order (SRS Section 4.3):
@@ -279,13 +444,24 @@ export default function NewInvoicePage() {
     if (!selectedCustomerId) {
       errs.customer_id = "Please select a customer.";
     }
+    if (!activeFinancialYear) {
+      errs.financial_year = activeFinancialYearError || "No active Financial Year is configured.";
+    }
     if (!invoiceDate) {
       errs.invoice_date = "Please enter the invoice date.";
+    } else if (activeFinancialYear) {
+      const dateError = financialYearDateError("Invoice Date", invoiceDate, activeFinancialYear);
+      if (dateError) errs.invoice_date = dateError;
     }
     if (!dueDate) {
       errs.due_date = "Please enter the due date.";
-    } else if (invoiceDate && new Date(dueDate) < new Date(invoiceDate)) {
-      errs.due_date = "Due date cannot be earlier than invoice date.";
+    } else {
+      const dateError = dueDateError(invoiceDate, dueDate);
+      if (dateError) errs.due_date = dateError;
+    }
+    if (supplyDate && activeFinancialYear) {
+      const dateError = financialYearDateError("Supply Date", supplyDate, activeFinancialYear);
+      if (dateError) errs.supply_date = dateError;
     }
     if (!placeOfSupply) {
       errs.place_of_supply = "Please select the place of supply.";
@@ -298,21 +474,32 @@ export default function NewInvoicePage() {
         if (!itm.description || !itm.description.trim()) {
           errs[`item_${idx}_description`] = `Please enter a description for line item #${idx + 1}.`;
         }
+        const hsnError = getHsnSacError(itm.hsn_sac);
+        if (hsnError) {
+          errs[`item_${idx}_hsn_sac`] = hsnError;
+        }
         const quantity = Number(itm.quantity);
         const unitPrice = Number(itm.unit_price);
         const lineSubtotal = quantity * unitPrice;
         const discountPercent = Number(itm.discount_percent) || 0;
         const discountAmount = Number(itm.discount_amount) || 0;
-        if (!Number.isFinite(quantity) || quantity <= 0) {
-          errs[`item_${idx}_quantity`] = `Please enter a quantity greater than zero for line item #${idx + 1}.`;
+        const quantityErrorKey = `item_${idx}_quantity`;
+        if (errors[quantityErrorKey] === QUANTITY_MAX_ERROR) {
+          errs[quantityErrorKey] = QUANTITY_MAX_ERROR;
+        } else if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+          errs[quantityErrorKey] = QUANTITY_ERROR;
         }
         if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
           errs[`item_${idx}_unit_price`] = `Please enter a rate greater than zero for line item #${idx + 1}.`;
         } else if (unitPrice > MAX_UNIT_PRICE) {
           errs[`item_${idx}_unit_price`] = `Rate cannot exceed ₹5,00,000 for line item #${idx + 1}.`;
         }
-        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) {
-          errs[`item_${idx}_discount_percent`] = `Line item #${idx + 1}: Discount % must be between 0 and 100.`;
+        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 20) {
+          errs[`item_${idx}_discount_percent`] = "Discount must be between 0% and 20%.";
+        }
+        const cessRate = Number(itm.cess_rate) || 0;
+        if (!Number.isFinite(cessRate) || cessRate < 0 || cessRate > 20) {
+          errs[`item_${idx}_cess_rate`] = "Cess must be between 0% and 20%.";
         }
         if (!Number.isFinite(discountAmount) || discountAmount < 0) {
           errs[`item_${idx}_discount_amount`] = `Line item #${idx + 1}: Discount amount must be a non-negative number.`;
@@ -329,7 +516,10 @@ export default function NewInvoicePage() {
       });
     }
 
-    if (invoiceDisc > lineTaxableSum) {
+    const additionalDiscount = Number(invoiceDiscount) || 0;
+    if (!Number.isFinite(additionalDiscount) || additionalDiscount < 0 || additionalDiscount > 20) {
+      errs.invoiceDiscount = "Invoice-level additional discount must be between ₹0 and ₹20.";
+    } else if (invoiceDisc > lineTaxableSum) {
       errs.invoiceDiscount = "Invoice-level discount cannot exceed total taxable amount.";
     }
     return errs;
@@ -341,6 +531,15 @@ export default function NewInvoicePage() {
       setErrors(validationErrors);
       setFormError(Object.values(validationErrors)[0]);
       window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    if (
+      postImmediately &&
+      !window.confirm(
+        "Post this invoice? This assigns a unique statutory financial-year invoice number and posts double-entry journal transactions into the ledger.",
+      )
+    ) {
       return;
     }
 
@@ -406,10 +605,10 @@ export default function NewInvoicePage() {
         />
 
         <div className="mx-auto w-full max-w-6xl space-y-6 p-4 sm:p-6">
-          {formError && (
+          {(formError || activeFinancialYearError) && (
             <div className="p-4 bg-[#feecef] border border-[#f5c6cb] rounded-lg text-[#d75a67] text-xs font-semibold flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>{formError}</span>
+              <span>{formError || activeFinancialYearError}</span>
             </div>
           )}
 
@@ -506,16 +705,38 @@ export default function NewInvoicePage() {
                   type="date"
                   required
                   value={invoiceDate}
+                  min={financialYearStart}
+                  max={financialYearEnd}
                   onChange={(e) => {
-                    setInvoiceDate(e.target.value);
-                    if (!supplyDate) setSupplyDate(e.target.value);
-                    if (errors.invoice_date) {
-                      setErrors((prev) => {
-                        const copy = { ...prev };
-                        delete copy.invoice_date;
-                        return copy;
-                      });
-                    }
+                    const value = e.target.value;
+                    setInvoiceDate(value);
+                    const nextSupplyDate = supplyDate || value;
+                    if (!supplyDate) setSupplyDate(value);
+                    setErrors((prev) => {
+                      const copy = { ...prev };
+                      if (!value) {
+                        copy.invoice_date = "Please enter the invoice date.";
+                      } else {
+                        const invoiceDateRangeError = activeFinancialYear
+                          ? financialYearDateError("Invoice Date", value, activeFinancialYear)
+                          : "";
+                        if (invoiceDateRangeError) copy.invoice_date = invoiceDateRangeError;
+                        else delete copy.invoice_date;
+                      }
+                      if (nextSupplyDate && activeFinancialYear && !supplyDate) {
+                        const supplyDateRangeError = financialYearDateError(
+                          "Supply Date",
+                          nextSupplyDate,
+                          activeFinancialYear,
+                        );
+                        if (supplyDateRangeError) copy.supply_date = supplyDateRangeError;
+                        else delete copy.supply_date;
+                      }
+                      const dateError = dueDateError(value, dueDate);
+                      if (dateError) copy.due_date = dateError;
+                      else delete copy.due_date;
+                      return copy;
+                    });
                   }}
                   className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
                     errors.invoice_date
@@ -538,15 +759,18 @@ export default function NewInvoicePage() {
                   type="date"
                   required
                   value={dueDate}
+                  min={dueDateMinimum}
+                  max={financialYearEnd}
                   onChange={(e) => {
-                    setDueDate(e.target.value);
-                    if (errors.due_date) {
-                      setErrors((prev) => {
-                        const copy = { ...prev };
-                        delete copy.due_date;
-                        return copy;
-                      });
-                    }
+                    const value = e.target.value;
+                    setDueDate(value);
+                    setErrors((prev) => {
+                      const copy = { ...prev };
+                      const dateError = dueDateError(invoiceDate, value);
+                      if (dateError) copy.due_date = dateError;
+                      else delete copy.due_date;
+                      return copy;
+                    });
                   }}
                   className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
                     errors.due_date
@@ -571,12 +795,35 @@ export default function NewInvoicePage() {
                 <input
                   type="date"
                   value={supplyDate}
-                  onChange={(e) => setSupplyDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  min={financialYearStart}
+                  max={financialYearEnd}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setSupplyDate(value);
+                    setErrors((prev) => {
+                      const copy = { ...prev };
+                      const dateError = value && activeFinancialYear
+                        ? financialYearDateError("Supply Date", value, activeFinancialYear)
+                        : "";
+                      if (dateError) copy.supply_date = dateError;
+                      else delete copy.supply_date;
+                      return copy;
+                    });
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.supply_date
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
                 />
                 <span className="text-[10px] text-[#8993a5]">
                   Date when services/goods were delivered
                 </span>
+                {errors.supply_date && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.supply_date}
+                  </span>
+                )}
               </div>
 
               <div>
@@ -707,32 +954,17 @@ export default function NewInvoicePage() {
                   const inputClass =
                     "h-8 min-w-0 w-full rounded-lg border border-[#dfe5e4] bg-white px-1.5 text-[11px] text-[#17223a] outline-none transition focus:border-[#367b80] focus:ring-2 focus:ring-[#367b80]/15";
 
-                  const itemErrors = [
-                    errors[`item_${idx}_description`],
-                    errors[`item_${idx}_quantity`],
-                    errors[`item_${idx}_unit_price`],
-                    errors[`item_${idx}_discount_percent`],
-                    errors[`item_${idx}_tax_rate`],
-                  ].filter(Boolean);
-
                   return (
                     <section
                       key={idx}
                       className="space-y-3 rounded-xl border border-[#e8edf3] bg-white p-3 shadow-xs sm:p-4"
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
-                          Line item {idx + 1}
-                        </div>
-                        {itemErrors.length > 0 && (
-                          <div className="text-[11px] text-[#d75a67] font-medium">
-                            {itemErrors.join(" • ")}
-                          </div>
-                        )}
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#8993a5]">
+                        Line item {idx + 1}
                       </div>
 
                       <div className="overflow-x-auto pb-1">
-                        <div className="grid w-full min-w-[610px] grid-cols-[minmax(120px,1.2fr)_minmax(64px,0.85fr)_minmax(48px,0.65fr)_minmax(64px,0.85fr)_minmax(76px,0.95fr)_minmax(52px,0.65fr)_minmax(54px,0.7fr)_minmax(52px,0.65fr)_28px] items-end gap-1.5">
+                        <div className="grid w-full min-w-[610px] grid-cols-[minmax(120px,1.2fr)_minmax(64px,0.85fr)_minmax(48px,0.65fr)_minmax(64px,0.85fr)_minmax(76px,0.95fr)_minmax(52px,0.65fr)_minmax(54px,0.7fr)_minmax(52px,0.65fr)_28px] items-start gap-1.5">
                           <div className="min-w-0">
                             <label
                               htmlFor={`invoice-item-${idx}-description`}
@@ -755,6 +987,11 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_description`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_description`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -768,11 +1005,21 @@ export default function NewInvoicePage() {
                               type="text"
                               value={itm.hsn_sac}
                               placeholder="998314"
+                              inputMode="numeric"
                               onChange={(e) =>
                                 updateItem(idx, "hsn_sac", e.target.value)
                               }
-                              className={`${inputClass} font-mono`}
+                              className={`${inputClass} font-mono ${
+                                errors[`item_${idx}_hsn_sac`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
+                            {errors[`item_${idx}_hsn_sac`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_hsn_sac`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -786,7 +1033,8 @@ export default function NewInvoicePage() {
                               type="number"
                               required
                               min="1"
-                              step="any"
+                              max="100"
+                              step="1"
                               value={itm.quantity}
                               onChange={(e) =>
                                 updateItem(
@@ -803,6 +1051,11 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_quantity`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_quantity`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -857,6 +1110,11 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_unit_price`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_unit_price`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -869,8 +1127,8 @@ export default function NewInvoicePage() {
                               id={`invoice-item-${idx}-discount`}
                               type="number"
                               min="0"
-                              max="100"
-                              step="1"
+                              max="20"
+                              step="any"
                               value={itm.discount_percent}
                               onChange={(e) =>
                                 updateItem(
@@ -887,6 +1145,11 @@ export default function NewInvoicePage() {
                                   : ""
                               }`}
                             />
+                            {errors[`item_${idx}_discount_percent`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_discount_percent`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -908,7 +1171,11 @@ export default function NewInvoicePage() {
                                     : Number(e.target.value),
                                 )
                               }
-                              className={`${inputClass} px-0.5 font-semibold`}
+                              className={`${inputClass} px-0.5 font-semibold ${
+                                errors[`item_${idx}_tax_rate`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             >
                               <option value="">Select</option>
                               <option value="18">18%</option>
@@ -917,6 +1184,11 @@ export default function NewInvoicePage() {
                               <option value="28">28%</option>
                               <option value="0">0%</option>
                             </select>
+                            {errors[`item_${idx}_tax_rate`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_tax_rate`]}
+                              </span>
+                            )}
                           </div>
                           <div className="min-w-0">
                             <label
@@ -929,6 +1201,7 @@ export default function NewInvoicePage() {
                               id={`invoice-item-${idx}-cess-rate`}
                               type="number"
                               min="0"
+                              max="20"
                               step="any"
                               value={itm.cess_rate}
                               onChange={(e) =>
@@ -940,8 +1213,17 @@ export default function NewInvoicePage() {
                                     : Number(e.target.value),
                                 )
                               }
-                              className={inputClass}
+                              className={`${inputClass} ${
+                                errors[`item_${idx}_cess_rate`]
+                                  ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                  : ""
+                              }`}
                             />
+                            {errors[`item_${idx}_cess_rate`] && (
+                              <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                {errors[`item_${idx}_cess_rate`]}
+                              </span>
+                            )}
                           </div>
                           <button
                             type="button"
@@ -1014,9 +1296,23 @@ export default function NewInvoicePage() {
                   <input
                     type="number"
                     min="0"
+                    max="20"
                     step="any"
-                    value={invoiceDiscount || ""}
-                    onChange={(e) => setInvoiceDiscount(Number(e.target.value) || 0)}
+                    value={invoiceDiscount === 0 ? "" : invoiceDiscount}
+                    onChange={(e) => {
+                      const value = e.target.value === "" ? "" : Number(e.target.value);
+                      setInvoiceDiscount(value);
+                      setErrors((prev) => {
+                        const copy = { ...prev };
+                        const amount = Number(value) || 0;
+                        if (!Number.isFinite(amount) || amount < 0 || amount > 20) {
+                          copy.invoiceDiscount = "Invoice-level additional discount must be between ₹0 and ₹20.";
+                        } else {
+                          delete copy.invoiceDiscount;
+                        }
+                        return copy;
+                      });
+                    }}
                     placeholder="0.00"
                     className={`w-full p-2.5 rounded-lg border text-xs font-semibold text-[#17223a] focus:ring-1 ${
                       errors.invoiceDiscount

@@ -98,6 +98,9 @@ type AuditModule =
   | 'payroll'
   | 'reports'
   | 'accounting'
+  | 'journals'
+  | 'chart_of_accounts'
+  | 'general_ledger'
   | 'all';
 
 type AccountingAuditTab =
@@ -160,7 +163,24 @@ const moduleEntityTypes: Record<AuditModule, string[]> = {
   accounting: [
     'ACCOUNT',
     'JOURNAL_ENTRY',
+    'CHART_OF_ACCOUNT',
+    'REVERSAL_PERMISSION',
+    'GENERAL_LEDGER',
   ],
+
+  journals: [
+    'JOURNAL_ENTRY',
+    'REVERSAL_PERMISSION',
+  ],
+
+  chart_of_accounts: [
+    'CHART_OF_ACCOUNT',
+  ],
+
+  general_ledger: [
+    'GENERAL_LEDGER',
+  ],
+
   all: [],
 };
 
@@ -172,7 +192,10 @@ const moduleLabels: Record<AuditModule, string> = {
   employees: 'Employee Management',
   payroll: 'Monthly Payroll',
   reports: 'Executive Financial Reports',
-  accounting: 'Accounting',
+  accounting: 'Accounting Engine & General Ledger',
+  journals: 'Journal Entries',
+  chart_of_accounts: 'Chart of Accounts',
+  general_ledger: 'General Ledger',
   all: 'All System Activities',
 };
 
@@ -182,6 +205,219 @@ const accountingTabLabels: Record<AccountingAuditTab, string> = {
   JOURNALS: 'Journal Register',
   COA: 'Chart of Accounts',
   AUDIT: 'Accounting Audit',
+};
+
+const actionGroups = [
+  {
+    label: 'Authentication & User Management',
+    actions: [
+      'LOGIN',
+      'LOGOUT',
+      'LOGIN_FAILED',
+      'TOKEN_REFRESH',
+      'PASSWORD_CHANGE',
+      'ACCOUNTANT_PASSWORD_RESET',
+      'ACCOUNTANT_DEACTIVATED',
+      'ACCOUNTANT_REACTIVATED',
+      'CEO_PASSWORD_RESET_VIA_CLI',
+    ],
+  },
+  {
+    label: 'Customer Management',
+    actions: [
+      'CREATE_CUSTOMER',
+      'UPDATE_CUSTOMER',
+      'DELETE_CUSTOMER',
+      'VERIFY_CUSTOMER',
+    ],
+  },
+  {
+    label: 'Receivables & Customer Receipts',
+    actions: [
+      'CREATE_RECEIPT',
+      'UPDATE_RECEIPT',
+      'DELETE_RECEIPT',
+      'ALLOCATE_ADVANCE',
+      'REVERSE_RECEIPT',
+      'POST_RECEIPT',
+      'CANCEL_RECEIPT',
+    ],
+  },
+  {
+    label: 'Vendor Management',
+    actions: [
+      'CREATE_VENDOR',
+      'UPDATE_VENDOR',
+      'DELETE_VENDOR',
+      'VERIFY_VENDOR_BANK_DETAILS',
+    ],
+  },
+  {
+    label: 'Vendor Payables & Disbursements',
+    actions: [
+      'CREATE_VENDOR_PAYMENT',
+      'APPLY_VENDOR_ADVANCE',
+      'REVERSE_VENDOR_PAYMENT',
+    ],
+  },
+  {
+    label: 'Expense Management',
+    actions: [
+      'CREATE_EXPENSE',
+      'UPDATE_EXPENSE',
+      'POST_EXPENSE',
+      'REVERSE_EXPENSE',
+      'DELETE_EXPENSE',
+      'CREATE_EXPENSE_PAYMENT',
+      'REVERSE_EXPENSE_PAYMENT',
+    ],
+  },
+  {
+    label: 'Sales & Invoices Management',
+    actions: [
+      'CREATE',
+      'UPDATE',
+      'DELETE',
+      'STATUS_CHANGE',
+      'CANCEL',
+      'INVOICE_DRAFT_CREATED',
+      'INVOICE_DRAFT_UPDATED',
+      'INVOICE_DRAFT_DELETED',
+      'INVOICE_POSTED',
+      'INVOICE_CANCELLED',
+      'INVOICE_PAYMENT_RECORDED',
+      'CREDIT_NOTE_ISSUED',
+    ],
+  },
+  {
+    label: 'Accounting Engine & General Ledger',
+    actions: [
+      'CREATE',
+      'POST',
+      'REVERSE',
+      'CREATE_REVERSAL',
+      'REVERSAL_PERMISSION_GRANTED',
+      'REVERSAL_PERMISSION_REVOKED',
+      'VIEW',
+    ],
+  },
+  {
+    label: 'Employee Management',
+    actions: [
+      'CREATE_EMPLOYEE',
+      'UPDATE_EMPLOYEE',
+    ],
+  },
+  {
+    label: 'Monthly Payroll',
+    actions: [
+      'CALCULATE_PAYROLL',
+      'POST_PAYROLL',
+      'RECORD_SALARY_PAYMENT',
+    ],
+  },
+  {
+    label: 'Financial Reports',
+    actions: [
+      'GENERATE_REPORT',
+      'EXPORT_REPORT',
+    ],
+  },
+];
+
+const moduleActions: Record<AuditModule, string[]> = {
+  customers: [
+    'CREATE_CUSTOMER',
+    'UPDATE_CUSTOMER',
+    'DELETE_CUSTOMER',
+    'VERIFY_CUSTOMER',
+    'CREATE_RECEIPT',
+    'UPDATE_RECEIPT',
+    'DELETE_RECEIPT',
+    'ALLOCATE_ADVANCE',
+    'REVERSE_RECEIPT',
+    'POST_RECEIPT',
+    'CANCEL_RECEIPT',
+  ],
+
+  vendors: [
+    'CREATE_VENDOR',
+    'UPDATE_VENDOR',
+    'DELETE_VENDOR',
+    'VERIFY_VENDOR_BANK_DETAILS',
+    'CREATE_VENDOR_PAYMENT',
+    'APPLY_VENDOR_ADVANCE',
+    'REVERSE_VENDOR_PAYMENT',
+  ],
+
+  expenses: [
+    'CREATE_EXPENSE',
+    'UPDATE_EXPENSE',
+    'POST_EXPENSE',
+    'REVERSE_EXPENSE',
+    'DELETE_EXPENSE',
+    'CREATE_EXPENSE_PAYMENT',
+    'REVERSE_EXPENSE_PAYMENT',
+  ],
+
+  invoices: [
+    'CREATE',
+    'UPDATE',
+    'DELETE',
+    'STATUS_CHANGE',
+    'CANCEL',
+    'INVOICE_DRAFT_CREATED',
+    'INVOICE_DRAFT_UPDATED',
+    'INVOICE_DRAFT_DELETED',
+    'INVOICE_POSTED',
+    'INVOICE_CANCELLED',
+    'INVOICE_PAYMENT_RECORDED',
+    'CREDIT_NOTE_ISSUED',
+  ],
+
+  employees: [
+    'CREATE_EMPLOYEE',
+    'UPDATE_EMPLOYEE',
+  ],
+
+  payroll: [
+    'CALCULATE_PAYROLL',
+    'POST_PAYROLL',
+    'RECORD_SALARY_PAYMENT',
+  ],
+
+  reports: [
+    'GENERATE_REPORT',
+    'EXPORT_REPORT',
+  ],
+
+  journals: [
+    'POST',
+    'REVERSE',
+    'CREATE_REVERSAL',
+    'REVERSAL_PERMISSION_GRANTED',
+    'REVERSAL_PERMISSION_REVOKED',
+  ],
+
+  accounting: [
+    'CREATE',
+    'POST',
+    'REVERSE',
+    'CREATE_REVERSAL',
+    'REVERSAL_PERMISSION_GRANTED',
+    'REVERSAL_PERMISSION_REVOKED',
+    'VIEW',
+  ],
+
+  chart_of_accounts: [
+    'CREATE',
+  ],
+
+  general_ledger: [
+    'VIEW',
+  ],
+
+  all: [],
 };
 
 const entityTypes = [
@@ -207,6 +443,8 @@ const entityTypes = [
   'FINANCIAL_REPORT',
   'ACCOUNT',
   'JOURNAL_ENTRY',
+  'CHART_OF_ACCOUNT',
+  'GENERAL_LEDGER',
 ];
 
 const validModules: AuditModule[] = [
@@ -218,6 +456,9 @@ const validModules: AuditModule[] = [
   'payroll',
   'reports',
   'accounting',
+  'journals',
+  'chart_of_accounts',
+  'general_ledger',
   'all',
 ];
 
@@ -917,11 +1158,51 @@ function AuditPageContent({
                 >
                   <option value="">All Actions</option>
 
-                  {availableActions.map((item) => (
-                    <option key={item} value={item}>
-                      {item}
-                    </option>
-                  ))}
+                  {actionGroups
+                    .filter((group) => {
+                      return group.actions.some(
+                        (item) =>
+                          availableActions.includes(item) &&
+                          (selectedModule === 'all' ||
+                            moduleActions[selectedModule].includes(item)),
+                      );
+                    })
+                    .map((group) => {
+                      const actions = group.actions.filter(
+                        (item) =>
+                          availableActions.includes(item) &&
+                          (selectedModule === 'all' ||
+                            moduleActions[selectedModule].includes(item)),
+                      );
+
+                      return (
+                        <optgroup key={group.label} label={group.label}>
+                          {actions.map((item) => (
+                            <option
+                              key={`${group.label}-${item}`}
+                              value={item}
+                            >
+                              {item}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
+                  {availableActions
+                    .filter(
+                      (item) =>
+                        !actionGroups.some(
+                          (group) =>
+                            group.actions.includes(item) &&
+                            (selectedModule === 'all' ||
+                              moduleActions[selectedModule].includes(item)),
+                        ),
+                    )
+                    .map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
                 </select>
 
                 {!loading && availableActions.length === 0 && (
@@ -1324,15 +1605,18 @@ function AuditPageContent({
                 </div>
               ))}
 
-              <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                  IP Address
-                </p>
+              {/* IP address is hidden for UPDATE and VIEW actions */}
+              {!['UPDATE', 'VIEW'].includes(selectedRecord.action) && (
+                <div>
+                  <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
+                    IP Address
+                  </p>
 
-                <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
-                  {selectedRecord.ip_address || '—'}
-                </p>
-              </div>
+                  <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
+                    {selectedRecord.ip_address || '—'}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -98,14 +98,15 @@ export class AuditController {
       'payroll',
       'reports',
       'accounting',
+      'journals',
+      'chart_of_accounts',
+      'general_ledger',
       'all',
     ];
 
-    if (
-      !allowedModules.includes(normalized as AuditModule)
-    ) {
+    if (!allowedModules.includes(normalized as AuditModule)) {
       throw new BadRequestException(
-        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, accounting, all',
+        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, accounting, journals, chart_of_accounts, general_ledger, all',
       );
     }
 
@@ -153,11 +154,9 @@ export class AuditController {
   //
   // CEO:
   // - Can see all users' activities.
-  // - Can optionally filter by userId.
   //
   // Accountant:
   // - Can only see their own activities.
-  // - Client-supplied userId is ignored.
   //
   // Accounting tabs:
   // - TRIAL_BALANCE

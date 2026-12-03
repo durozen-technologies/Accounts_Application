@@ -512,10 +512,18 @@ export class FinancialYearsService {
     userId?: string,
     ipAddress?: string,
   ): Promise<FinancialYear> {
+    const name = data?.name?.trim();
+
+    if (!name) {
+      throw new BadRequestException(
+        'Financial year name is required',
+      );
+    }
+
     this.validateDates(data.start_date, data.end_date);
 
     const existingName = await this.fyRepository.findOne({
-      where: { name: data.name },
+      where: { name },
     });
 
     if (existingName) {
@@ -527,7 +535,7 @@ export class FinancialYearsService {
     await this.checkOverlap(data.start_date, data.end_date);
 
     const financialYear = this.fyRepository.create({
-      name: data.name,
+      name,
       start_date: data.start_date as any,
       end_date: data.end_date as any,
       status: FinancialYearStatus.CLOSED,
@@ -653,9 +661,17 @@ export class FinancialYearsService {
 
     await this.checkOverlap(startDate, endDate, id);
 
-    if (data.name && data.name !== financialYear.name) {
+    const name = data.name?.trim();
+
+    if (data.name !== undefined && !name) {
+      throw new BadRequestException(
+        'Financial year name is required',
+      );
+    }
+
+    if (name && name !== financialYear.name) {
       const duplicate = await this.fyRepository.findOne({
-        where: { name: data.name },
+        where: { name },
       });
 
       if (duplicate) {
@@ -679,7 +695,10 @@ export class FinancialYearsService {
       }
     }
 
-    Object.assign(financialYear, data);
+    Object.assign(financialYear, {
+      ...data,
+      ...(name !== undefined ? { name } : {}),
+    });
 
     const updated = await this.fyRepository.save(financialYear);
 
@@ -848,6 +867,14 @@ export class FinancialYearsService {
             `Financial year ${financialYear.name} cannot be closed before ${endDate}.`,
           );
         }
+//               const allowEarlyClosing =
+//   process.env.ALLOW_EARLY_FY_CLOSING === 'true';
+
+// if (!allowEarlyClosing && todayInIndia <= endDate) {
+//   throw new BadRequestException(
+//     `Financial year ${financialYear.name} cannot be closed before ${endDate}.`,
+//   );
+// }
 
         const nextStart = new Date(
           `${endDate}T00:00:00.000Z`,
@@ -1170,3 +1197,5 @@ export class FinancialYearsService {
     };
   }
 }
+
+

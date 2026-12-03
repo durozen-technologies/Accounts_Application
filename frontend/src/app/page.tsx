@@ -194,10 +194,26 @@ export default function DashboardPage() {
   const isAuthChecked = useAuthStore((state) => state.isChecked);
   const checkAuth = useAuthStore((state) => state.checkAuth);
 
-  // Financial year state
+  // Financial Year state
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
   ) as SelectedFinancialYear | null;
+
+  const financialYears = useFinancialYearStore(
+    (state) => state.financialYears,
+  );
+
+  const isFinancialYearLoading = useFinancialYearStore(
+    (state) => state.isLoading,
+  );
+
+  const fetchFinancialYears = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
+
+  const selectFinancialYear = useFinancialYearStore(
+    (state) => state.selectFinancialYear,
+  );
 
   const [loading, setLoading] = useState<Record<DashboardSection, boolean>>({
     summary: true,
@@ -241,6 +257,7 @@ export default function DashboardPage() {
     useState('This Financial Year');
 
   const appliedSummaryRangeRef = useRef<DateRange>(INITIAL_FY_RANGE);
+  const summaryRequestIdRef = useRef(0);
 
   useEffect(() => {
     appliedSummaryRangeRef.current = appliedSummaryRange;
@@ -261,6 +278,25 @@ export default function DashboardPage() {
       router.replace('/login');
     }
   }, [user, isAuthChecked, isAuthLoading, router]);
+
+  // Load Financial Years and automatically select the active FY.
+  useEffect(() => {
+    if (
+      !isAuthChecked ||
+      isAuthLoading ||
+      !user ||
+      !allowedDashboardRoles.includes(user.role)
+    ) {
+      return;
+    }
+
+    void fetchFinancialYears();
+  }, [
+    isAuthChecked,
+    isAuthLoading,
+    user,
+    fetchFinancialYears,
+  ]);
 
   // Common API request handler for individual dashboard sections.
   const fetchSection = useCallback(
@@ -304,6 +340,8 @@ export default function DashboardPage() {
     (range = appliedSummaryRangeRef.current) => {
       if (!selectedFinancialYear) return;
 
+      const requestId = ++summaryRequestIdRef.current;
+
       return fetchSection<DashboardSummary>(
         'summary',
         () =>
@@ -315,6 +353,8 @@ export default function DashboardPage() {
             },
           }),
         (data) => {
+          if (requestId !== summaryRequestIdRef.current) return;
+
           setSummary({
             ...initialSummary,
             ...(data || {}),
@@ -463,7 +503,8 @@ export default function DashboardPage() {
     selectedFinancialYear,
   ]);
 
-  // Load data when authentication and financial year are ready.
+  // Load dashboard data when authentication and FY are ready.
+  // Changing the selected FY automatically reloads all sections.
   useEffect(() => {
     if (
       !isAuthChecked ||
@@ -483,25 +524,9 @@ export default function DashboardPage() {
     setSelectedFilter('This Financial Year');
     setCustomStartDate(fyRange.startDate);
     setCustomEndDate(fyRange.endDate);
+    setCustomRangeError(null);
 
-    void fetchSection<DashboardSummary>(
-      'summary',
-      () =>
-        api.get('/dashboard/summary', {
-          params: {
-            financialYearId: selectedFinancialYear.id,
-            startDate: fyRange.startDate,
-            endDate: fyRange.endDate,
-          },
-        }),
-      (data) => {
-        setSummary({
-          ...initialSummary,
-          ...(data || {}),
-        });
-      },
-    );
-
+    void loadSummary(fyRange);
     void loadRecentTransactions();
     void loadReceivablesAgeing();
     void loadPayablesAgeing();
@@ -510,7 +535,7 @@ export default function DashboardPage() {
     isAuthLoading,
     user,
     selectedFinancialYear,
-    fetchSection,
+    loadSummary,
     loadRecentTransactions,
     loadReceivablesAgeing,
     loadPayablesAgeing,
@@ -547,12 +572,16 @@ export default function DashboardPage() {
       icon: Wallet,
       color: 'text-[#94600f] bg-[#fff4df]',
     },
-    {
-      label: 'Net GST Position',
-      value: summary.net_gst_payable,
-      icon: Receipt,
-      color: 'text-[#28606a] bg-[#edf6f4]',
-    },
+    ...(user?.role === 'CEO'
+      ? [
+          {
+            label: 'Net GST Position',
+            value: summary.net_gst_payable,
+            icon: Receipt,
+            color: 'text-[#28606a] bg-[#edf6f4]',
+          },
+        ]
+      : []),
   ];
 
   const ageingCards = [
@@ -625,11 +654,58 @@ export default function DashboardPage() {
                   </span>
                 </div>
 
-                <div className="mt-2 text-xs text-[#758195]">
-                  Financial Year:{' '}
-                  <span className="font-semibold text-[#173e48]">
-                    {selectedFinancialYear?.name || 'Loading...'}
-                  </span>
+                {/* Financial Year Dropdown */}
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <label
+                    htmlFor="dashboard-financial-year"
+                    className="text-xs font-semibold text-[#758195]"
+                  >
+                    Financial Year:
+                  </label>
+
+                  <select
+                    id="dashboard-financial-year"
+                    value={selectedFinancialYear?.id || ''}
+                    onChange={(event) => {
+                      summaryRequestIdRef.current += 1;
+                      setSummary(initialSummary);
+                      selectFinancialYear(event.target.value);
+                    }}
+                    disabled={
+                      isFinancialYearLoading ||
+                      financialYears.length === 0
+                    }
+                    className="min-w-[150px] rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs font-bold text-[#173e48] outline-none transition-colors focus:border-[#173e48] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {financialYears.length === 0 && (
+                      <option value="">
+                        {isFinancialYearLoading
+                          ? 'Loading...'
+                          : 'No Financial Years'}
+                      </option>
+                    )}
+
+                    {financialYears.map((fy) => (
+                      <option key={fy.id} value={fy.id}>
+                        {fy.name}{' '}
+                        {fy.status === 'ACTIVE'
+                          ? '(Active)'
+                          : '(Closed)'}
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedFinancialYear && (
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                        selectedFinancialYear.status === 'ACTIVE'
+                          ? 'border border-[#1b9e76]/20 bg-[#edf6f4] text-[#1b9e76]'
+                          : 'border border-[#e8edf3] bg-[#f6f8fb] text-[#758195]'
+                      }`}
+                    >
+                      {selectedFinancialYear.status}
+                    </span>
+                  )}
                 </div>
               </div>
 

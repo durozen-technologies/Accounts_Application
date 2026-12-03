@@ -36,6 +36,12 @@ import {
 
 const MAX_RECEIPT_AMOUNT = 500000;
 
+interface ActiveFinancialYear {
+  name: string;
+  start_date: string;
+  end_date: string;
+}
+
 type Amount = number | string | null | undefined;
 
 interface CustomerSummary {
@@ -179,6 +185,24 @@ interface ReceivablesData {
   bankAccounts: BankAccount[];
 }
 
+const dateOnly = (value: string) => value.slice(0, 10);
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const formatFinancialYearDate = (value: string) => {
+  const [year, month, day] = dateOnly(value).split('-');
+  return `${day}-${MONTH_NAMES[Number(month) - 1]}-${year}`;
+};
+
+const receiptDateFinancialYearError = (value: string, financialYear: ActiveFinancialYear) => {
+  const date = dateOnly(value);
+  const startDate = dateOnly(financialYear.start_date);
+  const endDate = dateOnly(financialYear.end_date);
+  if (date < startDate || date > endDate) {
+    return `Receipt Date must be within the active Financial Year (${formatFinancialYearDate(financialYear.start_date)} to ${formatFinancialYearDate(financialYear.end_date)}).`;
+  }
+  return '';
+};
+
 export default function ReceivablesPage() {
   const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
   const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
@@ -237,6 +261,8 @@ export default function ReceivablesPage() {
   // Record Receipt Form State
   const [receiptCustomerId, setReceiptCustomerId] = useState('');
   const [receiptDate, setReceiptDate] = useState('');
+  const [activeFinancialYear, setActiveFinancialYear] = useState<ActiveFinancialYear | null>(null);
+  const [activeFinancialYearError, setActiveFinancialYearError] = useState('');
   const [receiptAmount, setReceiptAmount] = useState('');
   const [receiptAccountId, setReceiptAccountId] = useState('');
   const [receiptPaymentMode, setReceiptPaymentMode] = useState('BANK_TRANSFER');
@@ -375,12 +401,33 @@ export default function ReceivablesPage() {
   };
 
   // Open Record Receipt Modal pre-configured for a specific invoice / customer
-  const openReceiptModalForInvoice = (inv?: InvoiceRecord) => {
+  const openReceiptModalForInvoice = async (inv?: InvoiceRecord) => {
     receiptIdempotencyRef.current = null;
-    if (!receiptDate) {
-      setReceiptDate(getBusinessDateInputValue());
+    let financialYear: ActiveFinancialYear | null = null;
+    let financialYearError = '';
+    try {
+      const response = await api.get('/company/financial-years/active');
+      const activeYear = response.data?.data as ActiveFinancialYear | null;
+      if (!activeYear?.start_date || !activeYear?.end_date) {
+        financialYearError = 'No active Financial Year is configured.';
+      } else {
+        financialYear = activeYear;
+      }
+    } catch {
+      financialYearError = 'Unable to load the active Financial Year.';
     }
-    setReceiptErrors({});
+    setActiveFinancialYear(financialYear);
+    setActiveFinancialYearError(financialYearError);
+    const suggestedDate = receiptDate || getBusinessDateInputValue();
+    const receiptDateValue = financialYear
+      ? suggestedDate < dateOnly(financialYear.start_date)
+        ? dateOnly(financialYear.start_date)
+        : suggestedDate > dateOnly(financialYear.end_date)
+          ? dateOnly(financialYear.end_date)
+          : suggestedDate
+      : suggestedDate;
+    setReceiptDate(receiptDateValue);
+    setReceiptErrors(financialYearError ? { date: financialYearError } : {});
     if (inv) {
       setReceiptCustomerId(inv.customer_id);
       setReceiptAmount(String(inv.balance_due || ''));
@@ -498,7 +545,14 @@ export default function ReceivablesPage() {
     if (!receiptCustomerId) {
       errors.customer = 'Please select a customer.';
     }
-    if (!receiptDate) errors.date = 'Please enter the receipt date.';
+    if (!receiptDate) {
+      errors.date = 'Please enter the receipt date.';
+    } else if (!activeFinancialYear) {
+      errors.date = activeFinancialYearError || 'No active Financial Year is configured.';
+    } else {
+      const dateError = receiptDateFinancialYearError(receiptDate, activeFinancialYear);
+      if (dateError) errors.date = dateError;
+    }
     if (!receiptAmount || !Number.isFinite(amountVal) || amountVal <= 0) {
       errors.amount = 'Please enter a receipt amount greater than zero.';
     } else if (amountVal > MAX_RECEIPT_AMOUNT) {
@@ -739,6 +793,24 @@ export default function ReceivablesPage() {
     (currentAgeingTablePage - 1) * ageingTablePageSize,
     currentAgeingTablePage * ageingTablePageSize,
   );
+  const activeTablePageSize =
+    activeTab === 'INVOICES'
+      ? invoiceTablePageSize
+      : activeTab === 'RECEIPTS'
+        ? receiptTablePageSize
+        : ageingTablePageSize;
+  const handleActiveTablePageSizeChange = (pageSize: number) => {
+    if (activeTab === 'INVOICES') {
+      setInvoiceTablePageSize(pageSize);
+      setInvoiceTablePage(1);
+    } else if (activeTab === 'RECEIPTS') {
+      setReceiptTablePageSize(pageSize);
+      setReceiptTablePage(1);
+    } else if (activeTab === 'CUSTOMER_AGEING') {
+      setAgeingTablePageSize(pageSize);
+      setAgeingTablePage(1);
+    }
+  };
 
   // Total allocated in active receipt form
   const currentTotalAllocated = Object.values(invoiceAllocations).reduce(
@@ -996,6 +1068,22 @@ export default function ReceivablesPage() {
             </div>
 
             <div className="flex w-full items-center justify-end gap-3 md:w-auto">
+              {activeTab !== 'CUSTOMER_LEDGER' && (
+                <div className="flex shrink-0 items-center gap-2 text-xs text-[#758195]">
+                  <label htmlFor="receivables-rows-per-page">Rows per page:</label>
+                  <select
+                    id="receivables-rows-per-page"
+                    value={activeTablePageSize}
+                    onChange={(e) => handleActiveTablePageSizeChange(Number(e.target.value))}
+                    className="rounded-lg border border-[#e8edf3] bg-white px-2.5 py-2 text-xs font-semibold text-[#17223a]"
+                  >
+                    <option value={4}>4</option>
+                    <option value={10}>10</option>
+                    <option value={20}>20</option>
+                    <option value={30}>30</option>
+                  </select>
+                </div>
+              )}
               <button
                 onClick={() => openReceiptModalForInvoice()}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#173e48] px-4 py-2 text-xs font-bold text-white shadow-xs transition-colors hover:bg-[#2059bd] md:w-auto"
@@ -1214,10 +1302,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredInvoices.length}
                   itemLabel="invoices"
                   onPageChange={setInvoiceTablePage}
-                  onPageSizeChange={(pageSize) => {
-                    setInvoiceTablePageSize(pageSize);
-                    setInvoiceTablePage(1);
-                  }}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1331,10 +1416,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredReceipts.length}
                   itemLabel="receipts"
                   onPageChange={setReceiptTablePage}
-                  onPageSizeChange={(pageSize) => {
-                    setReceiptTablePageSize(pageSize);
-                    setReceiptTablePage(1);
-                  }}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1447,10 +1529,7 @@ export default function ReceivablesPage() {
                   totalItems={filteredCustomerAgeing.length}
                   itemLabel="customers"
                   onPageChange={setAgeingTablePage}
-                  onPageSizeChange={(pageSize) => {
-                    setAgeingTablePageSize(pageSize);
-                    setAgeingTablePage(1);
-                  }}
+                  onPageSizeChange={handleActiveTablePageSizeChange}
                 />
               )}
             </div>
@@ -1718,9 +1797,22 @@ export default function ReceivablesPage() {
                       type="date"
                       required
                       value={receiptDate}
+                      min={activeFinancialYear ? dateOnly(activeFinancialYear.start_date) : undefined}
+                      max={activeFinancialYear ? dateOnly(activeFinancialYear.end_date) : undefined}
                       onChange={(e) => {
-                        setReceiptDate(e.target.value);
-                        clearReceiptError('date');
+                        const value = e.target.value;
+                        setReceiptDate(value);
+                        setReceiptErrors((previous) => {
+                          const next = { ...previous };
+                          const dateError = !value
+                            ? 'Please enter the receipt date.'
+                            : activeFinancialYear
+                              ? receiptDateFinancialYearError(value, activeFinancialYear)
+                              : activeFinancialYearError || 'No active Financial Year is configured.';
+                          if (dateError) next.date = dateError;
+                          else delete next.date;
+                          return next;
+                        });
                       }}
                       className={`w-full px-3 py-2 rounded-lg border focus:ring-1 text-xs font-medium text-[#17223a] ${
                         receiptErrors.date

@@ -7,6 +7,7 @@ import { formatINR } from '../../lib/format';
 import api from '../../lib/api';
 import { Download, FileSpreadsheet, Printer, CheckCircle2, RefreshCw } from 'lucide-react';
 import { exportReportExcel } from '../../lib/exportExcel';
+import { useAuthStore } from '../../store/auth.store';
 
 type ReportTab =
   | 'PNL'
@@ -291,6 +292,7 @@ const getPeriodLabel = (filters: ReportFilters) => {
 };
 
 export default function ReportsPage() {
+  const user = useAuthStore((state) => state.user);
   const [activeReport, setActiveReport] = useState<ReportTab>('PNL');
   const [reports, setReports] = useState<Record<ReportTab, any>>(() =>
     ALL_REPORT_TABS.reduce((acc, tab) => {
@@ -1208,6 +1210,10 @@ export default function ReportsPage() {
   };
 
   const accountOptions = activeReport === 'CASH_BOOK' ? cashAccounts : bankAccounts;
+  const visibleReportTabs =
+    user?.role === 'CEO'
+      ? ALL_REPORT_TABS
+      : ALL_REPORT_TABS.filter((report) => report !== 'GST_REPORT');
 
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
@@ -1217,7 +1223,7 @@ export default function ReportsPage() {
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
           <div className="m5-no-print flex flex-col gap-3 border-b border-[#e8edf3] pb-3">
             <div className="flex flex-wrap items-center gap-2">
-              {ALL_REPORT_TABS.map((id) => (
+              {visibleReportTabs.map((id) => (
                 <button key={id} onClick={() => setActiveReport(id)} className={`px-3 py-2 rounded-lg text-xs font-semibold transition-all ${activeReport === id ? 'bg-[#173e48] text-white shadow-xs' : 'text-[#758195] hover:text-[#17223a] hover:bg-[#edf6f4]'}`}>{reportLabels[id]}</button>
               ))}
             </div>

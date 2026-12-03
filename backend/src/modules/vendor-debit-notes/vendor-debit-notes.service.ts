@@ -13,7 +13,8 @@ import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { AccountingService } from '../accounting/accounting.service';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
-import { CompanyService } from '../company/company.service';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 
 @Injectable()
 export class VendorDebitNotesService {
@@ -26,13 +27,16 @@ export class VendorDebitNotesService {
 
     private readonly dataSource: DataSource,
     private readonly accountingService: AccountingService,
-    private readonly companyService: CompanyService,
   ) {}
 
   async create(dto: CreateVendorDebitNoteDto, userId: string) {
     return this.dataSource.transaction(async (manager) => {
-      const fy = await this.companyService.getActiveFinancialYear();
-      if (!fy) {
+      const financialYear = await manager.findOne(FinancialYear, {
+        where: { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!financialYear) {
         throw new BadRequestException('No active financial year found');
       }
 
@@ -46,12 +50,12 @@ export class VendorDebitNotesService {
           ? value.toISOString().slice(0, 10)
           : String(value).slice(0, 10);
       const noteDateValue = dateOnly(noteDate);
-      const fyStart = dateOnly(fy.start_date);
-      const fyEnd = dateOnly(fy.end_date);
+      const fyStart = dateOnly(financialYear.start_date);
+      const fyEnd = dateOnly(financialYear.end_date);
 
       if (noteDateValue < fyStart || noteDateValue > fyEnd) {
         throw new BadRequestException(
-          `Debit note date must be within active financial year ${fy.name} (${fyStart} to ${fyEnd})`,
+          `Debit note date must be within active financial year ${financialYear.name} (${fyStart} to ${fyEnd})`,
         );
       }
 
@@ -109,7 +113,7 @@ export class VendorDebitNotesService {
 
       await manager.query(
         `SELECT pg_advisory_xact_lock(hashtext($1))`,
-        [`accounts_software_vendor_debit_note_sequence:${fy.id}`],
+        [`accounts_software_vendor_debit_note_sequence:${financialYear.id}`],
       );
 
       const sequenceResult = await manager
@@ -119,18 +123,18 @@ export class VendorDebitNotesService {
           `COALESCE(MAX(CAST(SUBSTRING(note.note_number FROM '[0-9]+$') AS INTEGER)), 0)`,
           'sequence',
         )
-        .where('note.financial_year_id = :fyId', { fyId: fy.id })
+        .where('note.financial_year_id = :fyId', { fyId: financialYear.id })
         .andWhere(`note.note_number ~ '[0-9]+$'`)
         .getRawOne();
 
       const sequence = Number(sequenceResult?.sequence || 0) + 1;
-      const noteNumber = `VDN/${fy.name}/${String(sequence).padStart(5, '0')}`;
+      const noteNumber = `VDN/${financialYear.name}/${String(sequence).padStart(5, '0')}`;
 
       const note = manager.create(VendorDebitNote, {
         note_number: noteNumber,
         vendor_id: bill.vendor_id,
         bill_id: bill.id,
-        note_date: new Date(dto.note_date),
+        note_date: noteDate,
         reason: dto.reason,
         taxable_amount: taxableAmount,
         cgst_amount: cgstAmount,
@@ -139,7 +143,7 @@ export class VendorDebitNotesService {
         total_amount: amount,
         status: 'DRAFT',
         journal_entry_id: null,
-        financial_year_id: fy.id,
+        financial_year_id: financialYear.id,
         created_by_id: userId,
       });
 

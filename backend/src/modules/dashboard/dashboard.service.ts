@@ -1,7 +1,7 @@
 
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
 
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
@@ -9,6 +9,7 @@ import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity'
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
+import { FinancialYear } from '../company/entities/financial-year.entity';
 
 import { GstService } from '../gst/gst.service';
 
@@ -16,6 +17,7 @@ import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
+import { Role } from '../../shared/enums/role.enum';
 
 interface AgeingDocument {
   due_date: Date | string;
@@ -43,6 +45,9 @@ export class DashboardService {
     @InjectRepository(ChartOfAccounts)
     private readonly coaRepository: Repository<ChartOfAccounts>,
 
+    @InjectRepository(FinancialYear)
+    private readonly financialYearRepository: Repository<FinancialYear>,
+
     private readonly gstService: GstService,
   ) {}
 
@@ -51,10 +56,41 @@ export class DashboardService {
   // ==========================================
 
   async getSummary(
+    role: Role,
     startDate?: string,
     endDate?: string,
     financialYearId?: string,
   ) {
+    let selectedFinancialYear: FinancialYear | null = null;
+
+    if (financialYearId) {
+      selectedFinancialYear =
+        await this.financialYearRepository.findOne({
+          where: { id: financialYearId },
+        });
+
+      if (!selectedFinancialYear) {
+        throw new NotFoundException('Financial year not found');
+      }
+    }
+
+    const financialYearStart = selectedFinancialYear
+      ? this.dateOnly(selectedFinancialYear.start_date)
+      : undefined;
+    const financialYearEnd = selectedFinancialYear
+      ? this.dateOnly(selectedFinancialYear.end_date)
+      : undefined;
+    const effectiveStartDate = financialYearStart
+      ? startDate && startDate > financialYearStart
+        ? startDate
+        : financialYearStart
+      : startDate;
+    const effectiveEndDate = financialYearEnd
+      ? endDate && endDate < financialYearEnd
+        ? endDate
+        : financialYearEnd
+      : endDate;
+
     // 1. Receivables Ageing
 
     const receivablesReport =
@@ -135,8 +171,8 @@ export class DashboardService {
 
       this.applyJournalFilters(
         query,
-        startDate,
-        endDate,
+        effectiveStartDate,
+        effectiveEndDate,
         financialYearId,
       );
 
@@ -166,8 +202,8 @@ export class DashboardService {
 
       this.applyJournalFilters(
         query,
-        startDate,
-        endDate,
+        effectiveStartDate,
+        effectiveEndDate,
         financialYearId,
       );
 
@@ -187,16 +223,20 @@ export class DashboardService {
 
     // 5. GST Position
 
-    const gstReport =
-      await this.gstService.getGstr3bReport(
-        startDate,
-        endDate,
-      );
+    let netGstPayable: number | undefined;
 
-    const netGstPayable =
-      Number(
-        gstReport?.net_tax_position?.total_net_payable,
-      ) || 0;
+    if (role === Role.CEO) {
+      const gstReport =
+        await this.gstService.getGstr3bReport(
+          effectiveStartDate,
+          effectiveEndDate,
+        );
+
+      netGstPayable =
+        Number(
+          gstReport?.net_tax_position?.total_net_payable,
+        ) || 0;
+    }
 
     // 6. Salary Payable Account (2200)
 
@@ -229,10 +269,10 @@ export class DashboardService {
 
       // Salary payable is a balance, so the selected
       // period's start date is not used here.
-      if (endDate) {
+      if (effectiveEndDate) {
         query.andWhere(
           'entry.posting_date <= :endDate',
-          { endDate },
+          { endDate: effectiveEndDate },
         );
       }
 
@@ -266,7 +306,9 @@ export class DashboardService {
 
       salary_payable: Number(salaryPayable.toFixed(2)),
 
-      net_gst_payable: netGstPayable,
+      ...(netGstPayable !== undefined && {
+        net_gst_payable: netGstPayable,
+      }),
 
       currency: 'INR',
     };
@@ -277,7 +319,7 @@ export class DashboardService {
   // ==========================================
 
   private applyJournalFilters(
-    query: any,
+    query: SelectQueryBuilder<JournalEntryLine>,
     startDate?: string,
     endDate?: string,
     financialYearId?: string,
@@ -287,7 +329,13 @@ export class DashboardService {
         'entry.financial_year_id = :financialYearId',
         { financialYearId },
       );
+      query.andWhere(
+        '(entry.idempotency_key IS NULL OR entry.idempotency_key != :closingKey)',
+        { closingKey: `FY_CLOSE_${financialYearId}` },
+      );
     }
+
+    query.andWhere('entry.reversal_of_id IS NULL');
 
     if (startDate) {
       query.andWhere(
@@ -302,6 +350,12 @@ export class DashboardService {
         { endDate },
       );
     }
+  }
+
+  private dateOnly(value: Date | string): string {
+    return value instanceof Date
+      ? value.toISOString().slice(0, 10)
+      : String(value).slice(0, 10);
   }
 
   // ==========================================

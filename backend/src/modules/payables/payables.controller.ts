@@ -7,6 +7,7 @@
   Query,
 } from '@nestjs/common';
 import { PayablesService } from './payables.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateVendorPaymentDto } from './dto/create-vendor-payment.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -16,11 +17,19 @@ import { UseGuards } from '@nestjs/common';
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('vendor-payments')
 export class PayablesController {
-  constructor(private readonly payablesService: PayablesService) {}
+  constructor(
+    private readonly payablesService: PayablesService,
+    private readonly notificationsService: NotificationsService,
+  ) {}
 
   @Post()
   async createPayment(@Body() dto: CreateVendorPaymentDto, @CurrentUser() user: any) {
     const data = await this.payablesService.createPayment(dto, user.id);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'VENDOR_PAYMENT_RECORDED',
+      deduplicate: true,
+      message: `Vendor Payment ${data.payment_number || data.id} has been recorded successfully.`,
+    });
     return {
       success: true,
       message: 'Vendor payment recorded and allocated successfully',
@@ -112,6 +121,11 @@ export class PayablesController {
     @CurrentUser() user?: any,
   ) {
     const data = await this.payablesService.reversePayment(id, reason || '', user?.id);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'VENDOR_PAYMENT_REVERSED',
+      deduplicate: true,
+      message: `Vendor Payment ${data.payment_number || data.id} has been reversed.`,
+    });
     return {
       success: true,
       message: 'Vendor payment reversed successfully',

@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 
 import { VendorBillsService } from './vendor-bills.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateVendorBillDto } from './dto/create-vendor-bill.dto';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -23,6 +24,7 @@ import { CurrentUser } from '../../shared/decorators/current-user.decorator';
 export class VendorBillsController {
   constructor(
     private readonly vendorBillsService: VendorBillsService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   // CREATE VENDOR BILL
@@ -36,6 +38,17 @@ export class VendorBillsController {
       user.id,
       user.role,
     );
+
+    if (data.status === 'POSTED') {
+      await this.notificationsService.notifyOtherRoleSafely(
+        user.id,
+        {
+          type: 'VENDOR_BILL_POSTED',
+          deduplicate: true,
+          message: `Vendor Bill ${data.id} has been posted successfully.`,
+        },
+      );
+    }
 
     return {
       success: true,
@@ -130,6 +143,15 @@ export class VendorBillsController {
       user.id,
     );
 
+    await this.notificationsService.notifyOtherRoleSafely(
+      user.id,
+      {
+        type: 'VENDOR_BILL_POSTED',
+        deduplicate: true,
+        message: `Vendor Bill ${data.id} has been posted successfully.`,
+      },
+    );
+
     return {
       success: true,
       message: 'Vendor bill posted to accounting ledger successfully',
@@ -148,6 +170,15 @@ export class VendorBillsController {
       id,
       reason || '',
       user.id,
+    );
+
+    await this.notificationsService.notifyOtherRoleSafely(
+      user.id,
+      {
+        type: 'VENDOR_BILL_CANCELLED',
+        deduplicate: true,
+        message: `Vendor Bill ${data.id} has been cancelled.`,
+      },
     );
 
     return {

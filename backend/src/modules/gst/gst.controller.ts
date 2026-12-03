@@ -9,34 +9,44 @@ import {
 } from '@nestjs/common';
 
 import { GstService } from './gst.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Role } from '../../shared/enums/role.enum';
 
 @Controller()
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class GstController {
-  constructor(private readonly gstService: GstService) {}
+  constructor(
+    private readonly gstService: GstService,
+    private readonly notificationsService: NotificationsService,
+  ) {}
 
-  // CEO and Accountant can view GST rates
   @Get('gst/rates')
-  @Roles(Role.CEO, Role.ACCOUNTANT)
+  @Roles(Role.CEO)
   getTaxRates() {
     return this.gstService.getTaxRates();
   }
 
-  // Only CEO can create GST rates
   @Post('gst/rates')
   @Roles(Role.CEO)
-  createTaxRate(@Body() data: any) {
-    return this.gstService.createTaxRate(data);
+  async createTaxRate(
+    @Body() data: any,
+    @CurrentUser() user: any,
+  ) {
+    const taxRate = await this.gstService.createTaxRate(data);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'GST_TAX_RATE_CREATED',
+      message: `GST tax rate ${taxRate.tax_name || taxRate.id} was created.`,
+    });
+    return taxRate;
   }
 
-  // CEO and Accountant can view GSTR-1
   @Get('reports/gstr1')
-  @Roles(Role.CEO, Role.ACCOUNTANT)
+  @Roles(Role.CEO)
   getGstr1(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
@@ -44,9 +54,8 @@ export class GstController {
     return this.gstService.getGstr1Report(startDate, endDate);
   }
 
-  // CEO and Accountant can view GSTR-3B
   @Get('reports/gstr3b')
-  @Roles(Role.CEO, Role.ACCOUNTANT)
+  @Roles(Role.CEO)
   getGstr3b(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
@@ -54,9 +63,8 @@ export class GstController {
     return this.gstService.getGstr3bReport(startDate, endDate);
   }
 
-  // CEO and Accountant can view GST summary
   @Get('reports/gst-summary')
-  @Roles(Role.CEO, Role.ACCOUNTANT)
+  @Roles(Role.CEO)
   getGstSummary(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,

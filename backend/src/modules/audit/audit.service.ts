@@ -9,6 +9,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
   SelectQueryBuilder,
+  EntityManager,
 } from 'typeorm';
 
 import { AuditLog } from './entities/audit-log.entity';
@@ -32,6 +33,9 @@ export type AuditModule =
   | 'payroll'
   | 'reports'
   | 'accounting'
+  | 'journals'
+  | 'chart_of_accounts'
+  | 'general_ledger'
   | 'all';
 
 export type AccountingAuditTab =
@@ -41,7 +45,6 @@ export type AccountingAuditTab =
   | 'COA'
   | 'AUDIT';
 
-// Entity types must match the values saved in audit_logs.
 export const AUDIT_MODULE_ENTITY_TYPES: Record<
   AuditModule,
   string[]
@@ -77,6 +80,8 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
     'PAYROLL',
     'PAYROLL_ITEM',
     'MONTHLY_PAYROLL',
+    'PAYROLL_RUN',
+    'SALARY_PAYMENT',
   ],
 
   reports: [
@@ -86,8 +91,14 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
   accounting: [
     'ACCOUNT',
     'JOURNAL_ENTRY',
+    'CHART_OF_ACCOUNT',
+    'REVERSAL_PERMISSION',
+    'GENERAL_LEDGER',
   ],
 
+  journals: ['JOURNAL_ENTRY', 'REVERSAL_PERMISSION'],
+  chart_of_accounts: ['CHART_OF_ACCOUNT'],
+  general_ledger: ['GENERAL_LEDGER'],
   all: [],
 };
 
@@ -110,9 +121,7 @@ export class AuditService {
     private readonly auditRepository: Repository<AuditLog>,
   ) {}
 
-  // Sensitive field names after normalization.
   private readonly sensitiveKeys = new Set([
-    // Passwords
     'password',
     'passwordhash',
     'currentpassword',
@@ -121,7 +130,6 @@ export class AuditService {
     'confirmpassword',
     'userpassword',
 
-    // Authentication secrets
     'accesstoken',
     'refreshtoken',
     'token',
@@ -135,25 +143,21 @@ export class AuditService {
     'recoverycodehash',
     'apikey',
 
-    // Employee personal information
     'pan',
     'uan',
     'esi',
     'esinumber',
 
-    // Employee bank information
     'bankname',
     'bankaccountnumber',
     'accountnumber',
     'bankifsc',
     'ifsc',
 
-    // Salary information
     'basicsalary',
     'hra',
     'allowances',
 
-    // Payroll and compensation information
     'grosssalary',
     'netsalary',
     'netpay',
@@ -168,7 +172,6 @@ export class AuditService {
     'incentive',
     'overtime',
 
-    // Financial report data
     'amount',
     'balance',
     'totalincome',
@@ -183,7 +186,6 @@ export class AuditService {
     'accountbalances',
   ]);
 
-  // Recursively remove sensitive information.
   private sanitizeValues(value: any): any {
     if (value === null || value === undefined) {
       return value;
@@ -207,10 +209,7 @@ export class AuditService {
           .replace(/[^a-zA-Z0-9]/g, '')
           .toLowerCase();
 
-        const isSensitive =
-          this.sensitiveKeys.has(normalizedKey);
-
-        sanitized[key] = isSensitive
+        sanitized[key] = this.sensitiveKeys.has(normalizedKey)
           ? '[REDACTED]'
           : this.sanitizeValues(item);
       }
@@ -221,9 +220,9 @@ export class AuditService {
     return value;
   }
 
-  // Create an audit record.
   async log(
     data: CreateAuditLogInput,
+    transactionManager?: EntityManager,
   ): Promise<AuditLog> {
     const sanitizedData = {
       ...data,
@@ -234,13 +233,21 @@ export class AuditService {
       new_values: this.sanitizeValues(data.new_values),
     };
 
+    if (transactionManager) {
+      const entry = transactionManager.create(
+        AuditLog,
+        sanitizedData,
+      );
+
+      return transactionManager.save(AuditLog, entry);
+    }
+
     const entry =
       this.auditRepository.create(sanitizedData);
 
     return this.auditRepository.save(entry);
   }
 
-  // Return only safe user information.
   private createSafeQuery(): SelectQueryBuilder<AuditLog> {
     return this.auditRepository
       .createQueryBuilder('audit')
@@ -276,10 +283,12 @@ export class AuditService {
 
       COA: [
         'ACCOUNT',
+        'CHART_OF_ACCOUNT',
       ],
 
       AUDIT: [
         'ACCOUNT',
+        'CHART_OF_ACCOUNT',
         'JOURNAL_ENTRY',
       ],
     };
@@ -294,9 +303,7 @@ export class AuditService {
 
   // Retrieve audit logs with module filters,
   // tab filters, action filters and pagination.
-  async findAll(
-    filters: AuditFilterOptions,
-  ) {
+  async findAll(filters: AuditFilterOptions) {
     const {
       action,
       entityType,
@@ -309,10 +316,7 @@ export class AuditService {
       limit,
     } = filters;
 
-    const safePage = Math.max(
-      1,
-      Math.floor(page),
-    );
+    const safePage = Math.max(1, Math.floor(page));
 
     const safeLimit = Math.min(
       Math.max(1, Math.floor(limit)),
@@ -321,8 +325,6 @@ export class AuditService {
 
     const query = this.createSafeQuery();
 
-    // Apply module-level entity filtering.
-    // "all" does not restrict entity types.
     if (module !== 'all') {
       const moduleEntityTypes =
         AUDIT_MODULE_ENTITY_TYPES[module];
@@ -341,7 +343,6 @@ export class AuditService {
         { moduleEntityTypes },
       );
 
-      // Ensure entity type belongs to selected module.
       if (
         entityType &&
         !moduleEntityTypes.includes(entityType)
@@ -370,8 +371,6 @@ export class AuditService {
       );
     }
 
-    // Accountant is restricted to their own activity
-    // by the controller-supplied userId.
     if (userId) {
       query.andWhere(
         'audit.user_id = :userId',
@@ -428,16 +427,11 @@ export class AuditService {
         total,
         page: safePage,
         limit: safeLimit,
-        totalPages: Math.ceil(
-          total / safeLimit,
-        ),
+        totalPages: Math.ceil(total / safeLimit),
       },
     };
   }
 
-  // Retrieve history for a specific entity.
-  // CEO: complete entity history.
-  // Accountant: only their own activity.
   async findByEntity(
     entityType: string,
     entityId: string,
