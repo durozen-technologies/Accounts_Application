@@ -1,5 +1,2 @@
-<<<<<<< HEAD
-SOWMIYA
-=======
-Testing teammate-dev branch collaboration.
->>>>>>> origin/teammate-dev
+# DUROZEN ACCOUNTS (# Accounts_Software)
+

@@ -25,6 +25,7 @@ export function formatDate(dateStr: string | Date | null | undefined): string {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+    timeZone: 'Asia/Kolkata',
   });
 }
 
@@ -35,11 +36,7 @@ export function getBusinessDateInputValue(): string {
     month: '2-digit',
     day: '2-digit',
   }).formatToParts(new Date());
-
-  const values = Object.fromEntries(
-    parts.map(({ type, value }) => [type, value]),
-  );
-
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
 

@@ -156,6 +156,8 @@ export class RecurringExpenseService {
             ? ExpenseType.CASH_BANK
             : ExpenseType.CREDIT;
 
+        // Deterministic per template + occurrence date: retries cannot create
+        // a second draft for the same scheduled occurrence.
         const templateKey = template.id.replace(/-/g, '').slice(0, 12);
         const generatedNumber =
           `EXP-REC-${templateKey}-${this.dateKey(dueDate)}`;

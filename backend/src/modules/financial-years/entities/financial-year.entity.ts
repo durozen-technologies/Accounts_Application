@@ -1,4 +1,4 @@
-﻿
+
 import { Entity, Column } from 'typeorm';
 
 import { BaseEntity } from '../../../shared/entities/base.entity';

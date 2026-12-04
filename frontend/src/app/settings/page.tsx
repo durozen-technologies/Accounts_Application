@@ -1,12 +1,13 @@
-﻿
+
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import api from '../../lib/api';
 import { useAuthStore } from '../../store/auth.store';
+import { useFinancialYearStore } from '../../store/financial-year.store';
 
 import {
   Building2,
@@ -53,24 +54,166 @@ interface Accountant {
   email: string;
   role: string;
   status: string;
+  reversal_page_permissions: ReversalPagePermissions;
 }
+
+type ReversalPage =
+  | 'JOURNAL_ENTRIES'
+  | 'INVOICES'
+  | 'EXPENSES'
+  | 'RECEIVABLES'
+  | 'PAYABLES'
+  | 'VENDOR_BILLS';
+
+type ReversalPagePermissions = Record<ReversalPage, boolean>;
+
+const DEFAULT_REVERSAL_PERMISSIONS: ReversalPagePermissions = {
+  JOURNAL_ENTRIES: true,
+  INVOICES: false,
+  EXPENSES: true,
+  RECEIVABLES: false,
+  PAYABLES: true,
+  VENDOR_BILLS: false,
+};
+
+const REVERSAL_PAGES: {
+  key: ReversalPage;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: 'JOURNAL_ENTRIES',
+    label: 'Journal Entries',
+    description: 'Allow reversal of posted journal entries.',
+  },
+  {
+    key: 'INVOICES',
+    label: 'Invoices',
+    description: 'Allow reversal when cancelling posted invoices.',
+  },
+  {
+    key: 'EXPENSES',
+    label: 'Expenses',
+    description: 'Allow reversal of posted expenses and expense payments.',
+  },
+  {
+    key: 'RECEIVABLES',
+    label: 'Receivables',
+    description: 'Allow reversal of customer receipt transactions.',
+  },
+  {
+    key: 'PAYABLES',
+    label: 'Payables',
+    description: 'Allow reversal of supplier payment transactions.',
+  },
+  {
+    key: 'VENDOR_BILLS',
+    label: 'Vendor Bills',
+    description: 'Allow reversal when cancelling posted vendor bills.',
+  },
+];
+
+const normalizeReversalPermissions = (
+  permissions?: Partial<ReversalPagePermissions> | null,
+): ReversalPagePermissions => ({
+  JOURNAL_ENTRIES:
+    typeof permissions?.JOURNAL_ENTRIES === 'boolean'
+      ? permissions.JOURNAL_ENTRIES
+      : DEFAULT_REVERSAL_PERMISSIONS.JOURNAL_ENTRIES,
+  INVOICES:
+    typeof permissions?.INVOICES === 'boolean'
+      ? permissions.INVOICES
+      : DEFAULT_REVERSAL_PERMISSIONS.INVOICES,
+  EXPENSES:
+    typeof permissions?.EXPENSES === 'boolean'
+      ? permissions.EXPENSES
+      : DEFAULT_REVERSAL_PERMISSIONS.EXPENSES,
+  RECEIVABLES:
+    typeof permissions?.RECEIVABLES === 'boolean'
+      ? permissions.RECEIVABLES
+      : DEFAULT_REVERSAL_PERMISSIONS.RECEIVABLES,
+  PAYABLES:
+    typeof permissions?.PAYABLES === 'boolean'
+      ? permissions.PAYABLES
+      : DEFAULT_REVERSAL_PERMISSIONS.PAYABLES,
+  VENDOR_BILLS:
+    typeof permissions?.VENDOR_BILLS === 'boolean'
+      ? permissions.VENDOR_BILLS
+      : DEFAULT_REVERSAL_PERMISSIONS.VENDOR_BILLS,
+});
 
 type PasswordField =
   | 'currentPassword'
   | 'newPassword'
   | 'confirmPassword';
 
-type ResetPasswordField =
-  | 'newPassword'
-  | 'confirmPassword';
+type ResetPasswordField = 'newPassword' | 'confirmPassword';
+
+const validateStrongPassword = (password: string): string => {
+  if (!password) return 'Password is required.';
+  if (password.length < 8) return 'Password must contain 8 characters.';
+  if (password.length > 8) return 'Password must not exceed 8 characters.';
+  if (/\s/.test(password)) return 'Password must not contain spaces.';
+  if (!/[A-Z]/.test(password)) return 'Include at least one uppercase letter.';
+  if (!/[a-z]/.test(password)) return 'Include at least one lowercase letter.';
+  if (!/[0-9]/.test(password)) return 'Include at least one number.';
+  if (!/[@#$!%*?&]/.test(password)) {
+    return 'Include at least one special character (@#$!%*?&).';
+  }
+
+  return '';
+};
 
 export default function SettingsPage() {
   const router = useRouter();
   const { user, setUser } = useAuthStore();
 
-  const [resolvedUser, setResolvedUser] = useState<any>(null);
-  const currentUser = user?.role ? user : resolvedUser;
+  const fetchFinancialYearsFromStore = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
 
+  const [resolvedUser, setResolvedUser] = useState<any>(null);
+  const [authLoading, setAuthLoading] = useState(!user?.role);
+
+  const currentUser = user?.role ? user : resolvedUser;
+  const isCEO = currentUser?.role === 'CEO';
+  const isAccountant = currentUser?.role === 'ACCOUNTANT';
+
+  // Message timers
+  const messageTimers = useRef<
+    Record<string, ReturnType<typeof setTimeout>>
+  >({});
+
+  const showTimedMessage = (
+    key: string,
+    setter: (message: string) => void,
+    message: string,
+    duration: number,
+  ) => {
+    if (messageTimers.current[key]) {
+      clearTimeout(messageTimers.current[key]);
+    }
+
+    setter(message);
+
+    messageTimers.current[key] = setTimeout(() => {
+      setter('');
+      delete messageTimers.current[key];
+    }, duration);
+  };
+
+  useEffect(() => {
+    return () => {
+      Object.values(messageTimers.current).forEach(clearTimeout);
+      messageTimers.current = {};
+    };
+  }, []);
+
+  // Refresh loading states
+  const [refreshingAccountant, setRefreshingAccountant] = useState(false);
+  const [refreshingSecurity, setRefreshingSecurity] = useState(false);
+
+  // Company settings
   const [settings, setSettings] = useState<CompanySettings>({
     legal_name: 'Durozen Technologies Pvt. Ltd.',
     gstin: '33AABCD1234E1Z5',
@@ -83,9 +226,15 @@ export default function SettingsPage() {
     email: 'accounts@durozen.com',
   });
 
-  // Financial year state
-  const [financialYears, setFinancialYears] = useState<FinancialYear[]>([]);
   const [saving, setSaving] = useState(false);
+
+  // Financial years
+  const [financialYears, setFinancialYears] = useState<FinancialYear[]>([]);
+  const [savingFinancialYear, setSavingFinancialYear] = useState(false);
+  const [loadingFinancialYears, setLoadingFinancialYears] = useState(false);
+  const [closingFinancialYearId, setClosingFinancialYearId] = useState('');
+  const [financialYearFormOpen, setFinancialYearFormOpen] = useState(false);
+  const [editingFinancialYearId, setEditingFinancialYearId] = useState('');
 
   const [financialYearForm, setFinancialYearForm] = useState({
     name: '',
@@ -93,15 +242,10 @@ export default function SettingsPage() {
     end_date: '',
   });
 
-  const [editingFinancialYearId, setEditingFinancialYearId] = useState('');
-  const [savingFinancialYear, setSavingFinancialYear] = useState(false);
-  const [loadingFinancialYears, setLoadingFinancialYears] = useState(false);
-  const [financialYearFormOpen, setFinancialYearFormOpen] = useState(false);
-
   const [financialYearMessage, setFinancialYearMessage] = useState('');
   const [financialYearError, setFinancialYearError] = useState('');
 
-  // Own password state
+  // CEO password
   const [passwordData, setPasswordData] = useState({
     currentPassword: '',
     newPassword: '',
@@ -121,17 +265,14 @@ export default function SettingsPage() {
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
-  // Accountant management state
-  const [accountants, setAccountants] = useState<Accountant[]>([]);
-  const [selectedAccountantId, setSelectedAccountantId] = useState('');
+  // Accountant
+  const [accountant, setAccountant] = useState<Accountant | null>(null);
+  const [loadingAccountant, setLoadingAccountant] = useState(false);
+  const [updatingReversalPage, setUpdatingReversalPage] =
+    useState<ReversalPage | null>(null);
+  const [reversalPageMessage, setReversalPageMessage] = useState('');
+  const [reversalPageError, setReversalPageError] = useState('');
 
-  // Accountant activation/deactivation state
-  const [deactivatingAccountantId, setDeactivatingAccountantId] = useState('');
-  const [reactivatingAccountantId, setReactivatingAccountantId] = useState('');
-  const [deactivationMessage, setDeactivationMessage] = useState('');
-  const [deactivationError, setDeactivationError] = useState('');
-
-  // Accountant password reset state
   const [resetPasswordData, setResetPasswordData] = useState({
     newPassword: '',
     confirmPassword: '',
@@ -149,83 +290,267 @@ export default function SettingsPage() {
   const [showResetNewPassword, setShowResetNewPassword] = useState(false);
   const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
 
-  // Restore authenticated user after browser refresh
+  const [accountActionLoading, setAccountActionLoading] = useState(false);
+  const [accountMessage, setAccountMessage] = useState('');
+  const [accountError, setAccountError] = useState('');
+
+  // Authentication
   useEffect(() => {
     if (user?.role) {
+      setAuthLoading(false);
       return;
     }
 
-    let isMounted = true;
+    let mounted = true;
 
     api.get('/auth/me')
       .then((res) => {
-        const responseData = res.data?.data ?? res.data;
+        const data = res.data?.data ?? res.data;
+        const authenticatedUser = data?.user ?? data?.data?.user ?? data;
 
-        const authenticatedUser =
-          responseData?.user ??
-          responseData?.data?.user ??
-          responseData;
-
-        if (isMounted && authenticatedUser?.role) {
+        if (mounted && authenticatedUser?.role) {
           setResolvedUser(authenticatedUser);
           setUser(authenticatedUser);
+        } else if (mounted) {
+          router.replace('/login');
         }
       })
-      .catch((err) => {
-        console.error('Failed to restore authenticated user:', err);
+      .catch(() => {
+        if (mounted) router.replace('/login');
+      })
+      .finally(() => {
+        if (mounted) setAuthLoading(false);
       });
 
     return () => {
-      isMounted = false;
+      mounted = false;
     };
-  }, [user?.role, setUser]);
+  }, [user?.role, setUser, router]);
+
+  // Load company settings
+  const loadCompanySettings = async () => {
+    try {
+      const response = await api.get('/company/settings');
+      const data = response.data?.data ?? response.data;
+
+      if (data) {
+        setSettings((prev) => ({ ...prev, ...data }));
+      }
+    } catch (error) {
+      console.error('Failed to load company settings:', error);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) loadCompanySettings();
+  }, [currentUser?.role]);
 
   // Load financial years
   const loadFinancialYears = async () => {
+    if (!isCEO) return;
+
     setLoadingFinancialYears(true);
-    setFinancialYearError('');
 
     try {
       const response = await api.get('/financial-years');
+      const data = response.data?.data ?? response.data;
 
-      const responseData =
-        response.data?.data ?? response.data;
-
-      setFinancialYears(
-        Array.isArray(responseData) ? responseData : [],
-      );
+      setFinancialYears(Array.isArray(data) ? data : []);
     } catch (err: any) {
-      console.error('Failed to load financial years:', err);
-
-      setFinancialYearError(
+      showTimedMessage(
+        'financialYearError',
+        setFinancialYearError,
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to load financial years.',
+          err.response?.data?.message ||
+          'Unable to load financial years.',
+        3000,
       );
     } finally {
       setLoadingFinancialYears(false);
     }
   };
 
-  // Load company settings and financial years
   useEffect(() => {
-    api.get('/company/settings')
-      .then((res) => {
-        if (res.data?.data) {
-          setSettings((prev) => ({
-            ...prev,
-            ...res.data.data,
-          }));
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to load company settings:', err);
-      });
+    if (isCEO) loadFinancialYears();
+  }, [isCEO]);
 
-    loadFinancialYears();
-  }, []);
+  // Load Accountant
+  const loadAccountant = async () => {
+    if (!isCEO) return;
 
-  // Start creating a financial year
+    setLoadingAccountant(true);
+
+    try {
+      const response = await api.get('/users');
+      const data = response.data?.data ?? response.data;
+      const users = Array.isArray(data) ? data : [];
+
+      const accountantUser = users.find(
+        (item: Accountant) => item.role === 'ACCOUNTANT',
+      );
+
+      setAccountant(
+        accountantUser
+          ? {
+              ...accountantUser,
+              reversal_page_permissions: normalizeReversalPermissions(
+                accountantUser.reversal_page_permissions,
+              ),
+            }
+          : null,
+      );
+    } catch (error) {
+      console.error('Failed to load Accountant:', error);
+    } finally {
+      setLoadingAccountant(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isCEO) loadAccountant();
+  }, [isCEO]);
+
+  const handleReversalPagePermissionChange = async (
+    page: ReversalPage,
+  ) => {
+    if (
+      !isCEO ||
+      !accountant ||
+      updatingReversalPage ||
+      accountant.status === 'INACTIVE'
+    ) {
+      return;
+    }
+
+    const currentPermissions = normalizeReversalPermissions(
+      accountant.reversal_page_permissions,
+    );
+    const newPermission = !currentPermissions[page];
+    const pageLabel =
+      REVERSAL_PAGES.find((item) => item.key === page)?.label || page;
+
+    if (
+      !window.confirm(
+        `Are you sure you want to ${newPermission ? 'enable' : 'disable'} Accountant reversal permission for ${pageLabel}?`,
+      )
+    ) {
+      return;
+    }
+
+    const updatedPermissions: ReversalPagePermissions = {
+      ...currentPermissions,
+      [page]: newPermission,
+    };
+
+    setUpdatingReversalPage(page);
+    setReversalPageMessage('');
+    setReversalPageError('');
+
+    try {
+      await api.put(
+        `/users/${accountant.id}/reversal-page-permissions`,
+        {
+          reversal_page_permissions: updatedPermissions,
+        },
+      );
+
+      setAccountant((current) =>
+        current
+          ? {
+              ...current,
+              reversal_page_permissions: updatedPermissions,
+            }
+          : current,
+      );
+
+      showTimedMessage(
+        'reversalPageSuccess',
+        setReversalPageMessage,
+        `${pageLabel} reversal permission ${newPermission ? 'enabled' : 'disabled'} successfully.`,
+        5000,
+      );
+    } catch (error: any) {
+      showTimedMessage(
+        'reversalPageError',
+        setReversalPageError,
+        error.response?.data?.error?.message ||
+          error.response?.data?.message ||
+          'Unable to update page reversal permission.',
+        4000,
+      );
+    } finally {
+      setUpdatingReversalPage(null);
+    }
+  };
+
+  // Refresh Manage Chief Accountant section
+  const handleRefreshAccountant = async () => {
+    setResetPasswordData({
+      newPassword: '',
+      confirmPassword: '',
+    });
+
+    setResetPasswordErrors({
+      newPassword: '',
+      confirmPassword: '',
+    });
+
+    setResetPasswordMessage('');
+    setResetPasswordError('');
+    setAccountMessage('');
+    setAccountError('');
+
+    setShowResetNewPassword(false);
+    setShowResetConfirmPassword(false);
+
+    setRefreshingAccountant(true);
+
+    try {
+      await loadAccountant();
+    } finally {
+      setRefreshingAccountant(false);
+    }
+  };
+
+  // Refresh Security & Password section
+  const handleRefreshSecurity = async () => {
+    setPasswordData({
+      currentPassword: '',
+      newPassword: '',
+      confirmPassword: '',
+    });
+
+    setPasswordErrors({
+      currentPassword: '',
+      newPassword: '',
+      confirmPassword: '',
+    });
+
+    setPasswordMessage('');
+
+    setShowCurrentPassword(false);
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
+
+    setRefreshingSecurity(true);
+
+    try {
+      const response = await api.get('/auth/me');
+      const data = response.data?.data ?? response.data;
+      const refreshedUser = data?.user ?? data;
+
+      if (refreshedUser?.role) {
+        setUser(refreshedUser);
+        setResolvedUser(refreshedUser);
+      }
+    } catch (error) {
+      console.error('Unable to refresh security details:', error);
+    } finally {
+      setRefreshingSecurity(false);
+    }
+  };
+
+  // Financial year handlers
   const handleAddFinancialYear = () => {
     setEditingFinancialYearId('');
     setFinancialYearFormOpen(true);
@@ -240,7 +565,6 @@ export default function SettingsPage() {
     setFinancialYearError('');
   };
 
-  // Start editing an existing financial year
   const handleEditFinancialYear = (fy: FinancialYear) => {
     setEditingFinancialYearId(fy.id);
     setFinancialYearFormOpen(true);
@@ -255,7 +579,6 @@ export default function SettingsPage() {
     setFinancialYearError('');
   };
 
-  // Cancel financial year form
   const handleCancelFinancialYear = () => {
     setEditingFinancialYearId('');
     setFinancialYearFormOpen(false);
@@ -265,27 +588,13 @@ export default function SettingsPage() {
       start_date: '',
       end_date: '',
     });
-
-    setFinancialYearMessage('');
-    setFinancialYearError('');
   };
 
-  // Create or update financial year
-  const handleSaveFinancialYear = async (
-    e: React.FormEvent,
-  ) => {
+  const handleSaveFinancialYear = async (e: React.FormEvent) => {
     e.preventDefault();
-
-    if (currentUser?.role !== 'CEO') {
-      setFinancialYearError(
-        'Only the CEO can create or edit financial years.',
-      );
-      return;
-    }
+    if (!isCEO) return;
 
     setSavingFinancialYear(true);
-    setFinancialYearMessage('');
-    setFinancialYearError('');
 
     try {
       const payload = {
@@ -300,19 +609,25 @@ export default function SettingsPage() {
           payload,
         );
 
-        setFinancialYearMessage(
+        showTimedMessage(
+          'financialYearSuccess',
+          setFinancialYearMessage,
           'Financial year updated successfully.',
+          5000,
         );
       } else {
         await api.post('/financial-years', payload);
 
-        setFinancialYearMessage(
+        showTimedMessage(
+          'financialYearSuccess',
+          setFinancialYearMessage,
           'Financial year created successfully.',
+          5000,
         );
       }
 
-      setEditingFinancialYearId('');
       setFinancialYearFormOpen(false);
+      setEditingFinancialYearId('');
 
       setFinancialYearForm({
         name: '',
@@ -321,52 +636,69 @@ export default function SettingsPage() {
       });
 
       await loadFinancialYears();
-
     } catch (err: any) {
-      const message =
+      showTimedMessage(
+        'financialYearError',
+        setFinancialYearError,
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to save financial year.';
-
-      setFinancialYearError(
-        Array.isArray(message) ? message.join(', ') : message,
+          err.response?.data?.message ||
+          'Unable to save financial year.',
+        3000,
       );
     } finally {
       setSavingFinancialYear(false);
     }
   };
 
-  // Load accountant accounts for CEO
-  useEffect(() => {
-    if (currentUser?.role !== 'CEO') {
-      setAccountants([]);
-      return;
+  // CEO manually closes the active Financial Year
+  const handleCloseFinancialYear = async (fy: FinancialYear) => {
+    if (!isCEO || fy.status !== 'ACTIVE') return;
+
+    const confirmed = window.confirm(
+      `Are you sure you want to close Financial Year ${fy.name}?\n\n` +
+      'Please verify the Trial Balance, Profit & Loss and Balance Sheet before closing.\n\n' +
+      'The next Financial Year will become active after successful closing.',
+    );
+
+    if (!confirmed) return;
+
+    setClosingFinancialYearId(fy.id);
+    setFinancialYearMessage('');
+    setFinancialYearError('');
+
+    try {
+      await api.patch(`/financial-years/${fy.id}/close`);
+
+      await loadFinancialYears();
+
+      // Select the newly active Financial Year in the header.
+      await fetchFinancialYearsFromStore(true);
+
+      showTimedMessage(
+        'financialYearSuccess',
+        setFinancialYearMessage,
+        `Financial Year ${fy.name} closed successfully.`,
+        5000,
+      );
+    } catch (err: any) {
+      showTimedMessage(
+        'financialYearError',
+        setFinancialYearError,
+        err.response?.data?.error?.message ||
+          err.response?.data?.message ||
+          'Unable to close Financial Year.',
+        5000,
+      );
+    } finally {
+      setClosingFinancialYearId('');
     }
-
-    api.get('/users')
-      .then((res) => {
-        const responseData = res.data?.data ?? res.data;
-        const userList = Array.isArray(responseData) ? responseData : [];
-
-        setAccountants(
-          userList.filter(
-            (item: Accountant) => item.role === 'ACCOUNTANT',
-          ),
-        );
-      })
-      .catch((err) => {
-        console.error('Failed to load accountant accounts:', err);
-      });
-  }, [currentUser?.role]);
+  };
 
   // Save company settings
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (currentUser?.role !== 'CEO') {
-      alert('Only CEO is authorized to modify company settings.');
-      return;
-    }
+    if (!isCEO) return;
 
     setSaving(true);
 
@@ -376,24 +708,20 @@ export default function SettingsPage() {
     } catch (err: any) {
       alert(
         err.response?.data?.error?.message ||
-        'Failed to update settings',
+          err.response?.data?.message ||
+          'Failed to update settings.',
       );
     } finally {
       setSaving(false);
     }
   };
 
-  // Change own password
+  // CEO changes own password
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isCEO) return;
 
-    setPasswordMessage('');
-
-    const {
-      currentPassword,
-      newPassword,
-      confirmPassword,
-    } = passwordData;
+    const { currentPassword, newPassword, confirmPassword } = passwordData;
 
     const errors = {
       currentPassword: '',
@@ -405,14 +733,13 @@ export default function SettingsPage() {
       errors.currentPassword = 'Current password is required.';
     }
 
-    if (!newPassword) {
-      errors.newPassword = 'New password is required.';
-    } else if (newPassword.length < 8) {
-      errors.newPassword = 'Minimum 8 characters required.';
-    } else if (newPassword.length > 72) {
-      errors.newPassword = 'Maximum 72 characters allowed.';
+    const validationError = validateStrongPassword(newPassword);
+
+    if (validationError) {
+      errors.newPassword = validationError;
     } else if (newPassword === currentPassword) {
-      errors.newPassword = 'Must be different from current password.';
+      errors.newPassword =
+        'New password must be different from current password.';
     }
 
     if (!confirmPassword) {
@@ -423,9 +750,7 @@ export default function SettingsPage() {
 
     setPasswordErrors(errors);
 
-    if (Object.values(errors).some(Boolean)) {
-      return;
-    }
+    if (Object.values(errors).some(Boolean)) return;
 
     setChangingPassword(true);
 
@@ -447,96 +772,68 @@ export default function SettingsPage() {
         confirmPassword: '',
       });
 
-      setPasswordMessage('Password changed successfully!');
+      showTimedMessage(
+        'passwordSuccess',
+        setPasswordMessage,
+        'Password changed successfully!',
+        5000,
+      );
 
       setUser(null);
 
       window.setTimeout(() => {
         router.replace('/login');
-      }, 3000);
-
+      }, 5000);
     } catch (err: any) {
-      const message =
+      showTimedMessage(
+        'passwordError',
+        (value) => {
+          setPasswordErrors((prev) => ({
+            ...prev,
+            currentPassword: value,
+          }));
+        },
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to change password.';
-
-      const lowerMessage = message.toLowerCase();
-
-      if (
-        lowerMessage.includes('current password') ||
-        lowerMessage.includes('incorrect password') ||
-        lowerMessage.includes('invalid password') ||
-        lowerMessage.includes('wrong password')
-      ) {
-        setPasswordErrors((prev) => ({
-          ...prev,
-          currentPassword: message,
-        }));
-      } else {
-        setPasswordErrors((prev) => ({
-          ...prev,
-          newPassword: message,
-        }));
-      }
+          err.response?.data?.message ||
+          'Unable to change password.',
+        3000,
+      );
     } finally {
       setChangingPassword(false);
     }
   };
 
-  // CEO resets an accountant password
-  const handleResetAccountantPassword = async (
-    e: React.FormEvent,
-  ) => {
+  // CEO resets Accountant password
+  const handleResetAccountantPassword = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    setResetPasswordMessage('');
-    setResetPasswordError('');
+    if (!isCEO || !accountant) return;
 
-    const {
-      newPassword,
-      confirmPassword,
-    } = resetPasswordData;
+    const { newPassword, confirmPassword } = resetPasswordData;
 
     const errors = {
-      newPassword: '',
+      newPassword: validateStrongPassword(newPassword),
       confirmPassword: '',
     };
 
-    if (!selectedAccountantId) {
-      setResetPasswordError('Please select an accountant.');
-      return;
-    }
-
-    if (!newPassword) {
-      errors.newPassword = 'New password is required.';
-    } else if (newPassword.length < 8) {
-      errors.newPassword = 'Minimum 8 characters required.';
-    } else if (newPassword.length > 72) {
-      errors.newPassword = 'Maximum 72 characters allowed.';
-    }
-
-    if (!confirmPassword) {
-      errors.confirmPassword = 'Please confirm the new password.';
-    } else if (newPassword !== confirmPassword) {
-      errors.confirmPassword = 'Passwords do not match.';
+    if (!errors.newPassword) {
+      if (!confirmPassword) {
+        errors.confirmPassword = 'Please confirm the new password.';
+      } else if (newPassword !== confirmPassword) {
+        errors.confirmPassword = 'Passwords do not match.';
+      }
     }
 
     setResetPasswordErrors(errors);
 
-    if (Object.values(errors).some(Boolean)) {
-      return;
-    }
+    if (Object.values(errors).some(Boolean)) return;
 
     setResettingPassword(true);
 
     try {
-      const response = await api.post(
-        `/users/${selectedAccountantId}/reset-password`,
-        {
-          newPassword,
-        },
-      );
+      await api.post(`/users/${accountant.id}/reset-password`, {
+        newPassword,
+      });
 
       setResetPasswordData({
         newPassword: '',
@@ -548,131 +845,101 @@ export default function SettingsPage() {
         confirmPassword: '',
       });
 
-      setResetPasswordMessage(
-        response.data?.message ||
-        response.data?.data?.message ||
-        'Accountant password reset successfully!',
+      showTimedMessage(
+        'resetSuccess',
+        setResetPasswordMessage,
+        'Accountant password updated successfully!',
+        5000,
       );
-
     } catch (err: any) {
-      const message =
+      showTimedMessage(
+        'resetError',
+        setResetPasswordError,
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to reset accountant password.';
-
-      setResetPasswordError(
-        Array.isArray(message) ? message.join(', ') : message,
+          err.response?.data?.message ||
+          'Unable to update Accountant password.',
+        3000,
       );
     } finally {
       setResettingPassword(false);
     }
   };
 
-  // CEO deactivates an accountant account
-  const handleDeactivateAccountant = async (
-    accountant: Accountant,
-  ) => {
-    if (currentUser?.role !== 'CEO') {
-      setDeactivationError(
-        'Only the CEO can deactivate accountant accounts.',
-      );
-      return;
-    }
-
-    if (accountant.status === 'INACTIVE') {
-      return;
-    }
+  // Deactivate Accountant
+  const handleDeactivateAccountant = async () => {
+    if (!isCEO || !accountant || accountant.status === 'INACTIVE') return;
 
     const confirmed = window.confirm(
       `Are you sure you want to deactivate ${accountant.name}? They will no longer be able to access the system.`,
     );
 
-    if (!confirmed) {
-      return;
-    }
+    if (!confirmed) return;
 
-    setDeactivatingAccountantId(accountant.id);
-    setDeactivationMessage('');
-    setDeactivationError('');
+    setAccountActionLoading(true);
 
     try {
       await api.put(`/users/${accountant.id}/deactivate`);
 
-      setAccountants((prev) =>
-        prev.map((item) =>
-          item.id === accountant.id
-            ? { ...item, status: 'INACTIVE' }
-            : item,
-        ),
-      );
+      setAccountant({ ...accountant, status: 'INACTIVE' });
 
-      setDeactivationMessage(
+      showTimedMessage(
+        'accountSuccess',
+        setAccountMessage,
         `${accountant.name}'s account has been deactivated successfully.`,
+        5000,
       );
     } catch (err: any) {
-      setDeactivationError(
+      showTimedMessage(
+        'accountError',
+        setAccountError,
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to deactivate accountant account.',
+          err.response?.data?.message ||
+          'Unable to deactivate Accountant account.',
+        3000,
       );
     } finally {
-      setDeactivatingAccountantId('');
+      setAccountActionLoading(false);
     }
   };
 
-  // CEO reactivates an inactive accountant account
-  const handleReactivateAccountant = async (
-    accountant: Accountant,
-  ) => {
-    if (currentUser?.role !== 'CEO') {
-      setDeactivationError(
-        'Only the CEO can reactivate accountant accounts.',
-      );
-      return;
-    }
-
-    if (accountant.status !== 'INACTIVE') {
-      return;
-    }
+  // Reactivate Accountant
+  const handleReactivateAccountant = async () => {
+    if (!isCEO || !accountant || accountant.status !== 'INACTIVE') return;
 
     const confirmed = window.confirm(
-      `Are you sure you want to reactivate ${accountant.name}? They will be able to access the system again.`,
+      `Are you sure you want to reactivate ${accountant.name}?`,
     );
 
-    if (!confirmed) {
-      return;
-    }
+    if (!confirmed) return;
 
-    setReactivatingAccountantId(accountant.id);
-    setDeactivationMessage('');
-    setDeactivationError('');
+    setAccountActionLoading(true);
 
     try {
       await api.put(`/users/${accountant.id}/reactivate`);
 
-      setAccountants((prev) =>
-        prev.map((item) =>
-          item.id === accountant.id
-            ? { ...item, status: 'ACTIVE' }
-            : item,
-        ),
-      );
+      setAccountant({ ...accountant, status: 'ACTIVE' });
 
-      setDeactivationMessage(
+      showTimedMessage(
+        'accountSuccess',
+        setAccountMessage,
         `${accountant.name}'s account has been reactivated successfully.`,
+        5000,
       );
     } catch (err: any) {
-      setDeactivationError(
+      showTimedMessage(
+        'accountError',
+        setAccountError,
         err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Unable to reactivate accountant account.',
+          err.response?.data?.message ||
+          'Unable to reactivate Accountant account.',
+        3000,
       );
     } finally {
-      setReactivatingAccountantId('');
+      setAccountActionLoading(false);
     }
   };
 
-  // Reusable own-password input
+  // CEO password fields
   const renderPasswordInput = (
     label: string,
     value: string,
@@ -683,6 +950,13 @@ export default function SettingsPage() {
   ) => {
     const error = passwordErrors[field];
 
+    const confirmDisabled =
+      field === 'confirmPassword' &&
+      Boolean(
+        validateStrongPassword(passwordData.newPassword) ||
+          passwordData.newPassword === passwordData.currentPassword,
+      );
+
     return (
       <div className="min-w-0">
         <label className="block text-xs font-semibold text-[#17223a] mb-1">
@@ -693,16 +967,60 @@ export default function SettingsPage() {
           <input
             type={visible ? 'text' : 'password'}
             value={value}
+            maxLength={field === 'currentPassword' ? 72 : 8}
             onChange={(e) => {
-              setPasswordData((prev) => ({
-                ...prev,
-                [field]: e.target.value,
-              }));
+              const inputValue = e.target.value;
 
-              setPasswordErrors((prev) => ({
-                ...prev,
-                [field]: '',
-              }));
+              if (field !== 'currentPassword' && inputValue.length > 8) {
+                return;
+              }
+
+              if (field === 'newPassword') {
+                const validationError = validateStrongPassword(inputValue);
+
+                setPasswordData((prev) => ({
+                  ...prev,
+                  newPassword: inputValue,
+                  confirmPassword: '',
+                }));
+
+                setPasswordErrors((prev) => ({
+                  ...prev,
+                  newPassword:
+                    validationError ||
+                    (inputValue === passwordData.currentPassword
+                      ? 'New password must be different from current password.'
+                      : ''),
+                  confirmPassword: '',
+                }));
+              } else if (field === 'confirmPassword') {
+                setPasswordData((prev) => ({
+                  ...prev,
+                  confirmPassword: inputValue,
+                }));
+
+                setPasswordErrors((prev) => ({
+                  ...prev,
+                  confirmPassword:
+                    inputValue !== passwordData.newPassword
+                      ? 'Passwords do not match.'
+                      : '',
+                }));
+              } else {
+                setPasswordData((prev) => ({
+                  ...prev,
+                  currentPassword: inputValue,
+                }));
+
+                setPasswordErrors((prev) => ({
+                  ...prev,
+                  currentPassword: '',
+                  newPassword:
+                    passwordData.newPassword === inputValue
+                      ? 'New password must be different from current password.'
+                      : validateStrongPassword(passwordData.newPassword),
+                }));
+              }
 
               setPasswordMessage('');
             }}
@@ -712,7 +1030,7 @@ export default function SettingsPage() {
                 ? 'current-password'
                 : 'new-password'
             }
-            disabled={changingPassword}
+            disabled={changingPassword || confirmDisabled}
             aria-invalid={Boolean(error)}
             className={`w-full h-9 px-2.5 pr-8 rounded-md outline-none text-xs text-[#17223a] placeholder:text-[#a0a9b7] border focus:ring-1 disabled:bg-[#f6f8fb] ${
               error
@@ -724,7 +1042,7 @@ export default function SettingsPage() {
           <button
             type="button"
             onClick={toggleVisibility}
-            disabled={changingPassword}
+            disabled={changingPassword || confirmDisabled}
             aria-label={visible ? 'Hide password' : 'Show password'}
             className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#758195] hover:text-[#173e48]"
           >
@@ -745,7 +1063,7 @@ export default function SettingsPage() {
     );
   };
 
-  // Reusable accountant-password input
+  // Accountant password fields
   const renderResetPasswordInput = (
     label: string,
     field: ResetPasswordField,
@@ -756,6 +1074,10 @@ export default function SettingsPage() {
     const value = resetPasswordData[field];
     const error = resetPasswordErrors[field];
 
+    const confirmDisabled =
+      field === 'confirmPassword' &&
+      Boolean(validateStrongPassword(resetPasswordData.newPassword));
+
     return (
       <div className="min-w-0">
         <label className="block text-xs font-semibold text-[#17223a] mb-1">
@@ -766,23 +1088,46 @@ export default function SettingsPage() {
           <input
             type={visible ? 'text' : 'password'}
             value={value}
+            maxLength={8}
             onChange={(e) => {
-              setResetPasswordData((prev) => ({
-                ...prev,
-                [field]: e.target.value,
-              }));
+              const inputValue = e.target.value;
+              if (inputValue.length > 8) return;
 
-              setResetPasswordErrors((prev) => ({
-                ...prev,
-                [field]: '',
-              }));
+              if (field === 'newPassword') {
+                const validationError = validateStrongPassword(inputValue);
+
+                setResetPasswordData((prev) => ({
+                  ...prev,
+                  newPassword: inputValue,
+                  confirmPassword: '',
+                }));
+
+                setResetPasswordErrors((prev) => ({
+                  ...prev,
+                  newPassword: validationError,
+                  confirmPassword: '',
+                }));
+              } else {
+                setResetPasswordData((prev) => ({
+                  ...prev,
+                  confirmPassword: inputValue,
+                }));
+
+                setResetPasswordErrors((prev) => ({
+                  ...prev,
+                  confirmPassword:
+                    inputValue !== resetPasswordData.newPassword
+                      ? 'Passwords do not match.'
+                      : '',
+                }));
+              }
 
               setResetPasswordMessage('');
               setResetPasswordError('');
             }}
             placeholder={placeholder}
-            autoComplete="off"
-            disabled={resettingPassword || !selectedAccountantId}
+            autoComplete="new-password"
+            disabled={resettingPassword || confirmDisabled}
             aria-invalid={Boolean(error)}
             className={`w-full h-9 px-2.5 pr-8 rounded-md outline-none text-xs text-[#17223a] placeholder:text-[#a0a9b7] border focus:ring-1 disabled:bg-[#f6f8fb] ${
               error
@@ -794,7 +1139,7 @@ export default function SettingsPage() {
           <button
             type="button"
             onClick={toggleVisibility}
-            disabled={resettingPassword || !selectedAccountantId}
+            disabled={resettingPassword || confirmDisabled}
             aria-label={visible ? 'Hide password' : 'Show password'}
             className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#758195] hover:text-[#173e48]"
           >
@@ -814,6 +1159,14 @@ export default function SettingsPage() {
       </div>
     );
   };
+
+  if (authLoading || !currentUser) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb]">
+        <p className="text-sm text-[#758195]">Loading settings...</p>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
@@ -827,40 +1180,40 @@ export default function SettingsPage() {
 
         <div className="p-3 sm:p-4 md:p-5 lg:p-6 space-y-4 sm:space-y-5 max-w-4xl mx-auto w-full">
 
-          {/* Company Settings */}
+          {/* Company GST & Legal Profile */}
           <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
-
             <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-              <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48] shrink-0">
+              <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48]">
                 <Building2 className="h-4 w-4" />
               </div>
 
-              <div className="min-w-0">
+              <div>
                 <h3 className="font-bold text-xs text-[#17223a]">
                   Company GST & Legal Profile
                 </h3>
                 <p className="text-[10px] text-[#758195] mt-0.5">
                   Used for invoicing, statutory reporting and tax identification
                 </p>
+                {isAccountant && (
+                  <p className="text-[10px] text-[#1b9e76] mt-1 font-semibold">
+                    Read-only access
+                  </p>
+                )}
               </div>
             </div>
 
             <form onSubmit={handleSaveSettings} className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
-
                 <div>
                   <label className="block font-semibold text-xs text-[#17223a] mb-1">
                     Company Legal Name
                   </label>
                   <input
                     type="text"
-                    disabled={currentUser?.role !== 'CEO'}
+                    disabled={!isCEO}
                     value={settings.legal_name || ''}
                     onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        legal_name: e.target.value,
-                      })
+                      setSettings({ ...settings, legal_name: e.target.value })
                     }
                     className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
                   />
@@ -872,35 +1225,27 @@ export default function SettingsPage() {
                   </label>
                   <input
                     type="text"
-                    disabled={currentUser?.role !== 'CEO'}
+                    disabled={!isCEO}
                     value={settings.gstin || ''}
                     onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        gstin: e.target.value,
-                      })
+                      setSettings({ ...settings, gstin: e.target.value })
                     }
                     className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb] font-mono"
                   />
                 </div>
-
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 sm:gap-4">
-
                 <div>
                   <label className="block font-semibold text-xs text-[#17223a] mb-1">
                     Registered Address
                   </label>
                   <input
                     type="text"
-                    disabled={currentUser?.role !== 'CEO'}
+                    disabled={!isCEO}
                     value={settings.address || ''}
                     onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        address: e.target.value,
-                      })
+                      setSettings({ ...settings, address: e.target.value })
                     }
                     className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
                   />
@@ -912,13 +1257,10 @@ export default function SettingsPage() {
                   </label>
                   <input
                     type="text"
-                    disabled={currentUser?.role !== 'CEO'}
+                    disabled={!isCEO}
                     value={settings.city || ''}
                     onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        city: e.target.value,
-                      })
+                      setSettings({ ...settings, city: e.target.value })
                     }
                     className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
                   />
@@ -935,15 +1277,14 @@ export default function SettingsPage() {
                     className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] bg-[#f6f8fb]"
                   />
                 </div>
-
               </div>
 
-              {currentUser?.role === 'CEO' && (
+              {isCEO && (
                 <div className="flex justify-end pt-1">
                   <button
                     type="submit"
                     disabled={saving}
-                    className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold disabled:opacity-50 transition-colors"
+                    className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold disabled:opacity-50"
                   >
                     <Save className="h-3.5 w-3.5" />
                     {saving ? 'Saving...' : 'Save Settings'}
@@ -954,38 +1295,34 @@ export default function SettingsPage() {
           </section>
 
           {/* Financial Years */}
-          <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
-
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#e8edf3]">
-
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-lg bg-[#edf6f4] text-[#1b9e76] shrink-0">
-                  <Calendar className="h-4 w-4" />
+          {isCEO && (
+            <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#e8edf3]">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#edf6f4] text-[#1b9e76]">
+                    <Calendar className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-xs text-[#17223a]">
+                      Financial Years
+                    </h3>
+                    <p className="text-[10px] text-[#758195] mt-0.5">
+                      Manage fiscal periods for reporting and financial records
+                    </p>
+                  </div>
                 </div>
 
-                <div className="min-w-0">
-                  <h3 className="font-bold text-xs text-[#17223a]">
-                    Financial Years
-                  </h3>
-                  <p className="text-[10px] text-[#758195] mt-0.5">
-                    Manage fiscal periods for reporting and financial records
-                  </p>
-                </div>
-              </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={loadFinancialYears}
+                    disabled={loadingFinancialYears}
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingFinancialYears ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
 
-              <div className="flex items-center gap-2">
-
-                <button
-                  type="button"
-                  onClick={loadFinancialYears}
-                  disabled={loadingFinancialYears}
-                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loadingFinancialYears ? 'animate-spin' : ''}`} />
-                  Refresh
-                </button>
-
-                {currentUser?.role === 'CEO' && (
                   <button
                     type="button"
                     onClick={handleAddFinancialYear}
@@ -994,218 +1331,195 @@ export default function SettingsPage() {
                     <Plus className="h-3.5 w-3.5" />
                     Add Financial Year
                   </button>
-                )}
-
+                </div>
               </div>
-            </div>
 
-            {financialYearMessage && (
-              <p role="status" className="text-xs text-green-700">
-                {financialYearMessage}
-              </p>
-            )}
-
-            {financialYearError && (
-              <p role="alert" className="text-xs text-red-600">
-                {financialYearError}
-              </p>
-            )}
-
-            {/* Create / Edit Form */}
-            {currentUser?.role === 'CEO' && financialYearFormOpen && (
-              <form
-                onSubmit={handleSaveFinancialYear}
-                className="p-3 rounded-lg border border-[#e8edf3] bg-[#fafcfd] space-y-3"
-              >
-
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-xs font-bold text-[#17223a]">
-                    {editingFinancialYearId
-                      ? 'Edit Financial Year'
-                      : 'Create Financial Year'}
-                  </h4>
-
-                  <button
-                    type="button"
-                    onClick={handleCancelFinancialYear}
-                    disabled={savingFinancialYear}
-                    className="p-1 rounded-md text-[#758195] hover:bg-[#edf1f5]"
-                    aria-label="Close financial year form"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-[#17223a] mb-1">
-                    Financial Year Name
-                  </label>
-
-                  <input
-                    type="text"
-                    required
-                    maxLength={50}
-                    placeholder="Example: 2026-27"
-                    value={financialYearForm.name}
-                    onChange={(e) =>
-                      setFinancialYearForm((prev) => ({
-                        ...prev,
-                        name: e.target.value,
-                      }))
-                    }
-                    disabled={savingFinancialYear}
-                    className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-
-                  <div>
-                    <label className="block text-xs font-semibold text-[#17223a] mb-1">
-                      Start Date
-                    </label>
-
-                    <input
-                      type="date"
-                      required
-                      value={financialYearForm.start_date}
-                      onChange={(e) =>
-                        setFinancialYearForm((prev) => ({
-                          ...prev,
-                          start_date: e.target.value,
-                        }))
-                      }
-                      disabled={savingFinancialYear}
-                      className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-[#17223a] mb-1">
-                      End Date
-                    </label>
-
-                    <input
-                      type="date"
-                      required
-                      value={financialYearForm.end_date}
-                      onChange={(e) =>
-                        setFinancialYearForm((prev) => ({
-                          ...prev,
-                          end_date: e.target.value,
-                        }))
-                      }
-                      disabled={savingFinancialYear}
-                      className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
-                    />
-                  </div>
-
-                </div>
-
-                <p className="text-[10px] text-[#758195]">
-                  Indian financial years normally run from 1 April to 31 March of the following year.
+              {financialYearMessage && (
+                <p role="status" className="text-xs text-green-700">
+                  {financialYearMessage}
                 </p>
+              )}
 
-                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              {financialYearError && (
+                <p role="alert" className="text-xs text-red-600">
+                  {financialYearError}
+                </p>
+              )}
 
-                  <button
-                    type="button"
-                    onClick={handleCancelFinancialYear}
-                    disabled={savingFinancialYear}
-                    className="px-4 py-2 rounded-md border border-[#e8edf3] text-[#526174] text-xs font-semibold hover:bg-[#f6f8fb] disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-
-                  <button
-                    type="submit"
-                    disabled={savingFinancialYear}
-                    className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-md bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-semibold disabled:opacity-50"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    {savingFinancialYear
-                      ? 'Saving...'
-                      : editingFinancialYearId
-                        ? 'Update Financial Year'
-                        : 'Create Financial Year'}
-                  </button>
-
-                </div>
-              </form>
-            )}
-
-            {/* Financial Year List */}
-            <div className="divide-y divide-[#e8edf3] text-xs">
-
-              {financialYears.map((fy) => (
-                <div
-                  key={fy.id}
-                  className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              {financialYearFormOpen && (
+                <form
+                  onSubmit={handleSaveFinancialYear}
+                  className="p-3 rounded-lg border border-[#e8edf3] bg-[#fafcfd] space-y-3"
                 >
-
-                  <div className="min-w-0">
-
-                    <p className="font-semibold text-[#17223a]">
-                      FY {fy.name}
-                    </p>
-
-                    <p className="text-[10px] text-[#758195] mt-1">
-                      {String(fy.start_date).slice(0, 10)}
-                      {' to '}
-                      {String(fy.end_date).slice(0, 10)}
-                    </p>
-
-                    <span
-                      className={`inline-block mt-1 px-2 py-1 rounded-full text-[10px] font-semibold border ${
-                        fy.status === 'ACTIVE'
-                          ? 'bg-[#edf6f4] text-[#1b9e76] border-[#1b9e76]/20'
-                          : 'bg-[#f6f8fb] text-[#758195] border-[#e8edf3]'
-                      }`}
-                    >
-                      {fy.status}
-                    </span>
-
-                  </div>
-
-                  {currentUser?.role === 'CEO' && (
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-[#17223a]">
+                      {editingFinancialYearId ? 'Edit Financial Year' : 'Create Financial Year'}
+                    </h4>
                     <button
                       type="button"
-                      onClick={() => handleEditFinancialYear(fy)}
-                      disabled={savingFinancialYear || loadingFinancialYears}
-                      className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] text-xs font-semibold disabled:opacity-50"
+                      onClick={handleCancelFinancialYear}
+                      className="p-1 rounded-md text-[#758195] hover:bg-[#edf1f5]"
                     >
-                      <Pencil className="h-3.5 w-3.5" />
-                      Edit
+                      <X className="h-4 w-4" />
                     </button>
-                  )}
+                  </div>
 
-                </div>
-              ))}
+                  <div>
+                    <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                      Financial Year Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={50}
+                      placeholder="Example: 2026-27"
+                      value={financialYearForm.name}
+                      onChange={(e) =>
+                        setFinancialYearForm((prev) => ({
+                          ...prev,
+                          name: e.target.value,
+                        }))
+                      }
+                      disabled={savingFinancialYear}
+                      className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs"
+                    />
+                  </div>
 
-              {loadingFinancialYears && financialYears.length === 0 && (
-                <p className="py-4 text-center text-[10px] text-[#758195]">
-                  Loading financial years...
-                </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                        Start Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={financialYearForm.start_date}
+                        onChange={(e) =>
+                          setFinancialYearForm((prev) => ({
+                            ...prev,
+                            start_date: e.target.value,
+                          }))
+                        }
+                        disabled={savingFinancialYear}
+                        className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#17223a] mb-1">
+                        End Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={financialYearForm.end_date}
+                        onChange={(e) =>
+                          setFinancialYearForm((prev) => ({
+                            ...prev,
+                            end_date: e.target.value,
+                          }))
+                        }
+                        disabled={savingFinancialYear}
+                        className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCancelFinancialYear}
+                      disabled={savingFinancialYear}
+                      className="px-4 py-2 rounded-md border border-[#e8edf3] text-[#526174] text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={savingFinancialYear}
+                      className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-md bg-[#173e48] text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {savingFinancialYear ? 'Saving...' : 'Save Financial Year'}
+                    </button>
+                  </div>
+                </form>
               )}
 
-              {!loadingFinancialYears && financialYears.length === 0 && (
-                <p className="py-4 text-center text-[10px] text-[#758195]">
-                  No financial years available.
-                </p>
-              )}
+              <div className="divide-y divide-[#e8edf3] text-xs">
+                {financialYears.map((fy) => (
+                  <div
+                    key={fy.id}
+                    className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                  >
+                    <div>
+                      <p className="font-semibold text-[#17223a]">
+                        FY {fy.name}
+                      </p>
+                      <p className="text-[10px] text-[#758195] mt-1">
+                        {String(fy.start_date).slice(0, 10)}
+                        {' to '}
+                        {String(fy.end_date).slice(0, 10)}
+                      </p>
+                      <span className={`inline-block mt-1 px-2 py-1 rounded-full text-[10px] font-semibold ${
+                        fy.status === 'ACTIVE'
+                          ? 'bg-[#edf6f4] text-[#1b9e76]'
+                          : 'bg-[#f6f8fb] text-[#758195]'
+                      }`}>
+                        {fy.status}
+                      </span>
+                    </div>
 
-            </div>
-          </section>
+                    {fy.status === 'ACTIVE' && (
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleEditFinancialYear(fy)}
+                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] text-xs font-semibold"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          Edit
+                        </button>
 
-          {/* User Roles & Access Permissions Matrix */}
+                        <button
+                          type="button"
+                          onClick={() => handleCloseFinancialYear(fy)}
+                          disabled={Boolean(closingFinancialYearId)}
+                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-red-50 text-red-700 hover:bg-red-100 text-xs font-semibold disabled:opacity-50"
+                        >
+                          <Lock className="h-3.5 w-3.5" />
+                          {closingFinancialYearId === fy.id
+                            ? 'Closing...'
+                            : 'Close Financial Year'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {loadingFinancialYears && financialYears.length === 0 && (
+                  <p className="py-4 text-center text-[10px] text-[#758195]">
+                    Loading financial years...
+                  </p>
+                )}
+
+                {!loadingFinancialYears && financialYears.length === 0 && (
+                  <p className="py-4 text-center text-[10px] text-[#758195]">
+                    No financial years available.
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* User Roles & Access Permissions */}
           <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-3">
-
             <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-              <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48] shrink-0">
+              <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48]">
                 <Shield className="h-4 w-4" />
               </div>
-
-              <div className="min-w-0">
+              <div>
                 <h3 className="font-bold text-xs text-[#17223a]">
                   User Roles & Access Permissions Matrix
                 </h3>
@@ -1224,7 +1538,6 @@ export default function SettingsPage() {
                     <th className="p-2.5 sm:p-3 text-center">Accountant</th>
                   </tr>
                 </thead>
-
                 <tbody className="divide-y divide-[#e8edf3]">
                   {[
                     ['View dashboard and financial reports', 'Full', 'Full'],
@@ -1240,21 +1553,10 @@ export default function SettingsPage() {
                     ['Reverse posted transactions', 'Yes', 'Permission-based'],
                     ['Permanently delete posted transactions', 'No', 'No'],
                   ].map(([fn, ceo, acc], idx) => (
-                    <tr
-                      key={idx}
-                      className="hover:bg-[#edf6f4]/40 transition-colors"
-                    >
-                      <td className="p-2.5 sm:p-3 font-medium text-[#17223a]">
-                        {fn}
-                      </td>
-
-                      <td className="p-2.5 sm:p-3 text-center font-semibold text-[#173e48]">
-                        {ceo}
-                      </td>
-
-                      <td className="p-2.5 sm:p-3 text-center font-semibold text-[#758195]">
-                        {acc}
-                      </td>
+                    <tr key={idx} className="hover:bg-[#edf6f4]/40">
+                      <td className="p-2.5 sm:p-3 font-medium text-[#17223a]">{fn}</td>
+                      <td className="p-2.5 sm:p-3 text-center font-semibold text-[#173e48]">{ceo}</td>
+                      <td className="p-2.5 sm:p-3 text-center font-semibold text-[#758195]">{acc}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1262,260 +1564,315 @@ export default function SettingsPage() {
             </div>
           </section>
 
-          {/* CEO-only Accountant Password Management */}
-          {currentUser?.role === 'CEO' && (
+          {/* Manage Chief Accountant */}
+          {isCEO && (
             <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
 
-              <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-                <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48] shrink-0">
-                  <Users className="h-4 w-4" />
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#e8edf3]">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48]">
+                    <Users className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-xs text-[#17223a]">
+                      Manage Chief Accountant
+                    </h3>
+                    <p className="text-[10px] text-[#758195] mt-0.5">
+                      CEO access only · Set the Accountant password and manage account access
+                    </p>
+                  </div>
                 </div>
 
-                <div className="min-w-0">
-                  <h3 className="font-bold text-xs text-[#17223a]">
-                    Manage Accountant Passwords
-                  </h3>
-                  <p className="text-[10px] text-[#758195] mt-0.5">
-                    CEO access only · Reset permanent passwords for accountant accounts
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleRefreshAccountant}
+                  disabled={refreshingAccountant || loadingAccountant || accountActionLoading}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      refreshingAccountant || loadingAccountant ? 'animate-spin' : ''
+                    }`}
+                  />
+                  Refresh
+                </button>
               </div>
 
-              <form
-                onSubmit={handleResetAccountantPassword}
-                className="space-y-3"
-              >
-                <div>
-                  <label className="block text-xs font-semibold text-[#17223a] mb-1">
-                    Select Accountant
-                  </label>
-
-                  <select
-                    value={selectedAccountantId}
-                    disabled={resettingPassword}
-                    onChange={(e) => {
-                      setSelectedAccountantId(e.target.value);
-
-                      setResetPasswordData({
-                        newPassword: '',
-                        confirmPassword: '',
-                      });
-
-                      setResetPasswordErrors({
-                        newPassword: '',
-                        confirmPassword: '',
-                      });
-
-                      setResetPasswordMessage('');
-                      setResetPasswordError('');
-                    }}
-                    className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] bg-white focus:border-[#173e48] disabled:bg-[#f6f8fb]"
-                  >
-                    <option value="">Choose an accountant</option>
-
-                    {accountants.map((accountant) => (
-                      <option
-                        key={accountant.id}
-                        value={accountant.id}
-                      >
-                        {accountant.name} ({accountant.email})
-                      </option>
-                    ))}
-                  </select>
-
-                  {accountants.length === 0 && (
-                    <p className="mt-1 text-[10px] text-[#758195]">
-                      No accountant accounts found.
-                    </p>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-
-                  {renderResetPasswordInput(
-                    'New Permanent Password',
-                    'newPassword',
-                    showResetNewPassword,
-                    () => setShowResetNewPassword(!showResetNewPassword),
-                    'Enter new password',
-                  )}
-
-                  {renderResetPasswordInput(
-                    'Confirm New Password',
-                    'confirmPassword',
-                    showResetConfirmPassword,
-                    () => setShowResetConfirmPassword(!showResetConfirmPassword),
-                    'Confirm new password',
-                  )}
-
-                </div>
-
-                <p className="text-[10px] text-[#758195]">
-                  Use at least 8 characters. Choose a new password that is different from the existing password.
+              {loadingAccountant && (
+                <p className="text-xs text-[#758195]">
+                  Loading Accountant account...
                 </p>
+              )}
 
-                {resetPasswordError && (
-                  <p
-                    role="alert"
-                    className="text-[10px] text-red-600"
-                  >
-                    {resetPasswordError}
-                  </p>
-                )}
+              {!loadingAccountant && !accountant && (
+                <p className="text-xs text-[#758195]">
+                  No Accountant account found.
+                </p>
+              )}
 
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-1">
+              {accountant && (
+                <>
+                  <div className="pb-3 border-b border-[#e8edf3]">
+                    <p className="text-xs font-semibold text-[#17223a]">
+                      {accountant.name}
+                    </p>
+                    <p className="text-[10px] text-[#758195] mt-0.5">
+                      {accountant.email}
+                    </p>
+                    <span className={`inline-block mt-2 px-2 py-1 rounded-full text-[10px] font-semibold ${
+                      accountant.status === 'INACTIVE'
+                        ? 'bg-red-50 text-red-600'
+                        : 'bg-green-50 text-green-700'
+                    }`}>
+                      {accountant.status}
+                    </span>
+                  </div>
 
-                  <div className="min-h-[18px]">
-                    {resetPasswordMessage && (
-                      <p
-                        role="status"
-                        className="flex items-center gap-1.5 text-xs font-medium text-green-700"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                        {resetPasswordMessage}
+                  <div className="py-3 border-b border-[#e8edf3] space-y-3">
+                    <div>
+                      <h4 className="text-xs font-bold text-[#17223a]">
+                        Page-wise Reversal Permissions
+                      </h4>
+                      <p className="text-[10px] text-[#758195] mt-1">
+                        Choose the pages where the Accountant may reverse posted transactions. The CEO can always reverse.
+                      </p>
+                    </div>
+
+                    {reversalPageMessage && (
+                      <p role="status" className="text-xs text-green-700">
+                        {reversalPageMessage}
+                      </p>
+                    )}
+
+                    {reversalPageError && (
+                      <p role="alert" className="text-xs text-red-600">
+                        {reversalPageError}
+                      </p>
+                    )}
+
+                    <div className="divide-y divide-[#e8edf3]">
+                      {REVERSAL_PAGES.map((page) => {
+                        const enabled = normalizeReversalPermissions(
+                          accountant.reversal_page_permissions,
+                        )[page.key];
+                        const updating =
+                          updatingReversalPage === page.key;
+
+                        return (
+                          <div
+                            key={page.key}
+                            className="py-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#17223a]">
+                                {page.label}
+                              </p>
+                              <p className="text-[10px] text-[#758195] mt-1">
+                                {page.description}
+                              </p>
+                              <p
+                                className={`text-[10px] font-semibold mt-1 ${
+                                  enabled ? 'text-green-700' : 'text-red-600'
+                                }`}
+                              >
+                                {updating
+                                  ? 'Updating...'
+                                  : enabled
+                                    ? 'Permission enabled'
+                                    : 'Permission disabled'}
+                              </p>
+                            </div>
+
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label={`Allow Accountant to reverse ${page.label}`}
+                              aria-checked={enabled}
+                              onClick={() =>
+                                handleReversalPagePermissionChange(page.key)
+                              }
+                              disabled={
+                                Boolean(updatingReversalPage) ||
+                                loadingAccountant ||
+                                accountant.status === 'INACTIVE'
+                              }
+                              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                                enabled ? 'bg-[#1b9e76]' : 'bg-[#cbd2dc]'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                                  enabled ? 'translate-x-6' : 'translate-x-1'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {accountant.status === 'INACTIVE' && (
+                      <p className="text-[10px] text-red-600">
+                        Reactivate this account before changing its reversal permissions.
                       </p>
                     )}
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={resettingPassword || accountants.length === 0}
-                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold transition-colors disabled:opacity-50"
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                    {resettingPassword ? 'Resetting...' : 'Reset Accountant Password'}
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
+                  <form onSubmit={handleResetAccountantPassword} className="space-y-3">
+                    <div>
+                      <h4 className="text-xs font-bold text-[#17223a]">
+                        Set Accountant Password
+                      </h4>
+                      <p className="text-[10px] text-[#758195] mt-1">
+                        The Accountant can log in using this password.
+                      </p>
+                    </div>
 
-          {/* CEO-only Accountant Account Management */}
-          {currentUser?.role === 'CEO' && (
-            <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {renderResetPasswordInput(
+                        'New Password',
+                        'newPassword',
+                        showResetNewPassword,
+                        () => setShowResetNewPassword(!showResetNewPassword),
+                        'Enter new password',
+                      )}
 
-              <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-                <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48] shrink-0">
-                  <Users className="h-4 w-4" />
-                </div>
+                      {renderResetPasswordInput(
+                        'Confirm New Password',
+                        'confirmPassword',
+                        showResetConfirmPassword,
+                        () => setShowResetConfirmPassword(!showResetConfirmPassword),
+                        'Confirm new password',
+                      )}
+                    </div>
 
-                <div className="min-w-0">
-                  <h3 className="font-bold text-xs text-[#17223a]">
-                    Manage Accountant Accounts
-                  </h3>
-                  <p className="text-[10px] text-[#758195] mt-0.5">
-                    CEO access only · Deactivate or reactivate accountant accounts
-                  </p>
-                </div>
-              </div>
+                    <p className="text-[10px] text-[#758195]">
+                      Exactly 8 characters with uppercase, lowercase, number and special character. No spaces allowed.
+                    </p>
 
-              {deactivationMessage && (
-                <p role="status" className="text-xs text-green-700">
-                  {deactivationMessage}
-                </p>
-              )}
+                    <div className="flex items-center justify-end gap-3 min-h-[40px]">
+                      <div className="flex-1 min-w-0 text-right">
+                        {resetPasswordError && (
+                          <p role="alert" className="text-[10px] font-medium text-red-600">
+                            {resetPasswordError}
+                          </p>
+                        )}
 
-              {deactivationError && (
-                <p role="alert" className="text-xs text-red-600">
-                  {deactivationError}
-                </p>
-              )}
-
-              <div className="divide-y divide-[#e8edf3]">
-                {accountants.map((accountant) => {
-                  const isInactive = accountant.status === 'INACTIVE';
-                  const isDeactivating =
-                    deactivatingAccountantId === accountant.id;
-                  const isReactivating =
-                    reactivatingAccountantId === accountant.id;
-                  const isProcessing =
-                    Boolean(deactivatingAccountantId) ||
-                    Boolean(reactivatingAccountantId);
-
-                  return (
-                    <div
-                      key={accountant.id}
-                      className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-[#17223a]">
-                          {accountant.name}
-                        </p>
-
-                        <p className="text-[10px] text-[#758195] mt-0.5">
-                          {accountant.email}
-                        </p>
-
-                        <span
-                          className={`inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                            isInactive
-                              ? 'bg-red-50 text-red-600'
-                              : 'bg-green-50 text-green-700'
-                          }`}
-                        >
-                          {accountant.status}
-                        </span>
+                        {resetPasswordMessage && (
+                          <p role="status" className="flex items-center justify-end gap-1.5 text-xs font-medium text-green-700">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            {resetPasswordMessage}
+                          </p>
+                        )}
                       </div>
 
-                      {isInactive ? (
+                      <button
+                        type="submit"
+                        disabled={
+                          resettingPassword ||
+                          accountant.status === 'INACTIVE'
+                        }
+                        className="shrink-0 w-48 h-8 flex items-center justify-center gap-2 px-4 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold disabled:opacity-50"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        {resettingPassword ? 'Updating...' : 'Set Password'}
+                      </button>
+                    </div>
+
+                    {accountant.status === 'INACTIVE' && (
+                      <p className="text-[10px] text-red-600">
+                        Reactivate this account before setting a new password.
+                      </p>
+                    )}
+                  </form>
+
+                  <div className="pt-3 border-t border-[#e8edf3] space-y-3">
+                    <div>
+                      <h4 className="text-xs font-bold text-[#17223a]">
+                        Accountant Account Access
+                      </h4>
+                      <p className="text-[10px] text-[#758195] mt-1">
+                        Control whether the Accountant can access the system.
+                      </p>
+                    </div>
+
+                    {accountMessage && (
+                      <p role="status" className="text-xs text-green-700">
+                        {accountMessage}
+                      </p>
+                    )}
+
+                    {accountError && (
+                      <p role="alert" className="text-xs text-red-600">
+                        {accountError}
+                      </p>
+                    )}
+
+                    <div className="flex justify-end">
+                      {accountant.status === 'INACTIVE' ? (
                         <button
                           type="button"
-                          onClick={() => handleReactivateAccountant(accountant)}
-                          disabled={isProcessing}
-                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold bg-green-50 text-green-700 hover:bg-green-100 transition-colors disabled:opacity-50"
+                          onClick={handleReactivateAccountant}
+                          disabled={accountActionLoading}
+                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold bg-green-50 text-green-700 hover:bg-green-100 disabled:opacity-50"
                         >
                           <UserPlus className="h-3.5 w-3.5" />
-                          {isReactivating ? 'Reactivating...' : 'Reactivate'}
+                          {accountActionLoading ? 'Processing...' : 'Reactivate Accountant'}
                         </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => handleDeactivateAccountant(accountant)}
-                          disabled={isProcessing}
-                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold bg-red-50 text-red-600 hover:bg-red-100 transition-colors disabled:opacity-50"
+                          onClick={handleDeactivateAccountant}
+                          disabled={accountActionLoading}
+                          className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold bg-red-50 text-red-600 hover:bg-red-100 disabled:opacity-50"
                         >
                           <UserMinus className="h-3.5 w-3.5" />
-                          {isDeactivating ? 'Deactivating...' : 'Deactivate'}
+                          {accountActionLoading ? 'Processing...' : 'Deactivate Accountant'}
                         </button>
                       )}
                     </div>
-                  );
-                })}
-
-                {accountants.length === 0 && (
-                  <p className="py-4 text-xs text-[#758195]">
-                    No accountant accounts found.
-                  </p>
-                )}
-              </div>
+                  </div>
+                </>
+              )}
             </section>
           )}
 
-          {/* CEO-only Security & Change Own Password */}
-          {currentUser?.role === 'CEO' && (
+          {/* Security & Password */}
+          {isCEO && (
             <section className="bg-white rounded-xl border border-[#e8edf3] p-3 sm:p-4 md:p-5 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-4">
 
-              <div className="flex items-center gap-2.5 pb-3 border-b border-[#e8edf3]">
-                <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48] shrink-0">
-                  <Lock className="h-4 w-4" />
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#e8edf3]">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-[#edf6f4] text-[#173e48]">
+                    <Lock className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-xs text-[#17223a]">
+                      Security & Password
+                    </h3>
+                    <p className="text-[10px] text-[#758195] mt-0.5">
+                      Update your CEO account password
+                    </p>
+                  </div>
                 </div>
 
-                <div className="min-w-0">
-                  <h3 className="font-bold text-xs text-[#17223a]">
-                    Security & Password
-                  </h3>
-                  <p className="text-[10px] text-[#758195] mt-0.5">
-                    Update your account password
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleRefreshSecurity}
+                  disabled={refreshingSecurity || changingPassword}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      refreshingSecurity ? 'animate-spin' : ''
+                    }`}
+                  />
+                  Refresh
+                </button>
               </div>
 
-              <form
-                onSubmit={handleChangePassword}
-                className="space-y-3 w-full"
-              >
+              <form onSubmit={handleChangePassword} className="space-y-3 w-full">
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-
                   {renderPasswordInput(
                     'Current Password',
                     passwordData.currentPassword,
@@ -1542,31 +1899,27 @@ export default function SettingsPage() {
                     () => setShowConfirmPassword(!showConfirmPassword),
                     'Confirm password',
                   )}
-
                 </div>
 
                 <p className="text-[10px] text-[#758195]">
-                  Use at least 8 characters. Choose a password different from your current one.
+                  Exactly 8 characters with uppercase, lowercase, number and special character. No spaces allowed. Choose a password different from your current one.
                 </p>
 
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-1">
-
-                  <div className="min-h-[18px]">
-                    {passwordMessage && (
-                      <p
-                        role="status"
-                        className="flex items-center gap-1.5 text-xs font-medium text-green-700"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                        {passwordMessage}
-                      </p>
-                    )}
-                  </div>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-end gap-3 pt-1">
+                  {passwordMessage && (
+                    <p
+                      role="status"
+                      className="flex items-center gap-1.5 text-xs font-medium text-green-700"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {passwordMessage}
+                    </p>
+                  )}
 
                   <button
                     type="submit"
                     disabled={changingPassword}
-                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold transition-colors disabled:opacity-50"
+                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-[#173e48] hover:bg-[#214e58] text-white rounded-md text-xs font-semibold disabled:opacity-50"
                   >
                     <Lock className="h-3.5 w-3.5" />
                     {changingPassword ? 'Updating...' : 'Update Password'}
@@ -1575,7 +1928,6 @@ export default function SettingsPage() {
               </form>
             </section>
           )}
-
         </div>
       </main>
     </div>

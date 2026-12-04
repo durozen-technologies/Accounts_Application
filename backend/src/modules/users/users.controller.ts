@@ -27,6 +27,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
 import { Role } from '../../shared/enums/role.enum';
+import { ReversalPage } from '../../shared/enums/reversal-page.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('users')
@@ -140,6 +141,26 @@ export class UsersController {
     return this.usersService.resetAccountantPassword(
       id,
       resetPasswordDto.newPassword,
+      admin.id,
+      ipAddress,
+    );
+  }
+
+  @Put(':id/reversal-page-permissions')
+  @Roles(Role.CEO)
+  updateReversalPagePermissions(
+    @Param('id') id: string,
+    @Body('reversal_page_permissions')
+    permissions: Record<ReversalPage, boolean>,
+    @CurrentUser() admin: { id: string },
+    @Req() request: Request,
+  ) {
+    const ipAddress =
+      request.ip || request.socket.remoteAddress || undefined;
+
+    return this.usersService.updateReversalPagePermissions(
+      id,
+      permissions,
       admin.id,
       ipAddress,
     );

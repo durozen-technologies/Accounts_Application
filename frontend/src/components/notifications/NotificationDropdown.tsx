@@ -1,7 +1,12 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   Check,
   CheckCheck,
@@ -11,9 +16,15 @@ import {
   AlertTriangle,
   CheckCircle,
   XCircle,
+  FileCheck,
+  ShieldCheck,
+  ShieldX,
+  Undo2,
+  CircleHelp,
   Bell,
   Loader2,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 
 import api from '../../lib/api';
 
@@ -31,24 +42,133 @@ interface NotificationDropdownProps {
   onUpdated: () => void;
 }
 
+const PAGE_SIZE = 10;
+
+interface NotificationStyle {
+  icon: LucideIcon;
+  iconColor: string;
+  backgroundColor: string;
+  textColor: string;
+}
+
 function getNotificationData(response: any) {
   return response.data?.data ?? response.data;
 }
 
-function getNotificationIcon(type: string) {
-  switch (type?.toUpperCase()) {
+function getNotificationStyle(type: string): NotificationStyle {
+  const notificationType = (type || '').toUpperCase();
+
+  if (
+    notificationType === 'POSTED' ||
+    notificationType.endsWith('_POSTED')
+  ) {
+    return {
+      icon: FileCheck,
+      iconColor: '#9333EA',
+      backgroundColor: '#F3E8FF',
+      textColor: '#6B21A8',
+    };
+  }
+
+  if (
+    notificationType === 'REVERSED' ||
+    notificationType.endsWith('_REVERSED')
+  ) {
+    return {
+      icon: Undo2,
+      iconColor: '#BE123C',
+      backgroundColor: '#FFE4E6',
+      textColor: '#9F1239',
+    };
+  }
+
+  switch (notificationType) {
+    case 'INFO':
+      return {
+        icon: Info,
+        iconColor: '#1D4ED8',
+        backgroundColor: '#DBEAFE',
+        textColor: '#1E3A8A',
+      };
+
     case 'SUCCESS':
-      return <CheckCircle className="h-4 w-4 text-green-600" />;
+      return {
+        icon: CheckCircle,
+        iconColor: '#16A34A',
+        backgroundColor: '#DCFCE7',
+        textColor: '#166534',
+      };
 
     case 'WARNING':
-      return <AlertTriangle className="h-4 w-4 text-amber-500" />;
+      return {
+        icon: AlertTriangle,
+        iconColor: '#D97706',
+        backgroundColor: '#FEF3C7',
+        textColor: '#92400E',
+      };
 
     case 'ERROR':
-      return <XCircle className="h-4 w-4 text-red-500" />;
+      return {
+        icon: XCircle,
+        iconColor: '#DC2626',
+        backgroundColor: '#FEE2E2',
+        textColor: '#991B1B',
+      };
+
+    case 'REVERSAL_PERMISSION_ENABLED':
+      return {
+        icon: ShieldCheck,
+        iconColor: '#7C3AED',
+        backgroundColor: '#EDE9FE',
+        textColor: '#5B21B6',
+      };
+
+    case 'REVERSAL_PERMISSION_DISABLED':
+      return {
+        icon: ShieldX,
+        iconColor: '#EA580C',
+        backgroundColor: '#FFEDD5',
+        textColor: '#9A3412',
+      };
 
     default:
-      return <Info className="h-4 w-4 text-blue-500" />;
+      return {
+        icon: CircleHelp,
+        iconColor: '#6B7280',
+        backgroundColor: '#F3F4F6',
+        textColor: '#374151',
+      };
   }
+}
+
+function getNotificationTitle(type: string) {
+  const notificationType = (type || 'INFO').toUpperCase();
+  const titles: Record<string, string> = {
+    REVERSAL_PERMISSION_ENABLED: 'Reversal Permission Enabled',
+    REVERSAL_PERMISSION_DISABLED: 'Reversal Permission Disabled',
+  };
+
+  if (
+    notificationType === 'POSTED' ||
+    notificationType.endsWith('_POSTED')
+  ) {
+    return 'POSTED';
+  }
+
+  if (
+    notificationType === 'REVERSED' ||
+    notificationType.endsWith('_REVERSED')
+  ) {
+    return 'REVERSED';
+  }
+
+  return (
+    titles[notificationType] ??
+    notificationType
+      .split('_')
+      .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
+      .join(' ')
+  );
 }
 
 function formatNotificationDate(date: string) {
@@ -59,8 +179,10 @@ function formatNotificationDate(date: string) {
   }
 
   return notificationDate.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
+    year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   });
@@ -75,30 +197,111 @@ export default function NotificationDropdown({
   const [error, setError] = useState('');
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const latestNotificationRef = useRef<Notification | null>(null);
+  const hasLoadedFirstPageRef = useRef(false);
+  const notificationRequestRef = useRef(0);
 
-  async function loadNotifications() {
+  const loadNotifications = useCallback(async (requestedPage: number) => {
+    const requestId = ++notificationRequestRef.current;
+
     try {
       setLoading(true);
       setError('');
 
-      const response = await api.get('/notifications');
+      const response = await api.get(
+        `/notifications?page=${requestedPage}&limit=${PAGE_SIZE}`,
+      );
 
       const result = getNotificationData(response);
-
-      setNotifications(
-        Array.isArray(result?.data) ? result.data : [],
+      const pageNotifications = Array.isArray(result?.data)
+        ? result.data
+        : [];
+      const pageCount = Math.max(
+        1,
+        Number(result?.pagination?.totalPages) || 1,
       );
+
+      if (requestId !== notificationRequestRef.current) {
+        return;
+      }
+
+      setTotalPages(pageCount);
+      if (requestedPage > pageCount) {
+        setPage(pageCount);
+        return;
+      }
+
+      setPage(requestedPage);
+      setNotifications(pageNotifications);
+      if (requestedPage === 1) {
+        latestNotificationRef.current = pageNotifications[0] ?? null;
+        hasLoadedFirstPageRef.current = true;
+      }
     } catch (err) {
-      console.error('Failed to load notifications:', err);
-      setError('Unable to load notifications.');
+      if (requestId === notificationRequestRef.current) {
+        console.error('Failed to load notifications:', err);
+        setError('Unable to load notifications.');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === notificationRequestRef.current) {
+        setLoading(false);
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
-    void loadNotifications();
+    void loadNotifications(page);
+  }, [loadNotifications, page]);
+
+  const loadUnreadCount = useCallback(async () => {
+    try {
+      const response = await api.get('/notifications/unread-count');
+      const result = getNotificationData(response);
+      setUnreadCount(Math.max(0, Number(result?.unread_count) || 0));
+    } catch (err) {
+      console.error('Failed to load unread notification count:', err);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadUnreadCount();
+
+    const interval = window.setInterval(async () => {
+      try {
+        const response = await api.get(
+          `/notifications?page=1&limit=${PAGE_SIZE}`,
+        );
+        const result = getNotificationData(response);
+        const latest = Array.isArray(result?.data)
+          ? result.data[0] ?? null
+          : null;
+        const previousLatest = latestNotificationRef.current;
+
+        if (
+          hasLoadedFirstPageRef.current &&
+          latest &&
+          latest.id !== previousLatest?.id &&
+          (!previousLatest ||
+            new Date(latest.created_at).getTime() >=
+              new Date(previousLatest.created_at).getTime())
+        ) {
+          setPage(1);
+          if (page === 1) {
+            void loadNotifications(1);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to check for new notifications:', err);
+      }
+
+      void loadUnreadCount();
+    }, 30000);
+
+    return () => window.clearInterval(interval);
+  }, [loadNotifications, loadUnreadCount, page]);
 
   async function markAsRead(id: string) {
     try {
@@ -114,6 +317,7 @@ export default function NotificationDropdown({
         ),
       );
 
+      void loadUnreadCount();
       onUpdated();
     } catch (err) {
       console.error('Failed to mark notification as read:', err);
@@ -136,6 +340,7 @@ export default function NotificationDropdown({
         })),
       );
 
+      void loadUnreadCount();
       onUpdated();
     } catch (err) {
       console.error('Failed to mark all notifications as read:', err);
@@ -155,6 +360,8 @@ export default function NotificationDropdown({
         previous.filter((notification) => notification.id !== id),
       );
 
+      void loadUnreadCount();
+      void loadNotifications(page);
       onUpdated();
     } catch (err) {
       console.error('Failed to delete notification:', err);
@@ -164,18 +371,14 @@ export default function NotificationDropdown({
     }
   }
 
-  const unreadCount = notifications.filter(
-    (notification) => !notification.read_at,
-  ).length;
-
   return (
     <div
-      className="absolute right-0 top-full z-50 mt-3 w-[min(360px,calc(100vw-24px))] overflow-hidden rounded-xl border border-[#e8edf3] bg-white shadow-xl"
+      className="absolute right-0 top-full z-50 mt-3 flex max-h-[calc(100dvh-6rem)] w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl border border-[#e8edf3] bg-white shadow-xl"
       role="dialog"
       aria-label="Notifications"
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-[#edf0f5] px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#edf0f5] px-3 py-3 sm:px-4">
         <div>
           <h2 className="text-sm font-bold text-[#17223a]">
             Notifications
@@ -192,7 +395,7 @@ export default function NotificationDropdown({
               type="button"
               onClick={markAllAsRead}
               disabled={markingAll}
-              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-[10px] font-semibold text-[#2769d7] hover:bg-[#edf4ff] disabled:opacity-50"
+              className="flex min-h-9 items-center gap-1 rounded-md px-2 text-[10px] font-semibold text-[#2769d7] hover:bg-[#edf4ff] disabled:opacity-50"
             >
               <CheckCheck className="h-3.5 w-3.5" />
               {markingAll ? 'Updating...' : 'Mark all read'}
@@ -203,7 +406,7 @@ export default function NotificationDropdown({
             type="button"
             onClick={onClose}
             aria-label="Close notifications"
-            className="rounded-md p-1.5 text-[#8993a5] hover:bg-[#f6f8fb]"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[#8993a5] hover:bg-[#f6f8fb]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -211,7 +414,7 @@ export default function NotificationDropdown({
       </div>
 
       {/* Notification List */}
-      <div className="max-h-[380px] overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-2">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-xs text-[#8993a5]">
             <Loader2 className="h-4 w-4 animate-spin" />
@@ -223,14 +426,14 @@ export default function NotificationDropdown({
 
             <button
               type="button"
-              onClick={loadNotifications}
+              onClick={() => void loadNotifications(page)}
               className="mt-3 text-xs font-semibold text-[#2769d7]"
             >
               Try again
             </button>
           </div>
         ) : notifications.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
+          <div className="flex flex-col items-center justify-center px-4 py-8 text-center sm:py-10">
             <div className="mb-3 rounded-full bg-[#f3f6fa] p-3">
               <Bell className="h-5 w-5 text-[#8993a5]" />
             </div>
@@ -244,74 +447,116 @@ export default function NotificationDropdown({
             </p>
           </div>
         ) : (
-          notifications.map((notification) => (
-            <div
-              key={notification.id}
-              className={`group flex gap-3 border-b border-[#f0f2f6] px-4 py-3 transition hover:bg-[#f9fbfd] ${
-                !notification.read_at ? 'bg-[#f5f9ff]' : ''
-              }`}
-            >
-              <div className="mt-0.5 shrink-0">
-                {getNotificationIcon(notification.type)}
-              </div>
+          notifications.map((notification) => {
+            const style = getNotificationStyle(notification.type);
+            const Icon = style.icon;
 
-              <div className="min-w-0 flex-1">
-                <div className="flex items-start justify-between gap-2">
-                  <p className="break-words text-xs font-medium leading-5 text-[#29364d]">
-                    {notification.message}
-                  </p>
-
-                  {!notification.read_at && (
-                    <span
-                      className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[#2769d7]"
-                      title="Unread"
-                    />
-                  )}
+            return (
+              <div
+                key={notification.id}
+                className={`group flex gap-2.5 border-b border-[#f0f2f6] px-3 py-3 transition hover:bg-[#f9fbfd] sm:gap-3 sm:px-4 ${
+                  !notification.read_at ? 'bg-[#f5f9ff]' : ''
+                }`}
+              >
+                <div className="mt-0.5 shrink-0">
+                  <Icon
+                    aria-hidden="true"
+                    className="h-4 w-4"
+                    style={{ color: style.iconColor }}
+                  />
                 </div>
 
-                <div className="mt-2 flex items-center justify-between gap-2">
-                  <span className="text-[10px] text-[#8993a5]">
-                    {formatNotificationDate(notification.created_at)}
-                  </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="mb-1">
+                        <span
+                          className="inline-flex max-w-full rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ring-black/5"
+                          style={{
+                            backgroundColor: style.backgroundColor,
+                            color: style.textColor,
+                          }}
+                        >
+                          {getNotificationTitle(notification.type)}
+                        </span>
+                      </p>
+                      <p className="break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
+                        {notification.message}
+                      </p>
+                    </div>
 
-                  <div className="flex items-center gap-1">
                     {!notification.read_at && (
+                      <span
+                        className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[#2769d7]"
+                        title="Unread"
+                      />
+                    )}
+                  </div>
+
+                  <div className="mt-2 flex flex-col gap-1.5 min-[375px]:flex-row min-[375px]:items-center min-[375px]:justify-between">
+                    <span className="text-[10px] text-[#8993a5]">
+                      {formatNotificationDate(notification.created_at)}
+                    </span>
+
+                    <div className="flex items-center gap-1">
+                      {!notification.read_at && (
+                        <button
+                          type="button"
+                          title="Mark as read"
+                          aria-label="Mark as read"
+                          disabled={processingId === notification.id}
+                          onClick={() => markAsRead(notification.id)}
+                          className="flex h-9 w-9 items-center justify-center rounded-md text-[#2769d7] hover:bg-[#edf4ff] disabled:opacity-50"
+                        >
+                          <Check className="h-4 w-4" />
+                        </button>
+                      )}
+
                       <button
                         type="button"
-                        title="Mark as read"
-                        aria-label="Mark as read"
+                        title="Delete notification"
+                        aria-label="Delete notification"
                         disabled={processingId === notification.id}
-                        onClick={() => markAsRead(notification.id)}
-                        className="rounded p-1 text-[#2769d7] hover:bg-[#edf4ff] disabled:opacity-50"
+                        onClick={() => deleteNotification(notification.id)}
+                        className="flex h-9 w-9 items-center justify-center rounded-md text-[#8993a5] hover:bg-red-50 hover:text-red-500 disabled:opacity-50"
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
-                    )}
-
-                    <button
-                      type="button"
-                      title="Delete notification"
-                      aria-label="Delete notification"
-                      disabled={processingId === notification.id}
-                      onClick={() => deleteNotification(notification.id)}
-                      className="rounded p-1 text-[#8993a5] hover:bg-red-50 hover:text-red-500 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
       {/* Footer */}
       {!loading && notifications.length > 0 && (
-        <div className="border-t border-[#edf0f5] px-4 py-2.5">
-          <p className="text-center text-[10px] text-[#8993a5]">
-            Showing your recent notifications
+        <div className="flex shrink-0 items-center justify-between gap-1 border-t border-[#edf0f5] px-3 py-2 sm:px-4">
+          <button
+            type="button"
+            onClick={() => setPage((current) => Math.max(1, current - 1))}
+            disabled={loading || page <= 1}
+            className="min-h-10 min-w-20 rounded-md px-2 text-[10px] font-semibold text-[#526078] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Previous
+          </button>
+
+          <p className="min-w-[72px] text-center text-[10px] text-[#8993a5]" aria-live="polite">
+            Page {page} of {totalPages}
           </p>
+
+          <button
+            type="button"
+            onClick={() =>
+              setPage((current) => Math.min(totalPages, current + 1))
+            }
+            disabled={loading || page >= totalPages}
+            className="min-h-10 min-w-20 rounded-md px-2 text-[10px] font-semibold text-[#526078] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Next
+          </button>
         </div>
       )}
     </div>

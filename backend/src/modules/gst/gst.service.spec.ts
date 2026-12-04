@@ -5,6 +5,7 @@ import { ItcStatus } from './entities/itc-status.enum';
 describe('GstService ITC classification reporting', () => {
   it('includes only explicitly eligible bills in eligible ITC', async () => {
     const query = {
+      leftJoinAndSelect: () => query,
       where: () => query,
       andWhere: () => query,
       getMany: async () => [

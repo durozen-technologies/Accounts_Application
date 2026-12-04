@@ -1,26 +1,190 @@
-import { Controller, Get, Post, Param, Body, UseGuards } from '@nestjs/common';
+﻿
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+
 import { VendorBillsService } from './vendor-bills.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { CreateVendorBillDto } from './dto/create-vendor-bill.dto';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
-import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { CurrentUser } from '../../shared/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('vendor-bills')
 export class VendorBillsController {
-  constructor(private readonly billsService: VendorBillsService) {}
+  constructor(
+    private readonly vendorBillsService: VendorBillsService,
+    private readonly notificationsService: NotificationsService,
+  ) {}
 
-  @Get()
-  findAll() {
-    return this.billsService.findAll();
-  }
-
+  // CREATE VENDOR BILL
   @Post()
-  createBill(@Body() dto: any, @CurrentUser() user: any) {
-    return this.billsService.createBill(dto, user.id);
+  async create(
+    @Body() createVendorBillDto: CreateVendorBillDto,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.create(
+      createVendorBillDto,
+      user.id,
+      user.role,
+    );
+
+    if (data.status === 'POSTED') {
+      await this.notificationsService.notifyOtherRoleSafely(
+        user.id,
+        {
+          type: 'VENDOR_BILL_POSTED',
+          deduplicate: true,
+          message: `Vendor Bill ${data.id} has been posted successfully.`,
+        },
+      );
+    }
+
+    return {
+      success: true,
+      message:
+        data.status === 'POSTED'
+          ? 'Vendor bill posted successfully'
+          : 'Vendor bill saved as draft',
+      data,
+    };
   }
 
+  // GET ALL VENDOR BILLS
+  @Get()
+  async findAll(@Query() query: any) {
+    const data = await this.vendorBillsService.findAll(query);
+
+    return {
+      success: true,
+      data,
+    };
+  }
+
+  @Get('summary')
+  async getSummary() {
+    const data = await this.vendorBillsService.getSummary();
+    return {
+      success: true,
+      message: 'Vendor bill summary retrieved successfully',
+      data,
+    };
+  }
+
+  // GET SINGLE VENDOR BILL
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.billsService.findById(id);
+  async findOne(
+    @Param('id') id: string,
+  ) {
+    const data = await this.vendorBillsService.findOne(id);
+
+    return {
+      success: true,
+      data,
+    };
+  }
+
+  // UPDATE DRAFT VENDOR BILL
+  @Patch(':id')
+  async updateDraft(
+    @Param('id') id: string,
+    @Body() dto: Partial<CreateVendorBillDto>,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.updateDraft(
+      id,
+      dto,
+      user.id,
+    );
+
+    return {
+      success: true,
+      message: 'Draft vendor bill updated successfully',
+      data,
+    };
+  }
+
+  // DELETE DRAFT VENDOR BILL
+  @Delete(':id')
+  async deleteDraft(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.deleteDraft(
+      id,
+      user.id,
+    );
+
+    return {
+      success: true,
+      message: 'Draft vendor bill deleted successfully',
+      data,
+    };
+  }
+
+  // POST VENDOR BILL TO ACCOUNTING
+  @Post(':id/post')
+  async postBill(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.postBill(
+      id,
+      user.id,
+    );
+
+    await this.notificationsService.notifyOtherRoleSafely(
+      user.id,
+      {
+        type: 'VENDOR_BILL_POSTED',
+        deduplicate: true,
+        message: `Vendor Bill ${data.id} has been posted successfully.`,
+      },
+    );
+
+    return {
+      success: true,
+      message: 'Vendor bill posted to accounting ledger successfully',
+      data,
+    };
+  }
+
+  // CANCEL VENDOR BILL
+  @Post(':id/cancel')
+  async cancelBill(
+    @Param('id') id: string,
+    @Body('reason') reason: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.vendorBillsService.cancelBill(
+      id,
+      reason || '',
+      user.id,
+    );
+
+    await this.notificationsService.notifyOtherRoleSafely(
+      user.id,
+      {
+        type: 'VENDOR_BILL_CANCELLED',
+        deduplicate: true,
+        message: `Vendor Bill ${data.id} has been cancelled.`,
+      },
+    );
+
+    return {
+      success: true,
+      message: 'Vendor bill cancelled successfully',
+      data,
+    };
   }
 }

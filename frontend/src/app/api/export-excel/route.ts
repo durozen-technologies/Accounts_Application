@@ -1,4 +1,4 @@
-﻿/**
+/**
  * POST /api/export-excel
  * Server-side route: accepts JSON report data and streams back a .xlsx file.
  * ExcelJS runs here (Node.js environment) — no browser polyfill required.

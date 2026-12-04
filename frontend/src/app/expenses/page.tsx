@@ -1,4 +1,3 @@
-﻿
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -191,6 +190,10 @@ export default function ExpensesPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
 
+  // Pagination state
+  const [currentPage, setCurrentPage] = useState(1);
+  const [itemsPerPage, setItemsPerPage] = useState(10);
+
   const setField = <K extends keyof ExpenseForm>(
     key: K,
     value: ExpenseForm[K],
@@ -244,6 +247,8 @@ export default function ExpensesPage() {
           (account) => account.account_type === 'ASSET' && account.is_active,
         ),
       );
+
+      setCurrentPage(1);
     } catch (err: unknown) {
       setError(getErrorMessage(err, 'Failed to load expense data'));
     } finally {
@@ -583,6 +588,19 @@ export default function ExpensesPage() {
     return matchesSearch && matchesStatus;
   });
 
+  // Pagination calculations
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredExpenses.length / itemsPerPage),
+  );
+
+  const startIndex = (currentPage - 1) * itemsPerPage;
+
+  const paginatedExpenses = filteredExpenses.slice(
+    startIndex,
+    startIndex + itemsPerPage,
+  );
+
   const draftCount = expenses.filter(
     (expense) => expense.status === 'DRAFT',
   ).length;
@@ -655,7 +673,24 @@ export default function ExpensesPage() {
               </p>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {/* Rows per page selector */}
+              <div className="flex items-center gap-2 text-xs text-[#758195]">
+                <span className="whitespace-nowrap">Rows per page:</span>
+                <select
+                  value={itemsPerPage}
+                  onChange={(event) => {
+                    setItemsPerPage(Number(event.target.value));
+                    setCurrentPage(1);
+                  }}
+                  className="rounded-lg border border-[#e8edf3] bg-white px-2 py-2 text-[#17223a] outline-none focus:border-[#173e48]"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                </select>
+              </div>
+
               <button
                 type="button"
                 onClick={() => {
@@ -683,14 +718,20 @@ export default function ExpensesPage() {
             <input
               type="search"
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setCurrentPage(1);
+              }}
               placeholder="Search expense number, description, category..."
               className="min-w-0 flex-1 rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-sm outline-none focus:border-[#173e48]"
             />
 
             <select
               value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value)}
+              onChange={(event) => {
+                setStatusFilter(event.target.value);
+                setCurrentPage(1);
+              }}
               className="rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-sm outline-none focus:border-[#173e48]"
             >
               <option value="ALL">All Statuses</option>
@@ -746,7 +787,7 @@ export default function ExpensesPage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredExpenses.map((expense) => (
+                    paginatedExpenses.map((expense) => (
                       <tr
                         key={expense.id}
                         className="transition-colors hover:bg-[#edf6f4]/40"
@@ -858,6 +899,45 @@ export default function ExpensesPage() {
                 </tbody>
               </table>
             </div>
+
+            {/* Pagination controls */}
+            {!loading && filteredExpenses.length > 0 && (
+              <div className="flex items-center justify-between gap-3 border-t border-[#e8edf3] px-4 py-3 text-xs">
+                <span className="text-[#758195]">
+                  Showing {startIndex + 1}–
+                  {Math.min(startIndex + itemsPerPage, filteredExpenses.length)} of{' '}
+                  {filteredExpenses.length}
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={currentPage === 1}
+                    onClick={() =>
+                      setCurrentPage((page) => Math.max(1, page - 1))
+                    }
+                    className="rounded-lg border border-[#e8edf3] px-3 py-1.5 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+
+                  <span className="whitespace-nowrap text-[#17223a]">
+                    Page {currentPage} of {totalPages}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={currentPage >= totalPages}
+                    onClick={() =>
+                      setCurrentPage((page) => Math.min(totalPages, page + 1))
+                    }
+                    className="rounded-lg border border-[#e8edf3] px-3 py-1.5 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {showModal && (

@@ -25,18 +25,29 @@ interface AuthState {
   setUser: (user: User | null) => void;
 }
 
-let authCheckRequest: Promise<boolean> | null = null;
+// Prevent duplicate /auth/me requests.
+let authCheckPromise: Promise<boolean> | null = null;
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   isLoading: true,
   isChecked: false,
 
-  setUser: (user) => set({ user }),
+  // Set authenticated user.
+  setUser: (user) => {
+    set({
+      user,
+      isLoading: false,
+      isChecked: true,
+    });
+  },
 
-  // Login
+  // Login.
   login: async (email, password) => {
-    set({ isLoading: true });
+    set({
+      isLoading: true,
+      isChecked: false,
+    });
 
     try {
       const res = await api.post('/auth/login', {
@@ -44,7 +55,13 @@ export const useAuthStore = create<AuthState>((set) => ({
         password,
       });
 
-      const user: User = res.data.data.user;
+      const user: User | undefined = res.data?.data?.user;
+
+      if (!user || !user.id || !user.role) {
+        throw new Error('Invalid login response from server.');
+      }
+
+      authCheckPromise = null;
 
       set({
         user,
@@ -67,6 +84,8 @@ export const useAuthStore = create<AuthState>((set) => ({
           error.response?.data?.error?.message ||
           error.response?.data?.message ||
           message;
+      } else if (error instanceof Error) {
+        message = error.message;
       }
 
       return {
@@ -76,13 +95,22 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  // Logout
+  // Logout.
   logout: async () => {
     try {
       await api.post('/auth/logout');
-    } catch (error) {
-      console.error('Logout API error:', error);
+    } catch (error: unknown) {
+      if (
+        !(
+          axios.isAxiosError(error) &&
+          error.response?.status === 401
+        )
+      ) {
+        console.error('Logout API error:', error);
+      }
     } finally {
+      authCheckPromise = null;
+
       set({
         user: null,
         isLoading: false,
@@ -91,28 +119,73 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  // Verify existing session
-  checkAuth: async () => {
-    if (authCheckRequest) return authCheckRequest;
+  // Check current authentication.
+  checkAuth: async (): Promise<boolean> => {
+    // Already checked.
+    if (get().isChecked) {
+      return Boolean(get().user);
+    }
 
-    authCheckRequest = (async () => {
-      set({ isLoading: true });
+    // Reuse existing request.
+    if (authCheckPromise) {
+      return authCheckPromise;
+    }
+
+    authCheckPromise = (async () => {
+      set({
+        isLoading: true,
+      });
+
       try {
-        const res = await api.get('/auth/me');
-        const user: User = res.data.data.user;
-        set({ user, isLoading: false, isChecked: true });
-        return true;
-      } catch (error) {
-        if (!axios.isAxiosError(error) || error.response?.status !== 401) {
-          console.error('Authentication check failed:', error);
+        const res = await api.get('/auth/me', {
+          headers: {
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+          },
+        });
+
+        const user: User | undefined = res.data?.data?.user;
+
+        if (!user || !user.id || !user.role) {
+          throw new Error(
+            'Invalid authentication response from server.',
+          );
         }
-        set({ user: null, isLoading: false, isChecked: true });
+
+        set({
+          user,
+          isLoading: false,
+          isChecked: true,
+        });
+
+        return true;
+      } catch (error: unknown) {
+        // 401 is expected when a user is not logged in.
+        if (
+          axios.isAxiosError(error) &&
+          error.response?.status === 401
+        ) {
+          set({
+            user: null,
+            isLoading: false,
+            isChecked: true,
+          });
+        } else {
+          console.error('Authentication check failed:', error);
+
+          set({
+            user: null,
+            isLoading: false,
+            isChecked: true,
+          });
+        }
+
         return false;
       } finally {
-        authCheckRequest = null;
+        authCheckPromise = null;
       }
     })();
 
-    return authCheckRequest;
+    return authCheckPromise;
   },
 }));

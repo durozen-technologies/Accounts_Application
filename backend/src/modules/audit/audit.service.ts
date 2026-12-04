@@ -1,6 +1,11 @@
 
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+} from '@nestjs/common';
+
 import { InjectRepository } from '@nestjs/typeorm';
+
 import {
   Repository,
   SelectQueryBuilder,
@@ -19,9 +24,81 @@ export interface CreateAuditLogInput {
   ip_address?: string | null;
 }
 
+export type AuditModule =
+  | 'customers'
+  | 'vendors'
+  | 'expenses'
+  | 'invoices'
+  | 'employees'
+  | 'payroll'
+  | 'reports'
+  | 'accounting'
+  | 'journals'
+  | 'chart_of_accounts'
+  | 'general_ledger'
+  | 'all';
+
+export const AUDIT_MODULE_ENTITY_TYPES: Record<
+  AuditModule,
+  string[]
+> = {
+  customers: [
+    'CUSTOMER',
+    'CUSTOMER_RECEIPT',
+    'RECEIPT',
+  ],
+
+  vendors: [
+    'VENDOR',
+    'VENDOR_PAYMENT',
+    'VENDOR_PAYMENT_ALLOCATION',
+    'PAYABLE',
+  ],
+
+  expenses: [
+    'EXPENSE',
+    'EXPENSE_PAYMENT',
+  ],
+
+  invoices: [
+    'INVOICE',
+    'SALES_INVOICE',
+  ],
+
+  employees: [
+    'EMPLOYEE',
+  ],
+
+  payroll: [
+    'PAYROLL',
+    'PAYROLL_RUN',
+    'PAYROLL_ITEM',
+    'MONTHLY_PAYROLL',
+    'SALARY_PAYMENT',
+  ],
+
+  reports: [
+    'FINANCIAL_REPORT',
+  ],
+
+  accounting: [
+    'CHART_OF_ACCOUNT',
+    'JOURNAL_ENTRY',
+    'REVERSAL_PERMISSION',
+    'GENERAL_LEDGER',
+  ],
+
+  journals: ['JOURNAL_ENTRY', 'REVERSAL_PERMISSION'],
+  chart_of_accounts: ['CHART_OF_ACCOUNT'],
+  general_ledger: ['GENERAL_LEDGER'],
+
+  all: [],
+};
+
 export interface AuditFilterOptions {
   action?: string;
   entityType?: string;
+  module: AuditModule;
   userId?: string;
   startDate?: Date;
   endDateExclusive?: Date;
@@ -36,8 +113,6 @@ export class AuditService {
     private readonly auditRepository: Repository<AuditLog>,
   ) {}
 
-  // Exact sensitive field names after normalization.
-  // This prevents password_reset from being redacted.
   private readonly sensitiveKeys = new Set([
     'password',
     'passwordhash',
@@ -46,6 +121,7 @@ export class AuditService {
     'oldpassword',
     'confirmpassword',
     'userpassword',
+
     'accesstoken',
     'refreshtoken',
     'token',
@@ -58,9 +134,50 @@ export class AuditService {
     'recoverycode',
     'recoverycodehash',
     'apikey',
+
+    'pan',
+    'uan',
+    'esi',
+    'esinumber',
+
+    'bankname',
+    'bankaccountnumber',
+    'accountnumber',
+    'bankifsc',
+    'ifsc',
+
+    'basicsalary',
+    'hra',
+    'allowances',
+
+    'grosssalary',
+    'netsalary',
+    'netpay',
+    'grosspay',
+    'deductions',
+    'tax',
+    'tds',
+    'providentfund',
+    'pf',
+    'professionaltax',
+    'bonus',
+    'incentive',
+    'overtime',
+
+    'amount',
+    'balance',
+    'totalincome',
+    'totalexpense',
+    'netprofit',
+    'totalassets',
+    'totalliabilities',
+    'totalequity',
+    'currentyearearnings',
+    'financialdata',
+    'reportdata',
+    'accountbalances',
   ]);
 
-  // Remove sensitive information recursively.
   private sanitizeValues(value: any): any {
     if (value === null || value === undefined) {
       return value;
@@ -84,10 +201,7 @@ export class AuditService {
           .replace(/[^a-zA-Z0-9]/g, '')
           .toLowerCase();
 
-        const isSensitive =
-          this.sensitiveKeys.has(normalizedKey);
-
-        sanitized[key] = isSensitive
+        sanitized[key] = this.sensitiveKeys.has(normalizedKey)
           ? '[REDACTED]'
           : this.sanitizeValues(item);
       }
@@ -98,7 +212,6 @@ export class AuditService {
     return value;
   }
 
-  // Create an audit record.
   async log(
     data: CreateAuditLogInput,
     transactionManager?: EntityManager,
@@ -112,13 +225,20 @@ export class AuditService {
       new_values: this.sanitizeValues(data.new_values),
     };
 
-    const repository = transactionManager?.getRepository(AuditLog) ?? this.auditRepository;
-    const entry = repository.create(sanitizedData);
+    if (transactionManager) {
+      if (typeof transactionManager.getRepository === 'function') {
+        const repo = transactionManager.getRepository(AuditLog);
+        const entry = repo.create(sanitizedData);
+        return repo.save(entry);
+      }
+      const entry = transactionManager.create(AuditLog, sanitizedData);
+      return transactionManager.save(AuditLog, entry);
+    }
 
-    return repository.save(entry);
+    const entry = this.auditRepository.create(sanitizedData);
+    return this.auditRepository.save(entry);
   }
 
-  // Return only safe user information.
   private createSafeQuery(): SelectQueryBuilder<AuditLog> {
     return this.auditRepository
       .createQueryBuilder('audit')
@@ -131,13 +251,11 @@ export class AuditService {
       ]);
   }
 
-  // Retrieve audit logs with filters and pagination.
-  async findAll(
-    filters: AuditFilterOptions,
-  ) {
+  async findAll(filters: AuditFilterOptions) {
     const {
       action,
       entityType,
+      module,
       userId,
       startDate,
       endDateExclusive,
@@ -153,6 +271,34 @@ export class AuditService {
     );
 
     const query = this.createSafeQuery();
+
+    if (module !== 'all') {
+      const moduleEntityTypes =
+        AUDIT_MODULE_ENTITY_TYPES[module];
+
+      if (
+        !moduleEntityTypes ||
+        moduleEntityTypes.length === 0
+      ) {
+        throw new BadRequestException(
+          'Invalid audit module configuration',
+        );
+      }
+
+      query.andWhere(
+        'audit.entity_type IN (:...moduleEntityTypes)',
+        { moduleEntityTypes },
+      );
+
+      if (
+        entityType &&
+        !moduleEntityTypes.includes(entityType)
+      ) {
+        throw new BadRequestException(
+          'Entity type does not belong to the selected audit module',
+        );
+      }
+    }
 
     if (action) {
       query.andWhere(
@@ -206,12 +352,12 @@ export class AuditService {
     };
   }
 
-  // Retrieve audit history for a specific entity.
   async findByEntity(
     entityType: string,
     entityId: string,
+    userId?: string,
   ): Promise<AuditLog[]> {
-    return this.createSafeQuery()
+    const query = this.createSafeQuery()
       .where(
         'audit.entity_type = :entityType',
         { entityType },
@@ -219,7 +365,16 @@ export class AuditService {
       .andWhere(
         'audit.entity_id = :entityId',
         { entityId },
-      )
+      );
+
+    if (userId) {
+      query.andWhere(
+        'audit.user_id = :userId',
+        { userId },
+      );
+    }
+
+    return query
       .orderBy('audit.created_at', 'ASC')
       .take(500)
       .getMany();

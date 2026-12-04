@@ -44,14 +44,55 @@ export const INDIAN_STATES: IndianState[] = [
   { code: '99', name: 'Centre Jurisdiction' },
 ];
 
+export function validateGSTINFormat(gstin: string): { valid: boolean; error?: string } {
+  const cleanGstin = gstin.trim().toUpperCase();
+  if (cleanGstin.length !== 15) {
+    return {
+      valid: false,
+      error: `GSTIN must be exactly 15 characters (currently entered ${cleanGstin.length} characters).`,
+    };
+  }
+
+  if (!INDIAN_STATES.some((state) => state.code === cleanGstin.slice(0, 2))) {
+    return {
+      valid: false,
+      error: `GSTIN state code "${cleanGstin.slice(0, 2)}" is not valid.`,
+    };
+  }
+
+  if (!/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanGstin)) {
+    return {
+      valid: false,
+      error: 'GSTIN format is invalid. Expected state code, PAN, entity, Z and checksum characters.',
+    };
+  }
+
+  const checksumAlphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  let checksumTotal = 0;
+  let factor = 2;
+  for (let index = cleanGstin.length - 2; index >= 0; index--) {
+    const characterValue = checksumAlphabet.indexOf(cleanGstin[index]);
+    const product = characterValue * factor;
+    checksumTotal += Math.floor(product / checksumAlphabet.length) + (product % checksumAlphabet.length);
+    factor = factor === 2 ? 1 : 2;
+  }
+  const expectedCheckCharacter =
+    checksumAlphabet[(checksumAlphabet.length - (checksumTotal % checksumAlphabet.length)) % checksumAlphabet.length];
+  if (cleanGstin[14] !== expectedCheckCharacter) {
+    return { valid: false, error: 'GSTIN checksum is invalid.' };
+  }
+
+  return { valid: true };
+}
+
 /**
- * Validates State, State Code, and their alignment with GSTIN prefix.
+ * Validates the selected Indian state and its two-digit GST code.
+ * Loose matching ignores spaces, hyphens, and case (e.g. "tamilnadu" matches "Tamil Nadu").
  */
 export function validateStateAndCode(
   state: string,
   stateCode: string,
-  gstin?: string,
-): { valid: boolean; error?: string } {
+): { valid: boolean; error?: string; canonicalName?: string; code?: string } {
   if (!state || !state.trim()) {
     return { valid: false, error: 'State is mandatory for GST treatment.' };
   }
@@ -60,8 +101,8 @@ export function validateStateAndCode(
     return { valid: false, error: 'State Code is mandatory for GST treatment.' };
   }
 
-  const cleanCode = stateCode.trim();
-  const cleanState = state.trim().toLowerCase();
+  const cleanCode = stateCode.trim().padStart(2, '0');
+  const cleanState = state.trim().toLowerCase().replace(/[\s\-_]+/g, '');
 
   const matchedByCode = INDIAN_STATES.find((s) => s.code === cleanCode);
   if (!matchedByCode) {
@@ -71,10 +112,12 @@ export function validateStateAndCode(
     };
   }
 
-  // Check state name compatibility (loose substring or direct match)
-  const normalizedStateName = matchedByCode.name.toLowerCase();
+  // Check state name compatibility (ignoring spaces, hyphens and case)
+  const normalizedStateName = matchedByCode.name.toLowerCase().replace(/[\s\-_]+/g, '');
   const isStateMatch =
-    normalizedStateName.includes(cleanState) || cleanState.includes(normalizedStateName);
+    normalizedStateName.includes(cleanState) ||
+    cleanState.includes(normalizedStateName) ||
+    matchedByCode.name.toLowerCase().includes(state.trim().toLowerCase());
 
   if (!isStateMatch) {
     return {
@@ -83,16 +126,5 @@ export function validateStateAndCode(
     };
   }
 
-  // If GSTIN is supplied, the first 2 characters must match the state code
-  if (gstin && gstin.trim()) {
-    const gstinPrefix = gstin.trim().slice(0, 2).toUpperCase();
-    if (gstinPrefix !== cleanCode) {
-      return {
-        valid: false,
-        error: `GSTIN state prefix "${gstinPrefix}" does not match State Code "${cleanCode}".`,
-      };
-    }
-  }
-
-  return { valid: true };
+  return { valid: true, canonicalName: matchedByCode.name, code: matchedByCode.code };
 }

@@ -1,3 +1,4 @@
+
 import { Entity, Column, ManyToOne, OneToMany, JoinColumn } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
@@ -31,6 +32,9 @@ export class VendorPayment extends BaseEntity {
 
   @Column({ nullable: true })
   reference_number: string;
+
+  @Column({ type: 'varchar', length: 150, nullable: true, unique: true })
+  idempotency_key: string | null;
 
   @Column({ type: 'text', nullable: true })
   remarks: string;

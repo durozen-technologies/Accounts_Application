@@ -1,4 +1,4 @@
-﻿/**
+/**
  * exportExcel.ts – client-side helper.
  * POSTs report data to the /api/export-excel route (which runs ExcelJS on
  * the server) and triggers a browser download of the returned .xlsx file.

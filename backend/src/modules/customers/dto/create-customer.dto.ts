@@ -9,7 +9,7 @@ import {
   MaxLength,
   Length,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
 
 export class CreateCustomerDto {
@@ -44,10 +44,11 @@ export class CreateCustomerDto {
   email?: string;
 
   @IsOptional()
+  @IsString()
+  @Transform(({ value }) => (value === '' ? undefined : value))
   @Length(15, 15, { message: 'GSTIN must be exactly 15 characters.' })
-  @Matches(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/, {
-    message:
-      'Invalid Indian GSTIN format. Expected 15 characters (e.g., 33AABCD1234E1Z5).',
+  @Matches(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/i, {
+    message: 'GSTIN format is invalid.',
   })
   gstin?: string;
 

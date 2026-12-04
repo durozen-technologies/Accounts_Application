@@ -1,4 +1,4 @@
-﻿
+
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -15,6 +15,10 @@ import {
   BookOpen,
   RefreshCw,
   Search,
+  User,
+  CheckCircle,
+  FileText,
+  Wallet,
 } from 'lucide-react';
 
 interface Vendor {
@@ -34,6 +38,13 @@ interface Vendor {
   bank_account_number?: string;
   bank_ifsc?: string;
   status?: string;
+}
+
+interface VendorSummary {
+  total_vendors: number;
+  active_vendors: number;
+  inactive_vendors: number;
+  total_outstanding: number;
 }
 
 interface VendorForm {
@@ -132,6 +143,18 @@ export default function VendorsPage() {
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState('');
   const [search, setSearch] = useState('');
+
+  // Vendor summary
+  const [summary, setSummary] = useState<VendorSummary>({
+    total_vendors: 0,
+    active_vendors: 0,
+    inactive_vendors: 0,
+    total_outstanding: 0,
+  });
+
+  const [summaryLoading, setSummaryLoading] = useState(true);
+
+  // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -164,9 +187,37 @@ export default function VendorsPage() {
     }
   }, []);
 
+  // Load vendor summary from backend
+  const loadSummary = useCallback(async () => {
+    try {
+      setSummaryLoading(true);
+
+      const res = await api.get('/vendors/summary');
+      const data = res.data?.data?.data ?? res.data?.data ?? {};
+
+      setSummary({
+        total_vendors: Number(data.total_vendors || 0),
+        active_vendors: Number(data.active_vendors || 0),
+        inactive_vendors: Number(data.inactive_vendors || 0),
+        total_outstanding: Number(data.total_outstanding || 0),
+      });
+    } catch (err) {
+      console.error('Unable to load vendor summary:', err);
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    void Promise.resolve().then(() => loadVendors());
-  }, [loadVendors]);
+    void Promise.resolve().then(() => {
+      loadVendors();
+      loadSummary();
+    });
+  }, [loadVendors, loadSummary]);
+
+  const refreshVendorData = async () => {
+    await Promise.all([loadVendors(), loadSummary()]);
+  };
 
   const updateField = (field: keyof VendorForm, value: string) => {
     setForm((previous) => ({
@@ -246,7 +297,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // Pincode validation
     const pincode = form.pincode.trim();
 
     if (pincode && !/^[1-9][0-9]{5}$/.test(pincode)) {
@@ -254,7 +304,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // GSTIN validation
     const gstin = form.gstin.trim().toUpperCase();
 
     if (
@@ -265,7 +314,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // Email validation
     if (
       form.email.trim() &&
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())
@@ -274,7 +322,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // Bank details validation
     const bankName = form.bank_name.trim();
     const accountNumber = form.bank_account_number.trim();
     const ifsc = form.bank_ifsc.trim().toUpperCase();
@@ -293,7 +340,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // Account number: 9 to 18 digits
     if (
       accountNumber &&
       !/^[0-9]{9,18}$/.test(accountNumber)
@@ -304,7 +350,6 @@ export default function VendorsPage() {
       return;
     }
 
-    // IFSC: 4 letters + 0 + 6 alphanumeric characters
     if (
       ifsc &&
       !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)
@@ -339,7 +384,7 @@ export default function VendorsPage() {
       }
 
       closeFormModal();
-      await loadVendors();
+      await refreshVendorData();
     } catch (err: unknown) {
       setFormError(
         getErrorMessage(
@@ -365,7 +410,7 @@ export default function VendorsPage() {
 
     try {
       await api.delete(`/vendors/${vendor.id}`);
-      await loadVendors();
+      await refreshVendorData();
     } catch (err: unknown) {
       window.alert(
         getErrorMessage(
@@ -415,16 +460,27 @@ export default function VendorsPage() {
     );
   });
 
-  const totalPages = Math.max(1, Math.ceil(filteredVendors.length / pageSize));
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredVendors.length / pageSize),
+  );
+
   const safeCurrentPage = Math.min(currentPage, totalPages);
+
   const paginatedVendors = filteredVendors.slice(
     (safeCurrentPage - 1) * pageSize,
     safeCurrentPage * pageSize,
   );
-  const startRow = filteredVendors.length === 0
-    ? 0
-    : (safeCurrentPage - 1) * pageSize + 1;
-  const endRow = Math.min(safeCurrentPage * pageSize, filteredVendors.length);
+
+  const startRow =
+    filteredVendors.length === 0
+      ? 0
+      : (safeCurrentPage - 1) * pageSize + 1;
+
+  const endRow = Math.min(
+    safeCurrentPage * pageSize,
+    filteredVendors.length,
+  );
 
   const renderInput = (
     label: string,
@@ -476,7 +532,7 @@ export default function VendorsPage() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <h2 className="text-base font-bold text-[#17223a]">
-                Vendors ({filteredVendors.length})
+                Vendors
               </h2>
               <p className="text-xs text-[#8993a5] mt-1">
                 Manage your supplier directory
@@ -484,11 +540,29 @@ export default function VendorsPage() {
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setCurrentPage(1);
+                }}
+                className="px-3 py-2.5 rounded-lg border border-[#e1e7ee] bg-white text-xs outline-none focus:ring-2 focus:ring-[#2769d7]"
+                aria-label="Vendors per page"
+              >
+                <option value={10}>10 per page</option>
+                <option value={25}>25 per page</option>
+                <option value={50}>50 per page</option>
+                <option value={100}>100 per page</option>
+              </select>
+
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#8993a5]" />
                 <input
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setCurrentPage(1);
+                  }}
                   placeholder="Search vendors..."
                   className="w-full sm:w-56 pl-9 pr-3 py-2.5 rounded-lg border border-[#e1e7ee] bg-white text-xs outline-none focus:ring-2 focus:ring-[#2769d7]"
                 />
@@ -504,13 +578,82 @@ export default function VendorsPage() {
             </div>
           </div>
 
+          {/* VENDOR SUMMARY CARDS */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#8993a5]">
+                    Total Vendors
+                  </p>
+                  <p className="text-2xl font-bold text-[#17223a] mt-2">
+                    {summaryLoading ? '...' : summary.total_vendors}
+                  </p>
+                </div>
+                <div className="h-11 w-11 rounded-xl bg-blue-50 flex items-center justify-center">
+                  <User className="h-5 w-5 text-blue-600" />
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#8993a5]">
+                    Active Vendors
+                  </p>
+                  <p className="text-2xl font-bold text-[#1b9e76] mt-2">
+                    {summaryLoading ? '...' : summary.active_vendors}
+                  </p>
+                </div>
+                <div className="h-11 w-11 rounded-xl bg-green-50 flex items-center justify-center">
+                  <CheckCircle className="h-5 w-5 text-green-600" />
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#8993a5]">
+                    Inactive Vendors
+                  </p>
+                  <p className="text-2xl font-bold text-red-600 mt-2">
+                    {summaryLoading ? '...' : summary.inactive_vendors}
+                  </p>
+                </div>
+                <div className="h-11 w-11 rounded-xl bg-red-50 flex items-center justify-center">
+                  <FileText className="h-5 w-5 text-red-600" />
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#8993a5]">
+                    Total Outstanding
+                  </p>
+                  <p className="text-xl font-bold text-[#d97706] mt-2">
+                    {summaryLoading
+                      ? '...'
+                      : formatMoney(summary.total_outstanding)}
+                  </p>
+                </div>
+                <div className="h-11 w-11 rounded-xl bg-amber-50 flex items-center justify-center">
+                  <Wallet className="h-5 w-5 text-amber-600" />
+                </div>
+              </div>
+            </div>
+          </div>
+
           {listError && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-red-50 border border-red-200 rounded-lg p-4 text-sm text-red-700">
               <p>{listError}</p>
               <button
                 onClick={() => {
                   setLoading(true);
-                  void loadVendors();
+                  void refreshVendorData();
                 }}
                 className="font-bold underline"
               >
@@ -667,40 +810,36 @@ export default function VendorsPage() {
             </div>
           </div>
 
-          {!loading && filteredVendors.length > 0 && (
-            <div className="mt-3 flex flex-col gap-3 rounded-xl border border-[#e8edf3] bg-white px-4 py-3 text-xs text-[#8993a5] sm:flex-row sm:items-center sm:justify-between">
-              <span>
-                Showing {startRow}-{endRow} of {filteredVendors.length} vendors
-              </span>
+          {/* Pagination footer */}
+          {!loading && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white rounded-xl border border-[#e8edf3] px-4 py-3">
+              <p className="text-xs text-[#8993a5]">
+                Showing {startRow}–{endRow} of {filteredVendors.length} vendors
+              </p>
+
               <div className="flex items-center gap-2">
-                <label htmlFor="vendor-page-size">Rows</label>
-                <select
-                  id="vendor-page-size"
-                  value={pageSize}
-                  onChange={(event) => {
-                    setPageSize(Number(event.target.value));
-                    setCurrentPage(1);
-                  }}
-                  className="rounded border border-[#d5e0dd] bg-white px-2 py-1 text-xs text-[#17223a]"
-                >
-                  {[10, 25, 50].map((size) => (
-                    <option key={size} value={size}>{size}</option>
-                  ))}
-                </select>
                 <button
                   type="button"
-                  onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
+                  onClick={() =>
+                    setCurrentPage((page) => Math.max(1, page - 1))
+                  }
                   disabled={safeCurrentPage === 1}
-                  className="rounded border border-[#d5e0dd] px-2 py-1 disabled:opacity-40"
+                  className="px-3 py-2 rounded-lg border border-[#e1e7ee] text-xs font-semibold text-[#17223a] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Previous
                 </button>
-                <span>Page {safeCurrentPage} of {totalPages}</span>
+
+                <span className="text-xs text-[#758195]">
+                  Page {safeCurrentPage} of {totalPages}
+                </span>
+
                 <button
                   type="button"
-                  onClick={() => setCurrentPage((page) => Math.min(totalPages, page + 1))}
+                  onClick={() =>
+                    setCurrentPage((page) => Math.min(totalPages, page + 1))
+                  }
                   disabled={safeCurrentPage === totalPages}
-                  className="rounded border border-[#d5e0dd] px-2 py-1 disabled:opacity-40"
+                  className="px-3 py-2 rounded-lg border border-[#e1e7ee] text-xs font-semibold text-[#17223a] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Next
                 </button>

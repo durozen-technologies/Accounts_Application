@@ -49,13 +49,22 @@ export class AttachmentsController {
     );
   }
 
-  @Get('download/:id')
-  async download(@Param('id') id: string) {
-    const { attachment, buffer } = await this.attachmentsService.getFile(id);
+  @Get('file/:attachmentId')
+  async download(
+    @Param('attachmentId') attachmentId: string,
+  ): Promise<StreamableFile> {
+    const { attachment, buffer } =
+      await this.attachmentsService.getFile(attachmentId);
+
     return new StreamableFile(buffer, {
       type: attachment.mime_type,
-      disposition: `attachment; filename="${attachment.file_name}"`,
+      disposition: `attachment; filename="${encodeURIComponent(attachment.file_name)}"`,
     });
+  }
+
+  @Get('download/:id')
+  async downloadLegacy(@Param('id') id: string): Promise<StreamableFile> {
+    return this.download(id);
   }
 
   @Get(':entityType/:entityId')
@@ -66,11 +75,15 @@ export class AttachmentsController {
     return this.attachmentsService.findForEntity(entityType, entityId);
   }
 
-  @Delete(':id')
-  remove(@Param('id') id: string, @CurrentUser() user: any) {
+  @Delete(':attachmentId')
+  remove(
+    @Param('attachmentId') attachmentId: string,
+    @CurrentUser() user: any,
+  ) {
     if (!user?.id) {
       throw new BadRequestException('Authenticated user is required');
     }
-    return this.attachmentsService.remove(id, user.id);
+
+    return this.attachmentsService.remove(attachmentId, user.id);
   }
 }

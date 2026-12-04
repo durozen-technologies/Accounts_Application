@@ -1,235 +1,1118 @@
+
 import {
-  Injectable,
-  NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
 } from '@nestjs/common';
+
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
-import { VendorBill } from './entities/vendor-bill.entity';
-import { VendorBillItem } from './entities/vendor-bill-item.entity';
-import { Vendor } from '../vendors/entities/vendor.entity';
+import { DataSource, EntityManager, Repository } from 'typeorm';
+
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { AuditService } from '../audit/audit.service';
+
+import { Vendor } from '../vendors/entities/vendor.entity';
+import { CreateVendorBillDto } from './dto/create-vendor-bill.dto';
+import { VendorBillItem } from './entities/vendor-bill-item.entity';
+import { VendorBill } from './entities/vendor-bill.entity';
+
 import { BillStatus } from '../../shared/enums/bill-status.enum';
-import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { Role } from '../../shared/enums/role.enum';
 import { TaxRate } from '../gst/entities/tax-rate.entity';
 import { TaxType } from '../../shared/enums/tax-type.enum';
+
+import { VendorPaymentAllocation } from '../payables/entities/vendor-payment-allocation.entity';
 
 @Injectable()
 export class VendorBillsService {
   constructor(
     @InjectRepository(VendorBill)
     private readonly billRepository: Repository<VendorBill>,
+
     @InjectRepository(VendorBillItem)
     private readonly itemRepository: Repository<VendorBillItem>,
+
     @InjectRepository(Vendor)
     private readonly vendorRepository: Repository<Vendor>,
-    private readonly accountingService: AccountingService,
-    private readonly companyService: CompanyService,
+
+    @InjectRepository(VendorPaymentAllocation)
+    private readonly paymentAllocationRepository: Repository<VendorPaymentAllocation>,
+
     private readonly dataSource: DataSource,
+    private readonly companyService: CompanyService,
+    private readonly auditService: AuditService,
+
+    private readonly accountingService?: AccountingService,
+
     @InjectRepository(TaxRate)
-    private readonly taxRateRepository: Repository<TaxRate>,
+    private readonly taxRateRepository?: Repository<TaxRate>,
   ) {}
 
-  private async effectiveRate(type: TaxType, date: string | Date, hsnSac?: string): Promise<number | null> {
+  private round(value: number) {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  private async effectiveRate(
+    type: TaxType,
+    date: string | Date,
+    hsnSac?: string,
+  ): Promise<number | null> {
+    if (!this.taxRateRepository) return null;
     const when = new Date(date);
-    const rates = await this.taxRateRepository.find({ where: { tax_type: type, is_active: true }, order: { effective_from: 'DESC' } });
-    return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac))?.rate ?? null;
+    const rates = await this.taxRateRepository.find({
+      where: { tax_type: type, is_active: true },
+      order: { effective_from: 'DESC' },
+    });
+    return (
+      rates.find(
+        (rate) =>
+          new Date(rate.effective_from) <= when &&
+          (!rate.effective_to || new Date(rate.effective_to) >= when) &&
+          (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac),
+      )?.rate ?? null
+    );
   }
 
-  async findAll(): Promise<VendorBill[]> {
-    return this.billRepository.find({
-      relations: ['vendor', 'items', 'items.account'],
-      order: { bill_date: 'DESC' },
-    });
+  /**
+   * Creates a safe snapshot for audit history.
+   */
+  private createAuditSnapshot(bill: VendorBill) {
+    return {
+      id: bill.id,
+      bill_number: bill.bill_number,
+      vendor_id: bill.vendor_id,
+      vendor_bill_number: bill.vendor_bill_number,
+      bill_date: bill.bill_date,
+      due_date: bill.due_date,
+      subtotal: bill.subtotal,
+      taxable_amount: bill.taxable_amount,
+      cgst_amount: bill.cgst_amount,
+      sgst_amount: bill.sgst_amount,
+      igst_amount: bill.igst_amount,
+      total_amount: bill.total_amount,
+      amount_paid: bill.amount_paid,
+      balance_due: bill.balance_due,
+      status: bill.status,
+      financial_year_id: bill.financial_year_id,
+      created_by_id: bill.created_by_id,
+      journal_entry_id: bill.journal_entry_id,
+      notes: bill.notes,
+      items: (bill.items || []).map((item) => ({
+        id: item.id,
+        account_id: item.account_id,
+        description: item.description,
+        hsn_sac: item.hsn_sac,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        taxable_value: item.taxable_value,
+        tax_rate: item.tax_rate,
+        cgst_amount: item.cgst_amount,
+        sgst_amount: item.sgst_amount,
+        igst_amount: item.igst_amount,
+        total_amount: item.total_amount,
+        eligible_itc: item.eligible_itc,
+      })),
+    };
   }
 
-  async findById(id: string): Promise<VendorBill> {
-    const bill = await this.billRepository.findOne({
-      where: { id },
-      relations: ['vendor', 'items', 'items.account', 'journal_entry', 'payment_allocations'],
-    });
-    if (!bill) throw new NotFoundException('Vendor bill not found');
+  private async activeFinancialYear() {
+    const fy = await this.companyService.getActiveFinancialYear();
+
+    if (!fy) {
+      throw new BadRequestException('No active financial year found');
+    }
+
+    return fy;
+  }
+
+  /**
+   * Lock only the main vendor bill row.
+   * Load relations separately to avoid PostgreSQL's
+   * FOR UPDATE error on the nullable side of an outer join.
+   */
+  private async findBillForUpdate(
+    manager: EntityManager,
+    id: string,
+    relations: string[] = [],
+  ): Promise<VendorBill | null> {
+    const repository = manager.getRepository(VendorBill);
+
+    const bill = await repository
+      .createQueryBuilder('bill')
+      .setLock('pessimistic_write', undefined, ['bill'])
+      .where('bill.id = :id', { id })
+      .getOne();
+
+    if (!bill) {
+      return null;
+    }
+
+    if (relations.length > 0) {
+      const loadedBill = await repository.findOne({
+        where: { id },
+        relations,
+      });
+
+      return loadedBill;
+    }
+
     return bill;
   }
 
-  async createBill(dto: any, userId: string): Promise<VendorBill> {
-    const activeFy = await this.companyService.getActiveFinancialYear();
-    if (!activeFy) throw new BadRequestException('No active financial year found');
+  private async generateBillNumber(
+    manager: EntityManager,
+    fyId: string,
+    fyName: string,
+  ) {
+    await manager.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      [`accounts_software_vendor_bill_sequence:${fyId}`],
+    );
 
-    const vendor = await this.vendorRepository.findOne({ where: { id: dto.vendor_id } });
-    if (!vendor) throw new BadRequestException('Vendor not found');
+    const result = await manager
+      .getRepository(VendorBill)
+      .createQueryBuilder('bill')
+      .select(
+        `COALESCE(MAX(CAST(SUBSTRING(bill.bill_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+        'sequence',
+      )
+      .where('bill.financial_year_id = :fyId', { fyId })
+      .andWhere(`bill.bill_number ~ '[0-9]+$'`)
+      .getRawOne();
 
-    // Duplicate check on (vendor_id, vendor_bill_number)
-    if (dto.vendor_bill_number) {
-      const dup = await this.billRepository.findOne({
-        where: { vendor_id: vendor.id, vendor_bill_number: dto.vendor_bill_number },
-      });
-      if (dup) {
-        throw new ConflictException(`Vendor bill #${dto.vendor_bill_number} already recorded for this vendor`);
-      }
+    const sequence = Number(result?.sequence || 0) + 1;
+
+    return `DZT/PUR/${fyName}/${String(sequence).padStart(4, '0')}`;
+  }
+
+  // CREATE VENDOR BILL
+  async create(
+    dto: CreateVendorBillDto,
+    userId: string,
+    userRole: Role,
+  ) {
+    if (!dto.items?.length) {
+      throw new BadRequestException(
+        'At least one bill item is required',
+      );
     }
 
-    const count = await this.billRepository.count();
-    const billNumber = `DZT/BILL/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
+    const vendor = await this.vendorRepository.findOne({
+      where: { id: dto.vendor_id },
+    });
+
+    if (!vendor) {
+      throw new NotFoundException(
+        `Vendor with ID ${dto.vendor_id} not found`,
+      );
+    }
+
+    const supplierNumber = dto.vendor_bill_number?.trim();
+
+    if (!supplierNumber) {
+      throw new BadRequestException(
+        'Vendor bill number is required',
+      );
+    }
+
+    if (dto.override_duplicate && userRole !== Role.CEO) {
+      throw new ForbiddenException(
+        'Only CEO can override duplicate vendor bills.',
+      );
+    }
+
+    if (
+      dto.override_duplicate &&
+      !dto.override_reason?.trim()
+    ) {
+      throw new BadRequestException(
+        'Override reason is required.',
+      );
+    }
+
+    const existing = await this.billRepository.findOne({
+      where: {
+        vendor_id: dto.vendor_id,
+        vendor_bill_number: supplierNumber,
+      },
+    });
+
+    if (existing && !dto.override_duplicate) {
+      throw new ConflictException(
+        'This supplier bill number already exists for this vendor.',
+      );
+    }
+
+    const fy = await this.activeFinancialYear();
+    const settings = await this.companyService.getSettings();
+
+    const intraState =
+      String(vendor.state_code) === String(settings.state_code);
+
+    const billDate = dto.bill_date
+      ? new Date(dto.bill_date)
+      : new Date();
+
+    const dueDate = dto.due_date
+      ? new Date(dto.due_date)
+      : billDate;
+
+    if (
+      Number.isNaN(billDate.getTime()) ||
+      Number.isNaN(dueDate.getTime())
+    ) {
+      throw new BadRequestException(
+        'Invalid bill date or due date',
+      );
+    }
+
+    if (dueDate.getTime() < billDate.getTime()) {
+      throw new BadRequestException(
+        'Due date cannot be before bill date',
+      );
+    }
+
+    if ((dto as any).is_reverse_charge) {
+      throw new BadRequestException(
+        'Reverse-charge vendor bills require approved RCM ledger mappings before posting',
+      );
+    }
 
     let subtotal = 0;
-    let totalTaxable = 0;
-    let totalCgst = 0;
-    let totalSgst = 0;
-    let totalIgst = 0;
-    let totalCess = 0;
-    let billTotal = 0;
+    let cgst = 0;
+    let sgst = 0;
+    let igst = 0;
 
-    const companySettings = await this.companyService.getSettings();
-    const isInterState = vendor.state_code && companySettings.state_code && vendor.state_code !== companySettings.state_code;
+    const items = await Promise.all(
+      dto.items.map(async (item) => {
+        const taxable = this.round(
+          Number(
+            item.taxable_value ??
+              Number(item.quantity) * Number(item.unit_price),
+          ),
+        );
 
-    const defaultExpenseAccount = await this.accountingService.getAccountByCode('5100');
-    const itemsToSave: Partial<VendorBillItem>[] = [];
+        let rawTaxRate = item.tax_rate;
+        if (rawTaxRate === undefined || rawTaxRate === null) {
+          const fallbackRate = intraState
+            ? ((await this.effectiveRate(
+                TaxType.CGST,
+                billDate,
+                item.hsn_sac,
+              )) || 0) +
+              ((await this.effectiveRate(
+                TaxType.SGST,
+                billDate,
+                item.hsn_sac,
+              )) || 0)
+            : await this.effectiveRate(TaxType.IGST, billDate, item.hsn_sac);
+          rawTaxRate = fallbackRate ?? 0;
+        }
+        const taxRate = this.round(Number(rawTaxRate) || 0);
+        const tax = this.round((taxable * taxRate) / 100);
 
-    const isReverseCharge = !!dto.is_reverse_charge;
-    if (isReverseCharge) {
-      throw new BadRequestException('Reverse-charge vendor bills require approved RCM ledger mappings before posting');
+        let itemCgst = 0;
+        let itemSgst = 0;
+        let itemIgst = 0;
+
+      if (intraState) {
+        itemCgst = this.round(tax / 2);
+        itemSgst = this.round(tax - itemCgst);
+
+        cgst = this.round(cgst + itemCgst);
+        sgst = this.round(sgst + itemSgst);
+      } else {
+        itemIgst = tax;
+        igst = this.round(igst + itemIgst);
+      }
+
+      subtotal = this.round(subtotal + taxable);
+
+      return this.itemRepository.create({
+        account_id: item.account_id,
+        description: item.description,
+        hsn_sac: item.hsn_sac,
+        quantity: Number(item.quantity) || 1,
+        unit_price: this.round(
+          Number(item.unit_price) || taxable,
+        ),
+        taxable_value: taxable,
+        tax_rate: taxRate,
+        cgst_amount: itemCgst,
+        sgst_amount: itemSgst,
+        igst_amount: itemIgst,
+        total_amount: this.round(taxable + tax),
+        eligible_itc: item.eligible_itc !== false,
+      });
+    }),
+    );
+
+    const totalAmount = this.round(
+      subtotal + cgst + sgst + igst,
+    );
+
+    const bill = this.billRepository.create({
+      bill_number: '',
+      vendor_id: vendor.id,
+      vendor_bill_number: supplierNumber,
+      bill_date: billDate,
+      due_date: dueDate,
+      subtotal: this.round(subtotal),
+      taxable_amount: this.round(subtotal),
+      cgst_amount: this.round(cgst),
+      sgst_amount: this.round(sgst),
+      igst_amount: this.round(igst),
+      total_amount: totalAmount,
+      amount_paid: 0,
+      balance_due: totalAmount,
+      status: BillStatus.DRAFT,
+      financial_year_id: fy.id,
+      created_by_id: userId,
+      notes: dto.notes,
+      items,
+    });
+
+    const saved = await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`accounts_software_vendor_supplier_invoice:${dto.vendor_id}:${supplierNumber}`],
+      );
+
+      const duplicateInTransaction = await manager
+        .getRepository(VendorBill)
+        .findOne({
+          where: {
+            vendor_id: dto.vendor_id,
+            vendor_bill_number: supplierNumber,
+          },
+        });
+
+      if (duplicateInTransaction && !dto.override_duplicate) {
+        throw new ConflictException(
+          'This supplier bill number already exists for this vendor.',
+        );
+      }
+
+      bill.bill_number = await this.generateBillNumber(
+        manager,
+        fy.id,
+        fy.name,
+      );
+
+      return manager.getRepository(VendorBill).save(bill);
+    });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: saved.id,
+      old_values: null,
+      new_values: this.createAuditSnapshot(saved),
+    });
+
+    if (existing && dto.override_duplicate) {
+      await this.auditService.log({
+        user_id: userId,
+        action: 'DUPLICATE_VENDOR_BILL_OVERRIDE',
+        entity_type: 'VENDOR_BILL',
+        entity_id: saved.id,
+        old_values: {
+          duplicate_bill_id: existing.id,
+          vendor_bill_number: supplierNumber,
+        },
+        new_values: {
+          new_bill_id: saved.id,
+          override_reason: dto.override_reason!.trim(),
+        },
+      });
     }
-    for (const itm of dto.items || []) {
-      const qty = Number(itm.quantity) || 1;
-      const rate = Number(itm.unit_price) || 0;
-      const lineTaxable = qty * rate;
-      const effectiveTaxRate = isInterState
-        ? await this.effectiveRate(TaxType.IGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code)
-        : ((await this.effectiveRate(TaxType.CGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code) || 0) + (await this.effectiveRate(TaxType.SGST, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code) || 0));
-      const taxRate = itm.tax_rate !== undefined && itm.tax_rate !== null ? Number(itm.tax_rate) : (effectiveTaxRate ?? 18);
-      const effectiveCessRate = await this.effectiveRate(TaxType.CESS, dto.bill_date || new Date(), itm.hsn_sac || itm.hsn_sac_code);
-      const cessRate = itm.cess_rate !== undefined && itm.cess_rate !== null ? Number(itm.cess_rate) : (effectiveCessRate ?? 0);
 
+    if (dto.status === 'POSTED') {
+      return this.postBill(saved.id, userId);
+    }
+
+    return saved;
+  }
+
+  // GET VENDOR BILL SUMMARY
+  async getSummary() {
+    const counts = await this.billRepository
+      .createQueryBuilder('bill')
+      .select('COUNT(*)', 'total_bills')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'DRAFT')`,
+        'draft_bills',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'POSTED')`,
+        'posted_bills',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE bill.status = 'PARTIALLY_PAID')`,
+        'partially_paid_bills',
+      )
+      .addSelect(
+        `COALESCE(SUM(bill.total_amount), 0)`,
+        'total_amount',
+      )
+      .addSelect(
+        `COALESCE(SUM(CASE WHEN bill.status IN ('POSTED', 'PARTIALLY_PAID') THEN bill.balance_due ELSE 0 END), 0)`,
+        'total_outstanding',
+      )
+      .getRawOne();
+
+    return {
+      total_bills: Number(counts?.total_bills || 0),
+      draft_bills: Number(counts?.draft_bills || 0),
+      posted_bills: Number(counts?.posted_bills || 0),
+      partially_paid_bills: Number(counts?.partially_paid_bills || 0),
+      total_amount: this.round(Number(counts?.total_amount || 0)),
+      total_outstanding: this.round(
+        Number(counts?.total_outstanding || 0),
+      ),
+    };
+  }
+
+  // LIST VENDOR BILLS
+  async findAll(query?: any) {
+    const qb = this.billRepository
+      .createQueryBuilder('bill')
+      .leftJoinAndSelect('bill.vendor', 'vendor')
+      .leftJoinAndSelect('bill.items', 'items');
+
+    if (query?.vendor_id) {
+      qb.andWhere('bill.vendor_id = :vendorId', {
+        vendorId: query.vendor_id,
+      });
+    }
+
+    if (query?.forPayment === 'true') {
+      qb.andWhere('bill.status IN (:...paymentStatuses)', {
+        paymentStatuses: [
+          BillStatus.POSTED,
+          BillStatus.PARTIALLY_PAID,
+        ],
+      });
+
+      qb.andWhere(
+        '(bill.total_amount - COALESCE(bill.amount_paid, 0)) > 0',
+      );
+    } else if (query?.status) {
+      qb.andWhere('bill.status = :status', {
+        status: query.status,
+      });
+    }
+
+    if (query?.startDate) {
+      qb.andWhere('bill.bill_date >= :startDate', {
+        startDate: query.startDate,
+      });
+    }
+
+    if (query?.endDate) {
+      qb.andWhere('bill.bill_date <= :endDate', {
+        endDate: query.endDate,
+      });
+    }
+
+    return qb.orderBy('bill.bill_date', 'DESC').getMany();
+  }
+
+  // VIEW SINGLE BILL
+  async findOne(id: string) {
+    const bill = await this.billRepository.findOne({
+      where: { id },
+      relations: ['vendor', 'items'],
+    });
+
+    if (!bill) {
+      throw new NotFoundException(
+        `Vendor bill with ID ${id} not found`,
+      );
+    }
+
+    return bill;
+  }
+
+  // UPDATE DRAFT BILL
+  async updateDraft(
+    id: string,
+    dto: Partial<CreateVendorBillDto>,
+    userId: string,
+  ) {
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      const bill = await this.findBillForUpdate(
+        manager,
+        id,
+        ['items'],
+      );
+
+      if (!bill) {
+        throw new NotFoundException(
+          `Vendor bill with ID ${id} not found`,
+        );
+      }
+
+      if (bill.status !== BillStatus.DRAFT) {
+        throw new BadRequestException(
+          'Only draft vendor bills can be updated',
+        );
+      }
+
+      if (
+        bill.journal_entry_id ||
+        Number(bill.amount_paid) > 0
+      ) {
+        throw new BadRequestException(
+          'This bill has accounting or payment records and cannot be edited',
+        );
+      }
+
+      const allocationCount = await manager.count(
+        VendorPaymentAllocation,
+        { where: { bill_id: id } },
+      );
+
+      if (allocationCount > 0) {
+        throw new BadRequestException(
+          'This bill has payment allocations and cannot be edited',
+        );
+      }
+
+      if (dto.status && dto.status !== 'DRAFT') {
+        throw new BadRequestException(
+          'Use the post endpoint to post a vendor bill',
+        );
+      }
+
+      const oldValues = this.createAuditSnapshot(bill);
+
+      const vendorId = dto.vendor_id ?? bill.vendor_id;
+
+      const vendor = await manager.findOne(Vendor, {
+        where: { id: vendorId },
+      });
+
+      if (!vendor) {
+        throw new NotFoundException(
+          `Vendor with ID ${vendorId} not found`,
+        );
+      }
+
+      const supplierNumber =
+        dto.vendor_bill_number !== undefined
+          ? dto.vendor_bill_number.trim()
+          : bill.vendor_bill_number?.trim();
+
+      if (!supplierNumber) {
+        throw new BadRequestException(
+          'Vendor bill number is required',
+        );
+      }
+
+      const duplicate = await manager.findOne(VendorBill, {
+        where: {
+          vendor_id: vendorId,
+          vendor_bill_number: supplierNumber,
+        },
+      });
+
+      if (duplicate && duplicate.id !== bill.id) {
+        throw new ConflictException(
+          'This supplier bill number already exists for this vendor.',
+        );
+      }
+
+      const billDate = dto.bill_date
+        ? new Date(dto.bill_date)
+        : new Date(bill.bill_date);
+
+      const dueDate = dto.due_date
+        ? new Date(dto.due_date)
+        : new Date(bill.due_date);
+
+      if (
+        Number.isNaN(billDate.getTime()) ||
+        Number.isNaN(dueDate.getTime())
+      ) {
+        throw new BadRequestException(
+          'Invalid bill date or due date',
+        );
+      }
+
+      if (dueDate.getTime() < billDate.getTime()) {
+        throw new BadRequestException(
+          'Due date cannot be before bill date',
+        );
+      }
+
+      const sourceItems = dto.items ?? bill.items;
+
+      if (!sourceItems?.length) {
+        throw new BadRequestException(
+          'At least one bill item is required',
+        );
+      }
+
+      const settings = await this.companyService.getSettings();
+
+      const intraState =
+        String(vendor.state_code) === String(settings.state_code);
+
+      let subtotal = 0;
       let cgst = 0;
       let sgst = 0;
       let igst = 0;
-      let cess = 0;
 
-      if (isInterState) {
-        igst = Number(((lineTaxable * taxRate) / 100).toFixed(2));
-      } else {
-        const half = taxRate / 2;
-        cgst = Number(((lineTaxable * half) / 100).toFixed(2));
-        sgst = Number(((lineTaxable * half) / 100).toFixed(2));
-      }
-      if (cessRate < 0) throw new BadRequestException('Cess rate cannot be negative');
-      cess = Number(((lineTaxable * cessRate) / 100).toFixed(2));
+      const items = await Promise.all(
+        sourceItems.map(async (item) => {
+          const taxable = this.round(
+            Number(
+              item.taxable_value ??
+                Number(item.quantity) * Number(item.unit_price),
+            ),
+          );
 
-      const lineTotal = lineTaxable + (isReverseCharge ? 0 : cgst + sgst + igst + cess);
+          let rawTaxRate = item.tax_rate;
+          if (rawTaxRate === undefined || rawTaxRate === null) {
+            const fallbackRate = intraState
+              ? ((await this.effectiveRate(
+                  TaxType.CGST,
+                  billDate,
+                  item.hsn_sac,
+                )) || 0) +
+                ((await this.effectiveRate(
+                  TaxType.SGST,
+                  billDate,
+                  item.hsn_sac,
+                )) || 0)
+              : await this.effectiveRate(TaxType.IGST, billDate, item.hsn_sac);
+            rawTaxRate = fallbackRate ?? 0;
+          }
+          const taxRate = this.round(Number(rawTaxRate) || 0);
 
-      subtotal += lineTaxable;
-      totalTaxable += lineTaxable;
-      totalCgst += cgst;
-      totalSgst += sgst;
-      totalIgst += igst;
-      totalCess += cess;
-      billTotal += lineTotal;
+          const tax = this.round((taxable * taxRate) / 100);
 
-      itemsToSave.push({
-        account_id: itm.account_id || defaultExpenseAccount?.id,
-        description: itm.description || itm.item_description,
-        hsn_sac: itm.hsn_sac || itm.hsn_sac_code,
-        quantity: qty,
-        unit: itm.unit || 'NOS',
-        unit_price: rate,
-        taxable_value: lineTaxable,
-        tax_rate: taxRate,
-        cgst_amount: cgst,
-        sgst_amount: sgst,
-        igst_amount: igst,
-        cess_rate: cessRate,
-        cess_amount: cess,
-        total_amount: lineTotal,
-      });
-    }
+          let itemCgst = 0;
+          let itemSgst = 0;
+          let itemIgst = 0;
 
-    const billId = await this.dataSource.transaction(async (manager) => {
-      const bill = manager.create(VendorBill, {
-        bill_number: billNumber,
-        vendor_id: vendor.id,
-        vendor_bill_number: dto.vendor_bill_number,
-        bill_date: dto.bill_date || new Date(),
-        due_date: dto.due_date || new Date(Date.now() + 30 * 86400000),
-        subtotal: Number(subtotal.toFixed(2)),
-        taxable_amount: Number(totalTaxable.toFixed(2)),
-        cgst_amount: Number(totalCgst.toFixed(2)),
-        sgst_amount: Number(totalSgst.toFixed(2)),
-        igst_amount: Number(totalIgst.toFixed(2)),
-        cess_amount: Number(totalCess.toFixed(2)),
-        is_reverse_charge: isReverseCharge,
-        total_amount: Number(billTotal.toFixed(2)),
-        amount_paid: 0,
-        balance_due: Number(billTotal.toFixed(2)),
-        status: BillStatus.POSTED,
-        financial_year_id: activeFy.id,
-        created_by_id: userId,
-      });
-      const savedBill = await manager.save(bill);
+          if (intraState) {
+            itemCgst = this.round(tax / 2);
+            itemSgst = this.round(tax - itemCgst);
 
-      const createdItems = itemsToSave.map((itm) =>
-        manager.create(VendorBillItem, {
-          ...itm,
-          bill_id: savedBill.id,
+            cgst = this.round(cgst + itemCgst);
+            sgst = this.round(sgst + itemSgst);
+          } else {
+            itemIgst = tax;
+            igst = this.round(igst + itemIgst);
+          }
+
+          subtotal = this.round(subtotal + taxable);
+
+          return manager.create(VendorBillItem, {
+            bill_id: bill.id,
+            account_id: item.account_id,
+            description: item.description,
+            hsn_sac: item.hsn_sac,
+            quantity: Number(item.quantity) || 1,
+            unit_price: this.round(
+              Number(item.unit_price) || taxable,
+            ),
+            taxable_value: taxable,
+            tax_rate: taxRate,
+            cgst_amount: itemCgst,
+            sgst_amount: itemSgst,
+            igst_amount: itemIgst,
+            total_amount: this.round(taxable + tax),
+            eligible_itc: item.eligible_itc !== false,
+          });
         }),
       );
-      await manager.save(VendorBillItem, createdItems);
 
-      // Post Journal Entry (Double Entry)
-      const apAccount = await this.accountingService.getAccountByCode('2000'); // Accounts Payable
-      const inputCgst = await this.accountingService.getAccountByCode('1200'); // Input CGST
-      const inputSgst = await this.accountingService.getAccountByCode('1201'); // Input SGST
-      const inputIgst = await this.accountingService.getAccountByCode('1202'); // Input IGST
+      const totalAmount = this.round(
+        subtotal + cgst + sgst + igst,
+      );
 
-      if (!apAccount) throw new BadRequestException('Accounts Payable account (2000) not found');
+      bill.vendor_id = vendor.id;
+      bill.vendor_bill_number = supplierNumber;
+      bill.bill_date = billDate;
+      bill.due_date = dueDate;
+      bill.subtotal = subtotal;
+      bill.taxable_amount = subtotal;
+      bill.cgst_amount = cgst;
+      bill.sgst_amount = sgst;
+      bill.igst_amount = igst;
+      bill.total_amount = totalAmount;
+      bill.balance_due = totalAmount;
+      bill.amount_paid = 0;
+      bill.status = BillStatus.DRAFT;
 
-      const lines: { account_id: string; debit: number; credit: number }[] = [];
-
-      // Debit expense accounts for each item
-      for (const itm of itemsToSave) {
-        lines.push({
-          account_id: itm.account_id,
-          debit: Number(itm.taxable_value),
-          credit: 0,
-        });
+      if (dto.notes !== undefined) {
+        bill.notes = dto.notes;
       }
 
-      // Debit Input GST (ITC)
-      if (totalCgst > 0 && inputCgst) {
-        lines.push({ account_id: inputCgst.id, debit: Number(totalCgst.toFixed(2)), credit: 0 });
-      }
-      if (totalSgst > 0 && inputSgst) {
-        lines.push({ account_id: inputSgst.id, debit: Number(totalSgst.toFixed(2)), credit: 0 });
-      }
-      if (totalIgst > 0 && inputIgst) {
-        lines.push({ account_id: inputIgst.id, debit: Number(totalIgst.toFixed(2)), credit: 0 });
-      }
-
-      // Credit Accounts Payable for billTotal
-      lines.push({
-        account_id: apAccount.id,
-        debit: 0,
-        credit: Number(billTotal.toFixed(2)),
+      await manager.delete(VendorBillItem, {
+        bill_id: bill.id,
       });
 
-      const journalEntry = await this.accountingService.postJournalEntry({
-        narration: `Vendor Bill ${billNumber} from ${vendor.name}`,
-        posting_date: savedBill.bill_date,
-        source_type: JournalSourceType.VENDOR_BILL,
-        source_id: savedBill.id,
-        financial_year_id: activeFy.id,
-        created_by_id: userId,
-        lines,
-      }, manager);
+      bill.items = [];
 
-      savedBill.journal_entry_id = journalEntry.id;
-      await manager.save(savedBill);
+      await manager.save(VendorBill, bill);
+      await manager.save(VendorBillItem, items);
 
-      return savedBill.id;
+      const updatedBill = await manager.findOne(VendorBill, {
+        where: { id: bill.id },
+        relations: ['vendor', 'items'],
+      });
+
+      if (!updatedBill) {
+        throw new NotFoundException(
+          `Updated vendor bill with ID ${id} could not be retrieved`,
+        );
+      }
+
+      return {
+        updatedBill,
+        oldValues,
+      };
     });
 
-    return this.findById(billId);
+    await this.auditService.log({
+      user_id: userId,
+      action: 'UPDATE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: this.createAuditSnapshot(outcome.updatedBill),
+    });
+
+    return outcome.updatedBill;
+  }
+
+  // DELETE DRAFT BILL
+  async deleteDraft(id: string, userId: string) {
+    const oldValues = await this.dataSource.transaction(async (manager) => {
+      const bill = await this.findBillForUpdate(
+        manager,
+        id,
+        ['items'],
+      );
+
+      if (!bill) {
+        throw new NotFoundException(
+          `Vendor bill with ID ${id} not found`,
+        );
+      }
+
+      if (bill.status !== BillStatus.DRAFT) {
+        throw new BadRequestException(
+          'Only draft vendor bills can be deleted',
+        );
+      }
+
+      if (
+        bill.journal_entry_id ||
+        Number(bill.amount_paid) > 0
+      ) {
+        throw new BadRequestException(
+          'Cannot delete a bill with accounting or payment records',
+        );
+      }
+
+      const allocationCount = await manager.count(
+        VendorPaymentAllocation,
+        { where: { bill_id: id } },
+      );
+
+      if (allocationCount > 0) {
+        throw new BadRequestException(
+          'Cannot delete a bill with payment allocations',
+        );
+      }
+
+      const snapshot = this.createAuditSnapshot(bill);
+
+      await manager.delete(VendorBillItem, {
+        bill_id: id,
+      });
+
+      await manager.delete(VendorBill, { id });
+
+      return snapshot;
+    });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'DELETE_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: oldValues,
+      new_values: null,
+    });
+
+    return {
+      success: true,
+      message: 'Draft vendor bill deleted successfully',
+    };
+  }
+
+  // POST BILL TO ACCOUNTING
+  async postBill(id: string, userId: string) {
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      const bill = await this.findBillForUpdate(
+        manager,
+        id,
+        ['vendor', 'items'],
+      );
+
+      if (!bill) {
+        throw new NotFoundException(
+          `Vendor bill with ID ${id} not found`,
+        );
+      }
+
+      if (bill.status === BillStatus.POSTED) {
+        throw new BadRequestException(
+          'This bill is already posted',
+        );
+      }
+
+      if (bill.status === BillStatus.CANCELLED) {
+        throw new BadRequestException(
+          'Cancelled bills cannot be posted',
+        );
+      }
+
+      if (!bill.items?.length) {
+        throw new BadRequestException(
+          'At least one bill item is required',
+        );
+      }
+
+      if (!this.accountingService) {
+        throw new BadRequestException(
+          'Accounting service is unavailable',
+        );
+      }
+
+      const oldValues = this.createAuditSnapshot(bill);
+
+      const total = this.round(Number(bill.total_amount));
+
+      const lines: {
+        account_id: string;
+        debit: number;
+        credit: number;
+      }[] = bill.items.map((item) => ({
+        account_id: item.account_id,
+        debit: this.round(Number(item.taxable_value)),
+        credit: 0,
+      }));
+
+      const taxAccounts = [
+        {
+          amount: Number(bill.cgst_amount),
+          code: '1200',
+          label: 'Input CGST',
+        },
+        {
+          amount: Number(bill.sgst_amount),
+          code: '1201',
+          label: 'Input SGST',
+        },
+        {
+          amount: Number(bill.igst_amount),
+          code: '1202',
+          label: 'Input IGST',
+        },
+      ];
+
+      for (const tax of taxAccounts) {
+        if (tax.amount > 0) {
+          const account =
+            await this.accountingService.getAccountByCode(
+              tax.code,
+            );
+
+          if (!account) {
+            throw new BadRequestException(
+              `${tax.label} account is not configured`,
+            );
+          }
+
+          lines.push({
+            account_id: account.id,
+            debit: this.round(tax.amount),
+            credit: 0,
+          });
+        }
+      }
+
+      const ap =
+        await this.accountingService.getAccountByCode('2000');
+
+      if (!ap) {
+        throw new BadRequestException(
+          'Accounts Payable account is not configured',
+        );
+      }
+
+      lines.push({
+        account_id: ap.id,
+        debit: 0,
+        credit: total,
+      });
+
+      const journal =
+        await this.accountingService.postJournalEntry(
+          {
+            narration: `Vendor Bill #${bill.bill_number}`,
+            posting_date: bill.bill_date,
+            source_type: 'VENDOR_BILL' as any,
+            source_id: bill.id,
+            financial_year_id: bill.financial_year_id,
+            created_by_id: userId,
+            idempotency_key: `vendor-bill:${bill.id}`,
+            lines,
+          },
+          manager,
+        );
+
+      bill.status = BillStatus.POSTED;
+      bill.balance_due = total;
+      bill.amount_paid = 0;
+      bill.journal_entry_id = journal.id;
+
+      await manager.save(VendorBill, bill);
+
+      const postedBill = await manager.findOne(VendorBill, {
+        where: { id: bill.id },
+        relations: ['vendor', 'items'],
+      });
+
+      if (!postedBill) {
+        throw new NotFoundException(
+          `Posted vendor bill with ID ${id} could not be retrieved`,
+        );
+      }
+
+      return {
+        postedBill,
+        oldValues,
+      };
+    });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'POST_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: this.createAuditSnapshot(outcome.postedBill),
+    });
+
+    return outcome.postedBill;
+  }
+
+  // CANCEL BILL AND REVERSE JOURNAL
+  async cancelBill(
+    id: string,
+    reason: string,
+    userId: string,
+  ) {
+    if (!reason?.trim()) {
+      throw new BadRequestException(
+        'Cancellation reason is required',
+      );
+    }
+
+    if (!this.accountingService) {
+      throw new BadRequestException(
+        'Accounting service is unavailable',
+      );
+    }
+
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      const bill = await this.findBillForUpdate(
+        manager,
+        id,
+        ['items'],
+      );
+
+      if (!bill) {
+        throw new NotFoundException(
+          `Vendor bill with ID ${id} not found`,
+        );
+      }
+
+      if (bill.status === BillStatus.CANCELLED) {
+        throw new BadRequestException(
+          'Bill is already cancelled',
+        );
+      }
+
+      const activeAllocations = await manager
+        .getRepository(VendorPaymentAllocation)
+        .createQueryBuilder('allocation')
+        .innerJoin('allocation.payment', 'payment')
+        .where('allocation.bill_id = :billId', {
+          billId: id,
+        })
+        .andWhere('payment.status = :status', {
+          status: PaymentStatus.POSTED,
+        })
+        .getCount();
+
+      if (
+        activeAllocations > 0 ||
+        bill.status === BillStatus.PAID ||
+        Number(bill.amount_paid) > 0
+      ) {
+        throw new BadRequestException(
+          'Cannot cancel a bill with active payment allocations. Reverse the payments first.',
+        );
+      }
+
+      const oldValues = this.createAuditSnapshot(bill);
+
+      if (bill.journal_entry_id) {
+        await this.accountingService.reverseJournalEntry(
+          bill.journal_entry_id,
+          userId,
+          reason,
+          manager,
+        );
+      }
+
+      bill.status = BillStatus.CANCELLED;
+      bill.notes = `${bill.notes || ''} [Cancelled: ${reason.trim()}]`.trim();
+
+      await manager.save(VendorBill, bill);
+
+      return {
+        cancelledBill: bill,
+        oldValues,
+      };
+    });
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'CANCEL_VENDOR_BILL',
+      entity_type: 'VENDOR_BILL',
+      entity_id: id,
+      old_values: outcome.oldValues,
+      new_values: {
+        ...this.createAuditSnapshot(outcome.cancelledBill),
+        cancellation_reason: reason.trim(),
+      },
+    });
+
+    return outcome.cancelledBill;
   }
 }

@@ -1,12 +1,14 @@
+
 import * as dotenv from 'dotenv';
 dotenv.config();
-
-import { DataSource } from 'typeorm';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
+import { DataSource, In } from 'typeorm';
 import { Customer } from './entities/customer.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { CustomerPayment } from '../receivables/entities/customer-payment.entity';
 import { PaymentAllocation } from '../receivables/entities/payment-allocation.entity';
 import { CreditNote } from '../invoices/entities/credit-note.entity';
+import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { CustomersService } from './customers.service';
 import { CustomersController } from './customers.controller';
 import { CreateCustomerDto } from './dto/create-customer.dto';
@@ -14,6 +16,7 @@ import { UpdateCustomerDto } from './dto/update-customer.dto';
 import { CustomerStatus } from '../../shared/enums/customer-status.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { PaymentMode } from '../../shared/enums/payment-mode.enum';
 import {
   BadRequestException,
   ConflictException,
@@ -22,6 +25,14 @@ import {
 } from '@nestjs/common';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
+import { AccountingService } from '../accounting/accounting.service';
+import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
+import { JournalEntry } from '../accounting/entities/journal-entry.entity';
+import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
+import { CompanyService } from '../company/company.service';
+import { CompanySettings } from '../company/entities/company-settings.entity';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 interface TestResult {
   scenarioNumber: number;
@@ -73,7 +84,56 @@ async function runTests() {
   const allocationRepo = dataSource.getRepository(PaymentAllocation);
   const creditNoteRepo = dataSource.getRepository(CreditNote);
 
-  const customersService = new CustomersService(customerRepo);
+  // Mock audit logging so this verification script does not create test audit rows.
+  const mockAuditService = { log: async () => undefined };
+
+ const accountingService = new AccountingService(
+  dataSource.getRepository(ChartOfAccounts),
+  dataSource.getRepository(JournalEntry),
+  dataSource.getRepository(JournalEntryLine),
+  dataSource,
+  mockAuditService as any,
+);
+
+ const companyService = new CompanyService(
+  dataSource.getRepository(CompanySettings),
+  {
+    log: async () => undefined,
+  } as any,
+  dataSource,
+  {
+    getFinancialYears: async () =>
+      dataSource.getRepository(FinancialYear).find(),
+
+    getActiveFinancialYear: async () =>
+      dataSource.getRepository(FinancialYear).findOne({
+        where: { status: FinancialYearStatus.ACTIVE },
+      }),
+  } as any,
+);
+
+  const testActor = (await dataSource.query('SELECT id FROM users LIMIT 1'))[0];
+  if (!testActor?.id) {
+    throw new Error('Customer verification requires at least one existing user for accounting entries.');
+  }
+
+  const defaultAuditActor = { user_id: testActor.id as string, ip_address: null };
+
+  class VerificationCustomersService extends CustomersService {
+    constructor() {
+      super(customerRepo, mockAuditService as any, accountingService, companyService, dataSource);
+    }
+
+    create(dto: CreateCustomerDto, actor = defaultAuditActor) {
+      return super.create(dto, actor);
+    }
+
+    update(id: string, dto: UpdateCustomerDto, actor = defaultAuditActor) {
+      return super.update(id, dto, actor);
+    }
+  }
+
+  const customersService = new VerificationCustomersService();
   const customersController = new CustomersController(customersService);
 
   // Clean up previous test artifacts
@@ -88,6 +148,8 @@ async function runTests() {
   let testCust1Id = '';
   let testCust2Id = '';
   let testCust3Id = '';
+  let testInvoiceId = '';
+  let testPaymentId = '';
 
   // ----------------------------------------------------
   // TEST SCENARIOS 1 TO 20 (AS PER SRS & SPECIFICATION)
@@ -110,6 +172,7 @@ async function runTests() {
       opening_balance: 5000,
       customer_code: 'TEST-CUST-001',
     };
+
     const created = await customersService.create(dto);
     testCust1Id = created.id;
 
@@ -120,7 +183,12 @@ async function runTests() {
       Number(created.opening_balance) === 5000 &&
       created.status === CustomerStatus.ACTIVE;
 
-    recordResult(1, 'Create customer with all mandatory fields', ok, `Customer created: ${created.id} (${created.customer_code})`);
+    recordResult(
+      1,
+      'Create customer with all mandatory fields',
+      Boolean(ok),
+      `Customer created: ${created.id} (${created.customer_code})`,
+    );
   } catch (err: any) {
     recordResult(1, 'Create customer with all mandatory fields', false, err.message);
   }
@@ -136,11 +204,18 @@ async function runTests() {
       state_code: '33',
       customer_code: 'TEST-CUST-002',
     };
+
     const created = await customersService.create(dto);
     testCust2Id = created.id;
 
     const ok = created.id && created.email === null;
-    recordResult(2, 'Create customer without optional email', ok, 'Successfully created customer with null email.');
+
+    recordResult(
+      2,
+      'Create customer without optional email',
+      Boolean(ok),
+      'Successfully created customer with null email.',
+    );
   } catch (err: any) {
     recordResult(2, 'Create customer without optional email', false, err.message);
   }
@@ -156,11 +231,18 @@ async function runTests() {
       state_code: '33',
       customer_code: 'TEST-CUST-003',
     };
+
     const created = await customersService.create(dto);
     testCust3Id = created.id;
 
     const ok = created.id && created.gstin === null;
-    recordResult(3, 'Create customer without GSTIN', ok, 'Successfully created B2C customer without GSTIN (stored as NULL).');
+
+    recordResult(
+      3,
+      'Create customer without GSTIN',
+      Boolean(ok),
+      'Successfully created B2C customer without GSTIN (stored as NULL).',
+    );
   } catch (err: any) {
     recordResult(3, 'Create customer without GSTIN', false, err.message);
   }
@@ -168,6 +250,7 @@ async function runTests() {
   // Scenario 4: Reject missing customer name
   try {
     let rejected = false;
+
     try {
       await customersService.create({
         name: '',
@@ -179,7 +262,13 @@ async function runTests() {
     } catch (e: any) {
       if (e instanceof BadRequestException) rejected = true;
     }
-    recordResult(4, 'Reject missing customer name', rejected, 'Correctly rejected empty customer name with BadRequestException.');
+
+    recordResult(
+      4,
+      'Reject missing customer name',
+      rejected,
+      'Correctly rejected empty customer name with BadRequestException.',
+    );
   } catch (err: any) {
     recordResult(4, 'Reject missing customer name', false, err.message);
   }
@@ -188,6 +277,7 @@ async function runTests() {
   try {
     let missingRejected = false;
     let tooLongRejected = false;
+
     try {
       await customersService.create({
         name: 'No Mobile Corp',
@@ -203,7 +293,7 @@ async function runTests() {
     try {
       await customersService.create({
         name: 'Too Long Mobile Corp',
-        mobile: '9999000004999', // 13 digits (>10 digits)
+        mobile: '9999000004999',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -226,6 +316,7 @@ async function runTests() {
   try {
     let invalidRejected = false;
     let doubleAtRejected = false;
+
     try {
       await customersService.create({
         name: 'Invalid Email Corp',
@@ -243,7 +334,7 @@ async function runTests() {
       await customersService.create({
         name: 'Double At Email Corp',
         mobile: '9999000004',
-        email: 'sowmi@@gmail.com', // 2 @ symbols
+        email: 'sowmi@@gmail.com',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -266,11 +357,12 @@ async function runTests() {
   try {
     let shortRejected = false;
     let longRejected = false;
+
     try {
       await customersService.create({
         name: 'Short GSTIN Corp',
         mobile: '9999000004',
-        gstin: '33TESTA12', // 9 characters (<15)
+        gstin: '33TESTA12',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -283,7 +375,7 @@ async function runTests() {
       await customersService.create({
         name: 'Long GSTIN Corp',
         mobile: '9999000004',
-        gstin: '33TESTA1234A1Z1TOOLONG', // >15 characters
+        gstin: '33TESTA1234A1Z1TOOLONG',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -305,10 +397,11 @@ async function runTests() {
   // Scenario 8: Reject duplicate mobile number
   try {
     let conflict = false;
+
     try {
       await customersService.create({
         name: 'Duplicate Mobile Corp',
-        mobile: '9999000001', // Already used by testCust1Id
+        mobile: '9999000001',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -316,7 +409,13 @@ async function runTests() {
     } catch (e: any) {
       if (e instanceof ConflictException) conflict = true;
     }
-    recordResult(8, 'Reject duplicate mobile number', conflict, 'Threw ConflictException when attempting to use duplicate mobile 9999000001.');
+
+    recordResult(
+      8,
+      'Reject duplicate mobile number',
+      conflict,
+      'Threw ConflictException when attempting to use duplicate mobile 9999000001.',
+    );
   } catch (err: any) {
     recordResult(8, 'Reject duplicate mobile number', false, err.message);
   }
@@ -324,11 +423,12 @@ async function runTests() {
   // Scenario 9: Reject duplicate GSTIN
   try {
     let conflict = false;
+
     try {
       await customersService.create({
         name: 'Duplicate GSTIN Corp',
         mobile: '9999000004',
-        gstin: '33TESTA1234A1Z1', // Already used by testCust1Id
+        gstin: '33TESTA1234A1Z1',
         billing_address: 'Address',
         state: 'Tamil Nadu',
         state_code: '33',
@@ -336,27 +436,40 @@ async function runTests() {
     } catch (e: any) {
       if (e instanceof ConflictException) conflict = true;
     }
-    recordResult(9, 'Reject duplicate GSTIN', conflict, 'Threw ConflictException when attempting to use duplicate GSTIN 33TESTA1234A1Z1.');
+
+    recordResult(
+      9,
+      'Reject duplicate GSTIN',
+      conflict,
+      'Threw ConflictException when attempting to use duplicate GSTIN 33TESTA1234A1Z1.',
+    );
   } catch (err: any) {
     recordResult(9, 'Reject duplicate GSTIN', false, err.message);
   }
 
-  // Scenario 10: Validate state and state code
+  // Scenario 10: Reject invalid state code
   try {
     let stateMismatchRejected = false;
+
     try {
       await customersService.create({
         name: 'Mismatch State Corp',
         mobile: '9999000004',
-        gstin: '29TESTA1234A1Z1', // Karnataka (29)
+        gstin: '29TESTA1234A1Z1',
         billing_address: 'Address',
-        state: 'Tamil Nadu', // Tamil Nadu (33)
+        state: 'Tamil Nadu',
         state_code: '33',
       });
     } catch (e: any) {
       if (e instanceof BadRequestException) stateMismatchRejected = true;
     }
-    recordResult(10, 'Validate state and state code', stateMismatchRejected, 'Correctly validated state code vs GSTIN prefix mismatch.');
+
+    recordResult(
+      10,
+      'Validate state and state code',
+      stateMismatchRejected,
+      'Correctly validated state code vs GSTIN prefix mismatch.',
+    );
   } catch (err: any) {
     recordResult(10, 'Validate state and state code', false, err.message);
   }
@@ -367,11 +480,18 @@ async function runTests() {
       contact_person: 'Vikram S. Mehta (Senior Director)',
       city: 'Chennai Central',
     });
+
     const ok =
       updated.contact_person === 'Vikram S. Mehta (Senior Director)' &&
       updated.city === 'Chennai Central' &&
       updated.mobile === '9999000001';
-    recordResult(11, 'Edit existing customer', ok, 'Successfully updated customer contact and city while preserving mobile.');
+
+    recordResult(
+      11,
+      'Edit existing customer',
+      Boolean(ok),
+      'Successfully updated customer contact and city while preserving mobile.',
+    );
   } catch (err: any) {
     recordResult(11, 'Edit existing customer', false, err.message);
   }
@@ -379,13 +499,20 @@ async function runTests() {
   // Scenario 12: View complete customer profile
   try {
     const profile: any = await customersService.findById(testCust1Id);
+
     const ok =
       profile &&
       profile.id === testCust1Id &&
       profile.name === 'Omni Global Retail Pvt Ltd' &&
       profile.total_invoiced !== undefined &&
       profile.outstanding_balance !== undefined;
-    recordResult(12, 'View complete customer profile', ok, `Profile loaded with code: ${profile.customer_code}, opening bal: ₹${profile.opening_balance}`);
+
+    recordResult(
+      12,
+      'View complete customer profile',
+      Boolean(ok),
+      `Profile loaded with code: ${profile.customer_code}, opening bal: ₹${profile.opening_balance}`,
+    );
   } catch (err: any) {
     recordResult(12, 'View complete customer profile', false, err.message);
   }
@@ -394,7 +521,13 @@ async function runTests() {
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
     const ok = Array.isArray(ledgerData.invoices);
-    recordResult(13, 'Display actual invoice history', ok, `Retrieved ${ledgerData.invoices.length} invoices in customer profile.`);
+
+    recordResult(
+      13,
+      'Display actual invoice history',
+      ok,
+      `Retrieved ${ledgerData.invoices.length} invoices in customer profile.`,
+    );
   } catch (err: any) {
     recordResult(13, 'Display actual invoice history', false, err.message);
   }
@@ -403,24 +536,111 @@ async function runTests() {
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
     const ok = Array.isArray(ledgerData.payments);
-    recordResult(14, 'Display actual receipt history', ok, `Retrieved ${ledgerData.payments.length} receipts in customer profile.`);
+
+    recordResult(
+      14,
+      'Display actual receipt history',
+      ok,
+      `Retrieved ${ledgerData.payments.length} receipts in customer profile.`,
+    );
   } catch (err: any) {
     recordResult(14, 'Display actual receipt history', false, err.message);
   }
 
   // Scenario 15: Calculate outstanding balance correctly
   try {
+    const activeFy = await companyService.getActiveFinancialYear();
+    const receivingAccount = await dataSource
+      .getRepository(CashBankAccount)
+      .findOne({ where: { account_name: 'HDFC Current Account' } });
+    if (!activeFy || !receivingAccount || !testActor.id) {
+      throw new Error('Test financial year, receiving account, or user is missing.');
+    }
+
+    const invoiceDate = new Date();
+    const dueDate = new Date(invoiceDate);
+    dueDate.setDate(dueDate.getDate() + 15);
+    const testInvoice = await invoiceRepo.save(
+      invoiceRepo.create({
+        invoice_number: `TEST-ADVANCE-${Date.now()}`,
+        customer_id: testCust1Id,
+        invoice_date: invoiceDate,
+        due_date: dueDate,
+        subtotal: 1000,
+        discount_amount: 0,
+        taxable_amount: 1000,
+        cgst_amount: 0,
+        sgst_amount: 0,
+        igst_amount: 0,
+        cess_amount: 0,
+        total_amount: 1000,
+        rounding_adjustment: 0,
+        amount_paid: 0,
+        balance_due: 1000,
+        status: InvoiceStatus.POSTED,
+        financial_year_id: activeFy.id,
+        created_by_id: testActor.id,
+      }),
+    );
+    testInvoiceId = testInvoice.id;
+
+    const testPayment = await paymentRepo.save(
+      paymentRepo.create({
+        receipt_number: `TEST-ADVANCE-REC-${Date.now()}`,
+        customer_id: testCust1Id,
+        payment_date: invoiceDate,
+        amount: 700,
+        unallocated_amount: 700,
+        payment_mode: PaymentMode.BANK_TRANSFER,
+        receiving_account_id: receivingAccount.id,
+        status: PaymentStatus.POSTED,
+        financial_year_id: activeFy.id,
+        created_by_id: testActor.id,
+      }),
+    );
+    testPaymentId = testPayment.id;
+
+    await allocationRepo.save(
+      allocationRepo.create({
+        payment_id: testPayment.id,
+        invoice_id: testInvoice.id,
+        allocated_amount: 200,
+      }),
+    );
+    testPayment.unallocated_amount = 500;
+    await paymentRepo.save(testPayment);
+    testInvoice.amount_paid = 200;
+    testInvoice.balance_due = 800;
+    testInvoice.status = InvoiceStatus.PARTIALLY_PAID;
+    await invoiceRepo.save(testInvoice);
+
     const ledgerData = await customersService.getLedger(testCust1Id);
+
     const expected = Number(
       (
         ledgerData.summary.opening_balance +
         ledgerData.summary.total_invoiced -
         ledgerData.summary.total_credit_notes -
-        ledgerData.summary.total_paid
+        ledgerData.summary.total_allocated_payments
       ).toFixed(2),
     );
-    const ok = ledgerData.summary.outstanding_balance === expected;
-    recordResult(15, 'Calculate outstanding balance correctly', ok, `Formula verified: ₹${expected} equals summary outstanding balance.`);
+
+    const customerFromList = (await customersService.findAll()).find(
+      (customer) => customer.id === testCust1Id,
+    );
+    const ok =
+      ledgerData.summary.outstanding_balance === expected &&
+      ledgerData.summary.total_paid === 700 &&
+      ledgerData.summary.total_allocated_payments === 200 &&
+      ledgerData.summary.unallocated_advances === 500 &&
+      customerFromList?.outstanding_balance === expected;
+
+    recordResult(
+      15,
+      'Allocated receipts reduce receivables; unallocated advances do not',
+      Boolean(ok),
+      `₹700 received, ₹200 allocated, ₹500 advance; receivable is ₹${expected}.`,
+    );
   } catch (err: any) {
     recordResult(15, 'Calculate outstanding balance correctly', false, err.message);
   }
@@ -428,10 +648,17 @@ async function runTests() {
   // Scenario 16: Display customer ledger correctly
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
+
     const ok =
       Array.isArray(ledgerData.ledger) &&
       ledgerData.summary.opening_balance !== undefined;
-    recordResult(16, 'Display customer ledger correctly', ok, `Ledger loaded with ${ledgerData.ledger.length} chronological statements.`);
+
+    recordResult(
+      16,
+      'Display customer ledger correctly',
+      Boolean(ok),
+      `Ledger loaded with ${ledgerData.ledger.length} chronological statements.`,
+    );
   } catch (err: any) {
     recordResult(16, 'Display customer ledger correctly', false, err.message);
   }
@@ -440,6 +667,7 @@ async function runTests() {
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
     const ageing = ledgerData.ageing;
+
     const ok =
       ageing &&
       typeof ageing.current === 'number' &&
@@ -447,7 +675,13 @@ async function runTests() {
       typeof ageing.days31_60 === 'number' &&
       typeof ageing.days61_90 === 'number' &&
       typeof ageing.above90 === 'number';
-    recordResult(17, 'Calculate receivables ageing correctly', ok, `Ageing buckets: Current ₹${ageing.current}, 1-30 ₹${ageing.days1_30}, 31-60 ₹${ageing.days31_60}, 61-90 ₹${ageing.days61_90}, 90+ ₹${ageing.above90}`);
+
+    recordResult(
+      17,
+      'Calculate receivables ageing correctly',
+      Boolean(ok),
+      `Ageing buckets: Current ₹${ageing.current}, 1-30 ₹${ageing.days1_30}, 31-60 ₹${ageing.days31_60}, 61-90 ₹${ageing.days61_90}, 90+ ₹${ageing.above90}`,
+    );
   } catch (err: any) {
     recordResult(17, 'Calculate receivables ageing correctly', false, err.message);
   }
@@ -455,10 +689,19 @@ async function runTests() {
   // Scenario 18: Ensure draft invoices do not affect balances
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
-    // Draft invoices must not be counted in total_invoiced or ledger entries
-    const draftInLedger = ledgerData.ledger.some((row: any) => row.status === 'DRAFT');
+
+    const draftInLedger = ledgerData.ledger.some(
+      (row: any) => row.status === 'DRAFT',
+    );
+
     const ok = !draftInLedger;
-    recordResult(18, 'Ensure draft invoices do not affect balances', ok, 'Confirmed draft invoices are excluded from posted ledger and calculations.');
+
+    recordResult(
+      18,
+      'Ensure draft invoices do not affect balances',
+      ok,
+      'Confirmed draft invoices are excluded from posted ledger and calculations.',
+    );
   } catch (err: any) {
     recordResult(18, 'Ensure draft invoices do not affect balances', false, err.message);
   }
@@ -467,30 +710,77 @@ async function runTests() {
   try {
     const ledgerData = await customersService.getLedger(testCust1Id);
     const unallocated = ledgerData.summary.unallocated_advances;
-    const ok = typeof unallocated === 'number' && unallocated >= 0;
-    recordResult(19, 'Ensure unallocated advances are liabilities', ok, `Unallocated advances tracked as liability: ₹${unallocated}`);
+
+    const ok = typeof unallocated === 'number' && unallocated === 500;
+
+    recordResult(
+      19,
+      'Ensure unallocated advances are liabilities',
+      ok,
+      `Unallocated advances tracked as liability: ₹${unallocated}`,
+    );
   } catch (err: any) {
     recordResult(19, 'Ensure unallocated advances are liabilities', false, err.message);
   }
 
   // Scenario 20: Ensure posted transactions are not silently modified or deleted
   try {
-    const custBefore = await customerRepo.findOne({ where: { id: testCust1Id } });
-    await customersService.update(testCust1Id, { name: 'Omni Global Retail Private Limited' });
-    const custAfter = await customerRepo.findOne({ where: { id: testCust1Id } });
+    const custBefore = await customerRepo.findOne({
+      where: { id: testCust1Id },
+    });
+
+    await customersService.update(testCust1Id, {
+      name: 'Omni Global Retail Private Limited',
+    });
+
+    const custAfter = await customerRepo.findOne({
+      where: { id: testCust1Id },
+    });
 
     const ok =
       custBefore?.customer_code === custAfter?.customer_code &&
       custBefore?.opening_balance === custAfter?.opening_balance &&
       custBefore?.created_at.getTime() === custAfter?.created_at.getTime();
 
-    recordResult(20, 'Ensure posted transactions are not silently modified or deleted', ok, 'Customer master audit fields and balance columns remain intact.');
+    recordResult(
+      20,
+      'Ensure posted transactions are not silently modified or deleted',
+      Boolean(ok),
+      'Customer master audit fields and balance columns remain intact.',
+    );
   } catch (err: any) {
     recordResult(20, 'Ensure posted transactions are not silently modified or deleted', false, err.message);
   }
 
   // Clean up
-  await customerRepo.delete([testCust1Id, testCust2Id, testCust3Id]);
+  if (testPaymentId) {
+    await allocationRepo.delete({ payment_id: testPaymentId });
+    await paymentRepo.delete({ id: testPaymentId });
+  }
+
+  if (testInvoiceId) {
+    await invoiceRepo.delete({ id: testInvoiceId });
+  }
+
+  const testCustomerIds = [testCust1Id, testCust2Id, testCust3Id].filter(
+    (id): id is string => Boolean(id),
+  );
+
+  if (testCustomerIds.length > 0) {
+    const journalRepository = dataSource.getRepository(JournalEntry);
+    const journalLineRepository = dataSource.getRepository(JournalEntryLine);
+    const openingEntries = await journalRepository.find({
+      where: { source_type: JournalSourceType.OPENING, source_id: In(testCustomerIds) },
+    });
+    const openingEntryIds = openingEntries.map((entry) => entry.id);
+
+    if (openingEntryIds.length > 0) {
+      await journalLineRepository.delete({ journal_entry_id: In(openingEntryIds) });
+      await journalRepository.delete({ id: In(openingEntryIds) });
+    }
+
+    await customerRepo.delete(testCustomerIds);
+  }
   console.log('\n🧹 Cleaned up temporary test customer rows from PostgreSQL.');
 
   await dataSource.destroy();
@@ -498,8 +788,10 @@ async function runTests() {
   console.log('\n================================================================');
   console.log('📊 20-SCENARIO VERIFICATION SUMMARY');
   console.log('================================================================');
+
   const passedCount = results.filter((r) => r.passed).length;
   const totalCount = results.length;
+
   console.log(`Total Scenarios Tested: ${totalCount}`);
   console.log(`Passed: ${passedCount}`);
   console.log(`Failed: ${totalCount - passedCount}`);

@@ -12,7 +12,6 @@ import {
 
 import { Expense } from './expense.entity';
 import { ChartOfAccounts } from '../../accounting/entities/chart-of-accounts.entity';
-
 @Entity('fixed_assets')
 @Index('UQ_fixed_assets_source_expense', ['source_expense_id'], {
   unique: true,
@@ -46,7 +45,6 @@ export class FixedAsset {
   @ManyToOne(() => ChartOfAccounts)
   @JoinColumn({ name: 'asset_account_id' })
   asset_account: ChartOfAccounts;
-
   @Column({ type: 'varchar', length: 20, default: 'ACTIVE' })
   status: string;
 

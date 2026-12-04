@@ -4,6 +4,7 @@ import { In, Repository } from 'typeorm';
 import { TaxRate } from './entities/tax-rate.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { CreditNote } from '../invoices/entities/credit-note.entity';
@@ -18,8 +19,10 @@ export class GstService {
   constructor(
     @InjectRepository(TaxRate)
     private readonly taxRateRepository: Repository<TaxRate>,
+
     @InjectRepository(Invoice)
     private readonly invoiceRepository: Repository<Invoice>,
+
     @InjectRepository(VendorBill)
     private readonly billRepository: Repository<VendorBill>,
     @InjectRepository(CreditNote)
@@ -32,8 +35,14 @@ export class GstService {
     private readonly itcRepository: Repository<VendorBillItcClassification>,
   ) {}
 
+  private round(value: number): number {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
   async getTaxRates(): Promise<TaxRate[]> {
-    return this.taxRateRepository.find({ order: { rate: 'ASC' } });
+    return this.taxRateRepository.find({
+      order: { rate: 'ASC' },
+    });
   }
 
   async createTaxRate(data: Partial<TaxRate>): Promise<TaxRate> {
@@ -76,17 +85,30 @@ export class GstService {
     return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac)) || null;
   }
 
-  // GSTR-1 Sales Register Report
+  // GSTR-1 SALES REGISTER REPORT
   async getGstr1Report(startDate?: string, endDate?: string) {
     const query = this.invoiceRepository
       .createQueryBuilder('inv')
       .leftJoinAndSelect('inv.customer', 'customer')
       .leftJoinAndSelect('inv.items', 'items')
-      .where('inv.status != :status', { status: InvoiceStatus.DRAFT })
-      .andWhere('inv.status != :cancelled', { cancelled: InvoiceStatus.CANCELLED });
+      .where('inv.status != :status', {
+        status: InvoiceStatus.DRAFT,
+      })
+      .andWhere('inv.status != :cancelled', {
+        cancelled: InvoiceStatus.CANCELLED,
+      });
 
-    if (startDate) query.andWhere('inv.invoice_date >= :startDate', { startDate });
-    if (endDate) query.andWhere('inv.invoice_date <= :endDate', { endDate });
+    if (startDate) {
+      query.andWhere('inv.invoice_date >= :startDate', {
+        startDate,
+      });
+    }
+
+    if (endDate) {
+      query.andWhere('inv.invoice_date <= :endDate', {
+        endDate,
+      });
+    }
 
     const invoices = await query.getMany();
 
@@ -96,6 +118,7 @@ export class GstService {
     let totalIgst = 0;
     let totalCess = 0;
     let totalInvoiceValue = 0;
+
     let rcmInvoiceCount = 0;
     let rcmCgst = 0;
     let rcmSgst = 0;
@@ -125,8 +148,8 @@ export class GstService {
       const record = {
         invoice_number: inv.invoice_number,
         invoice_date: inv.invoice_date,
-        customer_name: inv.customer.name,
-        customer_gstin: inv.customer.gstin || 'UNREGISTERED',
+        customer_name: inv.customer?.name ?? '',
+        customer_gstin: inv.customer?.gstin || 'UNREGISTERED',
         place_of_supply: inv.place_of_supply,
         is_reverse_charge: inv.is_reverse_charge,
         taxable_value: Number(inv.taxable_amount),
@@ -137,7 +160,7 @@ export class GstService {
         total_value: Number(inv.total_amount),
       };
 
-      if (inv.customer.gstin) {
+      if (inv.customer?.gstin) {
         b2b.push(record);
       } else {
         b2c.push(record);
@@ -174,18 +197,28 @@ export class GstService {
         total_cgst: netSummary.total_cgst,
         total_sgst: netSummary.total_sgst,
         total_igst: netSummary.total_igst,
-        total_tax: Number((netSummary.total_cgst + netSummary.total_sgst + netSummary.total_igst + netSummary.total_cess).toFixed(2)),
+        total_tax: Number(
+          (
+            netSummary.total_cgst +
+            netSummary.total_sgst +
+            netSummary.total_igst +
+            netSummary.total_cess
+          ).toFixed(2),
+        ),
         total_invoice_value: netSummary.total_invoice_value,
         total_cess: netSummary.total_cess,
         recipient_reverse_charge: {
           invoice_count: rcmInvoiceCount,
-          cgst: Number(rcmCgst.toFixed(2)),
-          sgst: Number(rcmSgst.toFixed(2)),
-          igst: Number(rcmIgst.toFixed(2)),
-          cess: Number(rcmCess.toFixed(2)),
-          total_tax: Number((rcmCgst + rcmSgst + rcmIgst + rcmCess).toFixed(2)),
+          cgst: this.round(rcmCgst),
+          sgst: this.round(rcmSgst),
+          igst: this.round(rcmIgst),
+          cess: this.round(rcmCess),
+          total_tax: this.round(
+            rcmCgst + rcmSgst + rcmIgst + rcmCess,
+          ),
         },
       },
+
       b2b_invoices: b2b,
       b2c_invoices: b2c,
       credit_notes: creditNotes.map((note) => ({
@@ -202,18 +235,37 @@ export class GstService {
     };
   }
 
-  // GSTR-3B Summary Report (Output Tax vs Eligible ITC)
+  // GSTR-3B SUMMARY REPORT
+  // Output Tax vs Eligible Input Tax Credit
   async getGstr3bReport(startDate?: string, endDate?: string) {
-    const gstr1 = await this.getGstr1Report(startDate, endDate);
+    const gstr1 = await this.getGstr1Report(
+      startDate,
+      endDate,
+    );
 
-    // Eligible ITC from Vendor Bills
+    // Only posted / partially paid / paid vendor bills
     const billQuery = this.billRepository
       .createQueryBuilder('bill')
-      .where('bill.status != :status', { status: BillStatus.DRAFT })
-      .andWhere('bill.status != :cancelled', { cancelled: BillStatus.CANCELLED });
+      .leftJoinAndSelect('bill.items', 'item')
+      .where('bill.status IN (:...statuses)', {
+        statuses: [
+          BillStatus.POSTED,
+          BillStatus.PARTIALLY_PAID,
+          BillStatus.PAID,
+        ],
+      });
 
-    if (startDate) billQuery.andWhere('bill.bill_date >= :startDate', { startDate });
-    if (endDate) billQuery.andWhere('bill.bill_date <= :endDate', { endDate });
+    if (startDate) {
+      billQuery.andWhere('bill.bill_date >= :startDate', {
+        startDate,
+      });
+    }
+
+    if (endDate) {
+      billQuery.andWhere('bill.bill_date <= :endDate', {
+        endDate,
+      });
+    }
 
     const bills = await billQuery.getMany();
     const classifications = bills.length
@@ -242,6 +294,9 @@ export class GstService {
     let rcmPurchaseIgst = 0;
     let rcmPurchaseCess = 0;
 
+    let eligibleItemCount = 0;
+    let ineligibleItemCount = 0;
+
     for (const b of bills) {
       const status = classificationByBill.get(b.id) || ItcStatus.UNREVIEWED;
       const taxable = Number(b.taxable_amount) || 0;
@@ -249,20 +304,81 @@ export class GstService {
       const sgst = Number(b.sgst_amount) || 0;
       const igst = Number(b.igst_amount) || 0;
       const cess = Number(b.cess_amount) || 0;
-      if (b.is_reverse_charge) { rcmPurchaseCount += 1; rcmPurchaseCgst += cgst; rcmPurchaseSgst += sgst; rcmPurchaseIgst += igst; rcmPurchaseCess += cess; }
-      if (status === ItcStatus.ELIGIBLE) { itmTaxable += taxable; itmCgst += cgst; itmSgst += sgst; itmIgst += igst; itmCess += cess; }
-      else if (status === ItcStatus.INELIGIBLE) { ineligibleTaxable += taxable; ineligibleCgst += cgst; ineligibleSgst += sgst; ineligibleIgst += igst; ineligibleCess += cess; }
-      else { blockedTaxable += taxable; blockedCgst += cgst; blockedSgst += sgst; blockedIgst += igst; blockedCess += cess; }
+
+      if (b.is_reverse_charge) {
+        rcmPurchaseCount += 1;
+        rcmPurchaseCgst += cgst;
+        rcmPurchaseSgst += sgst;
+        rcmPurchaseIgst += igst;
+        rcmPurchaseCess += cess;
+      }
+
+      if (status === ItcStatus.ELIGIBLE) {
+        if (Array.isArray(b.items) && b.items.length > 0) {
+          let billHasEligibleItem = false;
+          for (const item of b.items) {
+            if (item.eligible_itc === false) {
+              ineligibleItemCount += 1;
+              ineligibleTaxable += Number(item.taxable_value) || 0;
+              ineligibleCgst += Number(item.cgst_amount) || 0;
+              ineligibleSgst += Number(item.sgst_amount) || 0;
+              ineligibleIgst += Number(item.igst_amount) || 0;
+              continue;
+            }
+            billHasEligibleItem = true;
+            eligibleItemCount += 1;
+            itmTaxable += Number(item.taxable_value) || 0;
+            itmCgst += Number(item.cgst_amount) || 0;
+            itmSgst += Number(item.sgst_amount) || 0;
+            itmIgst += Number(item.igst_amount) || 0;
+          }
+          if (billHasEligibleItem) {
+            itmCess += cess;
+          } else {
+            ineligibleCess += cess;
+          }
+        } else {
+          eligibleItemCount += 1;
+          itmTaxable += taxable;
+          itmCgst += cgst;
+          itmSgst += sgst;
+          itmIgst += igst;
+          itmCess += cess;
+        }
+      } else if (status === ItcStatus.INELIGIBLE) {
+        ineligibleItemCount += Array.isArray(b.items) && b.items.length > 0 ? b.items.length : 1;
+        ineligibleTaxable += taxable;
+        ineligibleCgst += cgst;
+        ineligibleSgst += sgst;
+        ineligibleIgst += igst;
+        ineligibleCess += cess;
+      } else {
+        blockedTaxable += taxable;
+        blockedCgst += cgst;
+        blockedSgst += sgst;
+        blockedIgst += igst;
+        blockedCess += cess;
+      }
     }
+
+    itmTaxable = this.round(itmTaxable);
+    itmCgst = this.round(itmCgst);
+    itmSgst = this.round(itmSgst);
+    itmIgst = this.round(itmIgst);
+    itmCess = this.round(itmCess);
 
     const outputCgst = gstr1.summary.total_cgst;
     const outputSgst = gstr1.summary.total_sgst;
     const outputIgst = gstr1.summary.total_igst;
     const outputCess = gstr1.summary.total_cess || 0;
 
-    const netCgst = Number((outputCgst - itmCgst).toFixed(2));
-    const netSgst = Number((outputSgst - itmSgst).toFixed(2));
-    const netIgst = Number((outputIgst - itmIgst).toFixed(2));
+    const netCgst = this.round(outputCgst - itmCgst);
+    const netSgst = this.round(outputSgst - itmSgst);
+    const netIgst = this.round(outputIgst - itmIgst);
+
+    const cgstPayable = netCgst > 0 ? netCgst : 0;
+    const sgstPayable = netSgst > 0 ? netSgst : 0;
+    const igstPayable = netIgst > 0 ? netIgst : 0;
 
     return {
       output_tax: {
@@ -274,20 +390,59 @@ export class GstService {
         total_output_tax: gstr1.summary.total_tax,
       },
       recipient_reverse_charge_liability: gstr1.summary.recipient_reverse_charge,
-      eligible_itc: { taxable_value: Number(itmTaxable.toFixed(2)), cgst: Number(itmCgst.toFixed(2)), sgst: Number(itmSgst.toFixed(2)), igst: Number(itmIgst.toFixed(2)), cess: Number(itmCess.toFixed(2)), total_itc: Number((itmCgst + itmSgst + itmIgst + itmCess).toFixed(2)) },
-      ineligible_itc: { taxable_value: Number(ineligibleTaxable.toFixed(2)), cgst: Number(ineligibleCgst.toFixed(2)), sgst: Number(ineligibleSgst.toFixed(2)), igst: Number(ineligibleIgst.toFixed(2)), cess: Number(ineligibleCess.toFixed(2)), total_itc: Number((ineligibleCgst + ineligibleSgst + ineligibleIgst + ineligibleCess).toFixed(2)) },
-      unreviewed_itc: { taxable_value: Number(blockedTaxable.toFixed(2)), cgst: Number(blockedCgst.toFixed(2)), sgst: Number(blockedSgst.toFixed(2)), igst: Number(blockedIgst.toFixed(2)), cess: Number(blockedCess.toFixed(2)), total_itc: Number((blockedCgst + blockedSgst + blockedIgst + blockedCess).toFixed(2)) },
-      itc_warning: blockedTaxable || blockedCgst || blockedSgst || blockedIgst || blockedCess ? 'Unreviewed and blocked vendor bills are excluded from eligible ITC until accountant review.' : undefined,
-      purchase_reverse_charge_liability: { invoice_count: rcmPurchaseCount, cgst: Number(rcmPurchaseCgst.toFixed(2)), sgst: Number(rcmPurchaseSgst.toFixed(2)), igst: Number(rcmPurchaseIgst.toFixed(2)), cess: Number(rcmPurchaseCess.toFixed(2)), total_tax: Number((rcmPurchaseCgst + rcmPurchaseSgst + rcmPurchaseIgst + rcmPurchaseCess).toFixed(2)) },
+      eligible_itc: {
+        taxable_value: itmTaxable,
+        cgst: itmCgst,
+        sgst: itmSgst,
+        igst: itmIgst,
+        cess: itmCess,
+        total_itc: this.round(itmCgst + itmSgst + itmIgst + itmCess),
+        eligible_item_count: eligibleItemCount,
+        ineligible_item_count: ineligibleItemCount,
+      },
+      ineligible_itc: {
+        taxable_value: this.round(ineligibleTaxable),
+        cgst: this.round(ineligibleCgst),
+        sgst: this.round(ineligibleSgst),
+        igst: this.round(ineligibleIgst),
+        cess: this.round(ineligibleCess),
+        total_itc: this.round(ineligibleCgst + ineligibleSgst + ineligibleIgst + ineligibleCess),
+      },
+      unreviewed_itc: {
+        taxable_value: this.round(blockedTaxable),
+        cgst: this.round(blockedCgst),
+        sgst: this.round(blockedSgst),
+        igst: this.round(blockedIgst),
+        cess: this.round(blockedCess),
+        total_itc: this.round(blockedCgst + blockedSgst + blockedIgst + blockedCess),
+      },
+      itc_warning:
+        blockedTaxable || blockedCgst || blockedSgst || blockedIgst || blockedCess
+          ? 'Unreviewed and blocked vendor bills are excluded from eligible ITC until accountant review.'
+          : undefined,
+      purchase_reverse_charge_liability: {
+        invoice_count: rcmPurchaseCount,
+        cgst: this.round(rcmPurchaseCgst),
+        sgst: this.round(rcmPurchaseSgst),
+        igst: this.round(rcmPurchaseIgst),
+        cess: this.round(rcmPurchaseCess),
+        total_tax: this.round(rcmPurchaseCgst + rcmPurchaseSgst + rcmPurchaseIgst + rcmPurchaseCess),
+      },
       net_tax_position: {
-        cgst_payable: netCgst > 0 ? netCgst : 0,
-        cgst_credit: netCgst < 0 ? Math.abs(netCgst) : 0,
-        sgst_payable: netSgst > 0 ? netSgst : 0,
-        sgst_credit: netSgst < 0 ? Math.abs(netSgst) : 0,
-        igst_payable: netIgst > 0 ? netIgst : 0,
-        igst_credit: netIgst < 0 ? Math.abs(netIgst) : 0,
-        total_net_payable: Number(
-          ((netCgst > 0 ? netCgst : 0) + (netSgst > 0 ? netSgst : 0) + (netIgst > 0 ? netIgst : 0)).toFixed(2),
+        cgst_payable: cgstPayable,
+        cgst_credit:
+          netCgst < 0 ? Math.abs(netCgst) : 0,
+
+        sgst_payable: sgstPayable,
+        sgst_credit:
+          netSgst < 0 ? Math.abs(netSgst) : 0,
+
+        igst_payable: igstPayable,
+        igst_credit:
+          netIgst < 0 ? Math.abs(netIgst) : 0,
+
+        total_net_payable: this.round(
+          cgstPayable + sgstPayable + igstPayable,
         ),
       },
     };

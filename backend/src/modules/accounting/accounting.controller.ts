@@ -1,3 +1,4 @@
+
 import {
   Controller,
   Get,
@@ -6,19 +7,35 @@ import {
   Body,
   Query,
   UseGuards,
+  Req,
 } from '@nestjs/common';
-import { AccountingService, PostJournalDto } from './accounting.service';
+
+import { Request } from 'express';
+
+import {
+  AccountingService,
+  PostJournalDto,
+} from './accounting.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Role } from '../../shared/enums/role.enum';
+import { ReversalPermissionGuard } from '../auth/guards/reversal-permission.guard';
+import { RequireReversalPage } from '../auth/decorators/reversal-page.decorator';
+import { ReversalPage } from '../../shared/enums/reversal-page.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller()
 export class AccountingController {
-  constructor(private readonly accountingService: AccountingService) {}
+  constructor(
+    private readonly accountingService: AccountingService,
+    private readonly notificationsService: NotificationsService,
+  ) {}
 
+  // Chart of Accounts
   @Get('accounts')
   getAccounts() {
     return this.accountingService.getAccounts();
@@ -26,56 +43,150 @@ export class AccountingController {
 
   @Post('accounts')
   @Roles(Role.CEO)
-  createAccount(@Body() data: any) {
-    return this.accountingService.createAccount(data);
-  }
-
-  @Get('journals')
-  getJournals(@Query('page') page = '1', @Query('limit') limit = '20') {
-    return this.accountingService.getJournals(Number(page), Number(limit));
-  }
-
-  @Post('journals')
-  @Roles(Role.CEO, Role.ACCOUNTANT)
-  postJournal(@Body() dto: PostJournalDto, @CurrentUser() user: any) {
-    return this.accountingService.postJournalEntry({
-      ...dto,
-      created_by_id: user.id,
+  async createAccount(
+    @Body() data: any,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    const account = await this.accountingService.createAccount(
+      data,
+      user.id,
+      request.ip,
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'CHART_OF_ACCOUNTS_CREATED',
+      deduplicate: true,
+      message: `A chart of accounts entry ${account.id} has been created.`,
     });
+    return account;
   }
 
+  // Opening Balances
   @Post('opening-balances')
   @Roles(Role.CEO, Role.ACCOUNTANT)
-  postOpeningBalance(@Body() dto: Omit<PostJournalDto, 'source_type' | 'created_by_id'>, @CurrentUser() user: any) {
-    return this.accountingService.postOpeningBalance({ ...dto, created_by_id: user.id });
+  async postOpeningBalance(
+    @Body() dto: Omit<PostJournalDto, 'source_type' | 'created_by_id'>,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    const entry = await this.accountingService.postOpeningBalance(
+      {
+        ...dto,
+        created_by_id: user.id,
+      },
+      {
+        ip_address: request.ip,
+      },
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'JOURNAL_ENTRY_POSTED',
+      deduplicate: true,
+      message: `Opening balance journal ${entry.entry_number || entry.id} has been posted successfully.`,
+    });
+    return entry;
   }
 
-  @Post('journals/:id/reverse')
-  @Roles(Role.CEO)
-  reverseJournal(
-    @Param('id') id: string,
-    @Body() body: { reason?: string; posting_date?: string },
-    @CurrentUser() user: any,
+  // Journal Register
+  @Get('journals')
+  getJournals(
+    @Query('page') page = '1',
+    @Query('limit') limit = '20',
+    @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.accountingService.reverseJournalEntry(
-      id,
-      user.id,
-      body?.reason || 'Manual reversal',
-      body?.posting_date,
+    return this.accountingService.getJournals(
+      Number(page),
+      Number(limit),
+      financialYearId,
     );
   }
 
+  // Post Journal Entry
+  @Post('journals')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  async postJournal(
+    @Body() dto: PostJournalDto,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    const entry = await this.accountingService.postJournalEntry(
+      {
+        ...dto,
+        created_by_id: user.id,
+      },
+      undefined,
+      {
+        ip_address: request.ip,
+      },
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'JOURNAL_ENTRY_POSTED',
+      deduplicate: true,
+      message: `Journal Entry ${entry.entry_number || entry.id} has been posted successfully.`,
+    });
+    return entry;
+  }
+
+  // Reverse Journal Entry
+  @Post('journals/:id/reverse')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  @RequireReversalPage(ReversalPage.JOURNAL_ENTRIES)
+  @UseGuards(ReversalPermissionGuard)
+  async reverseJournal(
+    @Param('id') id: string,
+    @Body() body: { reason?: string; posting_date?: string },
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    const reason = body?.reason || 'Manual reversal';
+    const reversal = await this.accountingService.reverseJournalEntry(
+      id,
+      user.id,
+      reason,
+      body?.posting_date,
+      undefined,
+      request.ip,
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'JOURNAL_ENTRY_REVERSED',
+      deduplicate: true,
+      message: `Journal Entry ${id} has been reversed and a reversal entry ${reversal.entry_number || reversal.id} was created successfully.`,
+    });
+    return reversal;
+  }
+
+  // General Ledger
   @Get('ledger/:accountId')
   getLedger(
     @Param('accountId') accountId: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+    @CurrentUser() user?: any,
+    @Req() request?: Request,
   ) {
-    return this.accountingService.getLedger(accountId, startDate, endDate);
+    return this.accountingService.getLedger(
+      accountId,
+      startDate,
+      endDate,
+      financialYearId,
+      user
+        ? {
+            user_id: user.id,
+            ip_address: request?.ip,
+          }
+        : undefined,
+    );
   }
 
+  // Trial Balance
   @Get('reports/trial-balance')
-  getTrialBalance(@Query('asOfDate') asOfDate?: string) {
-    return this.accountingService.getTrialBalance(asOfDate);
+  getTrialBalance(
+    @Query('asOfDate') asOfDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.accountingService.getTrialBalance(
+      asOfDate,
+      financialYearId,
+    );
   }
 }

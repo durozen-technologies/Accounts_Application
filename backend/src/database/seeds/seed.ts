@@ -170,17 +170,19 @@ async function runSeed() {
     { code: '1200', name: 'Input CGST', account_type: AccountType.ASSET, is_system_account: true },
     { code: '1201', name: 'Input SGST', account_type: AccountType.ASSET, is_system_account: true },
     { code: '1202', name: 'Input IGST', account_type: AccountType.ASSET, is_system_account: true },
-    { code: '1300', name: 'Fixed Assets', account_type: AccountType.ASSET, is_system_account: true },
+    { code: '1400', name: 'Vendor Advances', account_type: AccountType.ASSET, is_system_account: true },
     { code: '2000', name: 'Accounts Payable', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2100', name: 'Output CGST', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2101', name: 'Output SGST', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2102', name: 'Output IGST', account_type: AccountType.LIABILITY, is_system_account: true },
+    { code: '2103', name: 'Output GST Cess', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2200', name: 'Salary Payable', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2300', name: 'Statutory Payables', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2400', name: 'Employee Deductions Payable', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '2500', name: 'Customer Advances', account_type: AccountType.LIABILITY, is_system_account: true },
     { code: '3000', name: "Owner's Capital / Equity", account_type: AccountType.EQUITY, is_system_account: true },
     { code: '3100', name: 'Retained Earnings', account_type: AccountType.EQUITY, is_system_account: true },
+    { code: '3200', name: 'Opening Balance Equity', account_type: AccountType.EQUITY, is_system_account: true },
     { code: '4000', name: 'Service Revenue', account_type: AccountType.INCOME, is_system_account: true },
     { code: '4100', name: 'Other Income', account_type: AccountType.INCOME, is_system_account: true },
     { code: '5000', name: 'Employee Salary Expense', account_type: AccountType.EXPENSE, is_system_account: true },
@@ -266,6 +268,9 @@ async function runSeed() {
   }
 
   // 7. Expense Categories
+  // Every active expense category must point to an active EXPENSE ledger.
+  // Hardware purchases are routed to operating expenses by default; capital
+  // purchases must select a separate ASSET ledger in the expense form.
   const categories = [
     { name: 'Office Rent', code: '5100' },
     { name: 'Electricity and Utilities', code: '5200' },
@@ -275,7 +280,7 @@ async function runSeed() {
     { name: 'Marketing and Advertising', code: '5300' },
     { name: 'Software Subscriptions', code: '5400' },
     { name: 'Office Maintenance', code: '5600' },
-    { name: 'Hardware and Equipment', code: '1300' },
+    { name: 'Hardware and Equipment', code: '5600' },
     { name: 'Professional Fees', code: '5600' },
     { name: 'Bank Charges', code: '5600' },
     { name: 'Training', code: '5600' },
@@ -283,16 +288,42 @@ async function runSeed() {
   ];
 
   for (const c of categories) {
-    const existing = await expCatRepo.findOne({ where: { name: c.name } });
-    if (!existing) {
-      const acc = coaMap.get(c.code);
-      await expCatRepo.save(
-        expCatRepo.create({
-          name: c.name,
-          account_id: acc ? acc.id : null,
-        }),
+    const ledger = coaMap.get(c.code);
+
+    if (!ledger || ledger.account_type !== AccountType.EXPENSE || !ledger.is_active) {
+      console.warn(
+        `Skipping expense category ${c.name}: active EXPENSE ledger ${c.code} is unavailable.`,
       );
+      continue;
     }
+
+    let existing = await expCatRepo.findOne({ where: { name: c.name } });
+
+    if (!existing) {
+      existing = expCatRepo.create({
+        name: c.name,
+        account_id: ledger.id,
+        is_active: true,
+      });
+    } else if (!existing.account_id) {
+      existing.account_id = ledger.id;
+      existing.is_active = true;
+    } else {
+      const linkedAccount = await coaRepo.findOne({
+        where: { id: existing.account_id },
+      });
+
+      if (
+        !linkedAccount ||
+        linkedAccount.account_type !== AccountType.EXPENSE ||
+        !linkedAccount.is_active
+      ) {
+        existing.account_id = ledger.id;
+        existing.is_active = true;
+      }
+    }
+
+    await expCatRepo.save(existing);
   }
 
   // 8. Sample Employees

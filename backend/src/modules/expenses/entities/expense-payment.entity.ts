@@ -58,7 +58,6 @@ export class ExpensePayment extends BaseEntity {
 
   @Column({ type: 'jsonb', nullable: true })
   response_snapshot: Record<string, unknown> | null;
-
   @Column({ type: 'text', nullable: true })
   reversal_reason: string | null;
 

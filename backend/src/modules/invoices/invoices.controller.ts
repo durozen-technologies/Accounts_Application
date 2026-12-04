@@ -8,17 +8,31 @@ import {
   Body,
   UseGuards,
   Res,
+  Headers,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { InvoicesService } from './invoices.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
+import {
+  CreateCreditNoteDto,
+  CreateInvoiceDto,
+  RecordInvoicePaymentDto,
+  UpdateInvoiceDto,
+} from './dto/invoice.dto';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('invoices')
 export class InvoicesController {
-  constructor(private readonly invoicesService: InvoicesService) {}
+  constructor(
+    private readonly invoicesService: InvoicesService,
+    private readonly notificationsService: NotificationsService,
+  ) {}
 
   @Get()
   findAll() {
@@ -26,7 +40,7 @@ export class InvoicesController {
   }
 
   @Post()
-  createDraft(@Body() data: any, @CurrentUser() user: any) {
+  createDraft(@Body() data: CreateInvoiceDto, @CurrentUser() user: any) {
     return this.invoicesService.createDraft(data, user.id);
   }
 
@@ -49,7 +63,7 @@ export class InvoicesController {
   @Put(':id')
   updateDraft(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: UpdateInvoiceDto,
     @CurrentUser() user: any,
   ) {
     return this.invoicesService.updateDraft(id, data, user.id);
@@ -61,17 +75,37 @@ export class InvoicesController {
   }
 
   @Post(':id/post')
-  postInvoice(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.invoicesService.postInvoice(id, user.id);
+  async postInvoice(@Param('id') id: string, @CurrentUser() user: any) {
+    const invoice = await this.invoicesService.postInvoice(id, user.id);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'SALES_INVOICE_POSTED',
+      deduplicate: true,
+      message: invoice.invoice_number
+        ? `Sales Invoice ${invoice.invoice_number} has been posted successfully.`
+        : `Sales Invoice ${invoice.id} has been posted successfully.`,
+    });
+    return invoice;
   }
 
   @Post(':id/cancel')
-  cancelInvoice(
+  async cancelInvoice(
     @Param('id') id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: any,
   ) {
-    return this.invoicesService.cancelInvoice(id, reason || 'Cancelled by user', user.id);
+    const invoice = await this.invoicesService.cancelInvoice(
+      id,
+      reason || 'Cancelled by user',
+      user.id,
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'SALES_INVOICE_CANCELLED',
+      deduplicate: true,
+      message: invoice.invoice_number
+        ? `Sales Invoice ${invoice.invoice_number} has been cancelled.`
+        : `Sales Invoice ${invoice.id} has been cancelled.`,
+    });
+    return invoice;
   }
 
   @Get(':id/payments')
@@ -80,18 +114,30 @@ export class InvoicesController {
   }
 
   @Post(':id/payments')
-  recordPayment(
+  async recordPayment(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: RecordInvoicePaymentDto,
     @CurrentUser() user: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
-    return this.invoicesService.recordPayment(id, data, user.id);
+    const payment = await this.invoicesService.recordPayment(
+      id,
+      data,
+      user.id,
+      idempotencyKey,
+    );
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'CUSTOMER_PAYMENT_RECORDED',
+      deduplicate: true,
+      message: `Customer payment ${payment.id || id} has been recorded successfully.`,
+    });
+    return payment;
   }
 
   @Post(':id/credit-notes')
   createCreditNote(
     @Param('id') id: string,
-    @Body() data: any,
+    @Body() data: CreateCreditNoteDto,
     @CurrentUser() user: any,
   ) {
     return this.invoicesService.createCreditNote(id, data, user.id);

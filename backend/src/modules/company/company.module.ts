@@ -9,6 +9,7 @@ import { CompanyService } from './company.service';
 import { CompanyController } from './company.controller';
 
 import { AuditModule } from '../audit/audit.module';
+import { FinancialYearsModule } from '../financial-years/financial-years.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { AuditModule } from '../audit/audit.module';
       FinancialYear,
     ]),
     AuditModule,
+    FinancialYearsModule,
   ],
   controllers: [CompanyController],
   providers: [CompanyService],

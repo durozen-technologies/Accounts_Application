@@ -7,9 +7,16 @@ import {
   UseGuards,
   ParseUUIDPipe,
   BadRequestException,
+  ForbiddenException,
+  Req,
 } from '@nestjs/common';
 
-import { AuditService } from './audit.service';
+import { Request } from 'express';
+
+import {
+  AuditService,
+  AuditModule,
+} from './audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -24,7 +31,6 @@ export class AuditController {
     private readonly auditService: AuditService,
   ) {}
 
-  // Validate positive integer query parameters.
   private parsePositiveInteger(
     value: string | undefined,
     defaultValue: number,
@@ -36,10 +42,7 @@ export class AuditController {
 
     const parsed = Number(value);
 
-    if (
-      !Number.isInteger(parsed) ||
-      parsed < 1
-    ) {
+    if (!Number.isInteger(parsed) || parsed < 1) {
       throw new BadRequestException(
         `${fieldName} must be a positive integer`,
       );
@@ -48,7 +51,6 @@ export class AuditController {
     return parsed;
   }
 
-  // Validate YYYY-MM-DD dates.
   private parseDate(
     value: string | undefined,
     fieldName: string,
@@ -77,11 +79,65 @@ export class AuditController {
     return parsed;
   }
 
+  private parseModule(
+    value: string | undefined,
+  ): AuditModule {
+    if (value === undefined || value === '') {
+      return 'all';
+    }
+
+    const normalized = value.trim().toLowerCase();
+
+    const allowedModules: AuditModule[] = [
+      'customers',
+      'vendors',
+      'expenses',
+      'invoices',
+      'employees',
+      'payroll',
+      'reports',
+      'accounting',
+      'journals',
+      'chart_of_accounts',
+      'general_ledger',
+      'all',
+    ];
+
+    if (!allowedModules.includes(normalized as AuditModule)) {
+      throw new BadRequestException(
+        'Invalid audit module. Allowed values: customers, vendors, expenses, invoices, employees, payroll, reports, accounting, journals, chart_of_accounts, general_ledger, all',
+      );
+    }
+
+    return normalized as AuditModule;
+  }
+
   // GET /api/v1/audit
-  // CEO can filter and paginate audit records.
+  //
+  // CEO:
+  // - Can see all users' activities.
+  //
+  // Accountant:
+  // - Can only see their own activities.
+  //
+  // Module:
+  // - customers
+  // - vendors
+  // - expenses
+  // - invoices
+  // - employees
+  // - payroll
+  // - reports
+  // - accounting
+  // - journals
+  // - chart_of_accounts
+  // - general_ledger
+  // - all
+
   @Get()
-  @Roles(Role.CEO)
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   async findAll(
+    @Req() req: Request,
     @Query('action') action?: string,
     @Query('entityType') entityType?: string,
     @Query('userId') userId?: string,
@@ -89,7 +145,24 @@ export class AuditController {
     @Query('endDate') endDate?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('module') module?: string,
   ) {
+    const role = req.user?.['role'] as Role;
+
+    const authenticatedUserId =
+      req.user?.['id'] as string;
+
+    if (
+      role === Role.ACCOUNTANT &&
+      !authenticatedUserId
+    ) {
+      throw new ForbiddenException(
+        'Unable to identify the authenticated user',
+      );
+    }
+
+    const parsedModule = this.parseModule(module);
+
     const parsedPage = this.parsePositiveInteger(
       page,
       1,
@@ -147,10 +220,16 @@ export class AuditController {
       );
     }
 
+    const effectiveUserId =
+      role === Role.ACCOUNTANT
+        ? authenticatedUserId
+        : userId?.trim();
+
     return this.auditService.findAll({
       action: action?.trim().toUpperCase(),
       entityType: entityType?.trim().toUpperCase(),
-      userId: userId?.trim(),
+      module: parsedModule,
+      userId: effectiveUserId,
       startDate: parsedStartDate,
       endDateExclusive,
       page: parsedPage,
@@ -158,23 +237,44 @@ export class AuditController {
     });
   }
 
-  // GET /api/v1/audit/entity/USER/{uuid}
-  // Retrieve history for a particular entity.
+  // GET /api/v1/audit/entity/:entityType/:entityId
+
   @Get('entity/:entityType/:entityId')
-  @Roles(Role.CEO)
+  @Roles(Role.CEO, Role.ACCOUNTANT)
   async findByEntity(
+    @Req() req: Request,
     @Param('entityType') entityType: string,
     @Param('entityId', ParseUUIDPipe) entityId: string,
   ) {
+    const role = req.user?.['role'] as Role;
+
+    const authenticatedUserId =
+      req.user?.['id'] as string;
+
+    if (
+      role === Role.ACCOUNTANT &&
+      !authenticatedUserId
+    ) {
+      throw new ForbiddenException(
+        'Unable to identify the authenticated user',
+      );
+    }
+
     if (!entityType.trim()) {
       throw new BadRequestException(
         'Entity type is required',
       );
     }
 
+    const effectiveUserId =
+      role === Role.ACCOUNTANT
+        ? authenticatedUserId
+        : undefined;
+
     return this.auditService.findByEntity(
       entityType.trim().toUpperCase(),
       entityId,
+      effectiveUserId,
     );
   }
 }

@@ -259,6 +259,7 @@ async function main() {
       if (destinationLedger) await coaRepository.delete({ id: destinationLedger.id });
       if (contraLedger) await coaRepository.delete({ id: contraLedger.id });
       if (ownsFinancialYear && financialYear) await financialYearRepository.delete({ id: financialYear.id });
+      await dataSource.query('DELETE FROM audit_logs WHERE user_id = $1', [user.id]);
       await userRepository.delete({ id: user.id });
     }
     await app.close();

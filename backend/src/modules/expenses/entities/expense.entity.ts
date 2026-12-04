@@ -1,8 +1,11 @@
-import { Entity, Column, ManyToOne, JoinColumn } from 'typeorm';
+
+import {
+  Entity,
+  Column,
+  ManyToOne,
+  JoinColumn,
+} from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
-import { ExpenseType } from '../../../shared/enums/expense-type.enum';
-import { ExpenseStatus } from '../../../shared/enums/expense-status.enum';
-import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
 import { ExpenseCategory } from './expense-category.entity';
 import { Vendor } from '../../vendors/entities/vendor.entity';
 import { CashBankAccount } from '../../cash-bank/entities/cash-bank-account.entity';
@@ -10,6 +13,9 @@ import { JournalEntry } from '../../accounting/entities/journal-entry.entity';
 import { FinancialYear } from '../../company/entities/financial-year.entity';
 import { User } from '../../users/entities/user.entity';
 import { Employee } from '../../employees/entities/employee.entity';
+import { ExpenseType } from '../../../shared/enums/expense-type.enum';
+import { ExpenseStatus } from '../../../shared/enums/expense-status.enum';
+import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
 
 export enum RecurringFrequency {
   DAILY = 'DAILY',
@@ -57,25 +63,39 @@ export class Expense extends BaseEntity {
   @Column({ type: 'uuid', nullable: true })
   payment_account_id: string | null;
 
-  @Column({ type: 'enum', enum: PaymentMode, nullable: true })
+  @Column({
+    type: 'enum',
+    enum: PaymentMode,
+    nullable: true,
+  })
   payment_mode: PaymentMode | null;
 
   @Column({ nullable: true })
-  bill_number: string;
+  bill_number: string | null;
 
   @Column({ type: 'text', nullable: true })
   attachment_path: string | null;
 
   @Column({ type: 'text', nullable: true })
-  remarks: string;
+  remarks: string | null;
 
-  @Column({ type: 'enum', enum: ExpenseType, default: ExpenseType.CASH_BANK })
+  @Column({
+    type: 'enum',
+    enum: ExpenseType,
+  })
   expense_type: ExpenseType;
 
-  @Column({ type: 'enum', enum: ExpenseStatus, default: ExpenseStatus.DRAFT })
+  @Column({
+    type: 'enum',
+    enum: ExpenseStatus,
+  })
   status: ExpenseStatus;
 
-  @Column({ type: 'enum', enum: RecurringFrequency, nullable: true })
+  @Column({
+    type: 'enum',
+    enum: RecurringFrequency,
+    nullable: true,
+  })
   recurring_frequency: RecurringFrequency | null;
 
   @Column({ type: 'date', nullable: true })

@@ -1,3 +1,4 @@
+
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
@@ -15,6 +16,7 @@ import { ExpensesController } from './expenses.controller';
 
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
+import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [
@@ -27,6 +29,7 @@ import { CompanyModule } from '../company/company.module';
     ]),
     AccountingModule,
     CompanyModule,
+    AuditModule,
   ],
   controllers: [ExpensesController],
   providers: [

@@ -1,3 +1,4 @@
+
 import {
   Injectable,
   UnauthorizedException,
@@ -133,6 +134,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       email: user.email,
       role: user.role,
       sid: session.id,
+      reversal_page_permissions: user.reversal_page_permissions,
     };
   }
 

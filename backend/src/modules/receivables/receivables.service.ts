@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
@@ -11,39 +12,17 @@ import { Invoice } from '../invoices/entities/invoice.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { AccountType } from '../../shared/enums/account-type.enum';
 import { Customer } from '../customers/entities/customer.entity';
 import { AuditService } from '../audit/audit.service';
+import { CreateReceiptDto, AllocateAdvanceDto, ReverseReceiptDto } from './dto/receipt.dto';
+import { PaymentMode } from '../../shared/enums/payment-mode.enum';
 import PDFDocument = require('pdfkit');
-
-export interface CreateReceiptDto {
-  customer_id: string;
-  payment_date: Date;
-  amount: number;
-  payment_mode: any;
-  receiving_account_id: string;
-  reference_number?: string;
-  remarks?: string;
-  allocations?: {
-    invoice_id: string;
-    allocated_amount: number;
-  }[];
-  idempotency_key?: string;
-}
-
-export interface AllocateAdvanceDto {
-  allocations: {
-    invoice_id: string;
-    allocated_amount: number;
-  }[];
-}
-
-export interface ReverseReceiptDto {
-  reason: string;
-}
 
 @Injectable()
 export class ReceivablesService {
@@ -63,6 +42,31 @@ export class ReceivablesService {
     private readonly auditService: AuditService,
     private readonly dataSource: DataSource,
   ) {}
+
+  private toDateOnly(value: string | Date | null | undefined): string | null {
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  }
+
+  private formatFinancialYearDate(value: string | Date): string {
+    const dateOnly = this.toDateOnly(value);
+    if (!dateOnly) return 'Invalid date';
+    const [year, month, day] = dateOnly.split('-');
+    const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(month) - 1];
+    return `${day}-${monthName}-${year}`;
+  }
+
+  private validateReceiptDate(paymentDate: string | Date, financialYear: FinancialYear): void {
+    const date = this.toDateOnly(paymentDate);
+    const startDate = this.toDateOnly(financialYear.start_date);
+    const endDate = this.toDateOnly(financialYear.end_date);
+    if (!date || !startDate || !endDate || date < startDate || date > endDate) {
+      throw new BadRequestException(
+        `Receipt Date must be within the active Financial Year (${this.formatFinancialYearDate(financialYear.start_date)} to ${this.formatFinancialYearDate(financialYear.end_date)}).`,
+      );
+    }
+  }
 
   async findAll(customerId?: string): Promise<CustomerPayment[]> {
     const where: any = {};
@@ -112,12 +116,63 @@ export class ReceivablesService {
 
   async createReceipt(dto: CreateReceiptDto, userId: string, idempotencyKey?: string): Promise<CustomerPayment> {
     const key = idempotencyKey || dto.idempotency_key;
-    if (key) {
-      const existing = await this.paymentRepository.findOne({
-        where: { idempotency_key: key },
-        relations: ['customer', 'receiving_account', 'allocations', 'allocations.invoice', 'journal_entry'],
-      });
-      if (existing) return existing;
+    if (!key || key.length < 8 || key.length > 128) {
+      throw new BadRequestException('A valid idempotency key is required to create a receipt.');
+    }
+
+    const amount = Number(dto.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Amount must be a valid number greater than zero.');
+    }
+    if (amount > 500000) {
+      throw new BadRequestException('Receipt amount cannot exceed ₹5,00,000.');
+    }
+    if (!Object.values(PaymentMode).includes(dto.payment_mode)) {
+      throw new BadRequestException('A valid payment mode is required.');
+    }
+    const paymentDate = new Date(dto.payment_date);
+    if (!dto.payment_date || Number.isNaN(paymentDate.getTime())) {
+      throw new BadRequestException('A valid payment date is required.');
+    }
+    if (dto.reference_number && dto.reference_number.trim().length > 100) {
+      throw new BadRequestException('Reference / UTR number must not exceed 100 characters');
+    }
+
+    const matchesIdempotentRequest = (existing: CustomerPayment) => {
+      const requestDate = paymentDate.toISOString().slice(0, 10);
+      const existingDate = new Date(existing.payment_date).toISOString().slice(0, 10);
+      const allocationsMatch =
+        !dto.allocations?.length ||
+        ((existing.allocations || []).length === dto.allocations.length &&
+          dto.allocations.every((allocation) =>
+            (existing.allocations || []).some(
+              (existingAllocation) =>
+                existingAllocation.invoice_id === allocation.invoice_id &&
+                Number(existingAllocation.allocated_amount) === Number(allocation.allocated_amount),
+            ),
+          ));
+      return (
+        existing.customer_id === dto.customer_id &&
+        Number(existing.amount) === amount &&
+        existing.payment_mode === dto.payment_mode &&
+        existing.receiving_account_id === dto.receiving_account_id &&
+        existingDate === requestDate &&
+        existing.reference_number === (dto.reference_number || null) &&
+        allocationsMatch
+      );
+    };
+
+    const existing = key
+      ? await this.paymentRepository.findOne({
+          where: { idempotency_key: key },
+          relations: ['customer', 'receiving_account', 'allocations', 'allocations.invoice', 'journal_entry'],
+        })
+      : null;
+    if (existing) {
+      if (!matchesIdempotentRequest(existing)) {
+        throw new ConflictException('Idempotency key was already used for a different receipt.');
+      }
+      return existing;
     }
 
     if (!dto.customer_id) throw new BadRequestException('Customer is required');
@@ -126,6 +181,7 @@ export class ReceivablesService {
 
     const activeFy = await this.companyService.getActiveFinancialYear();
     if (!activeFy) throw new BadRequestException('No active financial year found');
+    this.validateReceiptDate(paymentDate, activeFy);
 
     const receivingAccount = await this.bankAccountRepository.findOne({
       where: { id: dto.receiving_account_id },
@@ -146,11 +202,7 @@ export class ReceivablesService {
       });
     }
 
-    const totalAmount = Number(Number(dto.amount).toFixed(2));
-    if (totalAmount <= 0) throw new BadRequestException('Amount must be greater than zero');
-    if (dto.reference_number && dto.reference_number.trim().length > 100) {
-      throw new BadRequestException('Reference / UTR number must not exceed 100 characters');
-    }
+    const totalAmount = Number(amount.toFixed(2));
 
     // Validate allocations
     let allocatedTotal = 0;
@@ -174,8 +226,11 @@ export class ReceivablesService {
     if (requestedAllocations.length > 0) {
       const allocationByInvoice = new Map<string, number>();
       for (const alloc of requestedAllocations) {
-        const allocAmount = Number(Number(alloc.allocated_amount).toFixed(2));
-        if (allocAmount <= 0) continue;
+        const rawAllocation = Number(alloc.allocated_amount);
+        if (!Number.isFinite(rawAllocation) || rawAllocation <= 0) {
+          throw new BadRequestException('Allocation amounts must be valid positive numbers.');
+        }
+        const allocAmount = Number(rawAllocation.toFixed(2));
         allocationByInvoice.set(
           alloc.invoice_id,
           Number(((allocationByInvoice.get(alloc.invoice_id) || 0) + allocAmount).toFixed(2)),
@@ -211,15 +266,36 @@ export class ReceivablesService {
 
     const unallocatedAmount = Number((totalAmount - allocatedTotal).toFixed(2));
 
-    const paymentId = await this.dataSource.transaction(async (manager) => {
-      const count = await manager.count(CustomerPayment);
-      const receiptNumber = `DZT/REC/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
+    let paymentId: string;
+    try {
+      paymentId = await this.dataSource.transaction(async (manager) => {
+      const lockedFinancialYear = await manager.findOne(FinancialYear, {
+        where: { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedFinancialYear) {
+        throw new BadRequestException('Active financial year not found');
+      }
+      this.validateReceiptDate(paymentDate, lockedFinancialYear);
+
+      const lockedReceivingAccount = await manager.findOne(CashBankAccount, {
+        where: { id: receivingAccount.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedReceivingAccount) {
+        throw new BadRequestException('Receiving cash/bank account not found');
+      }
+
+      const count = await manager.count(CustomerPayment, {
+        where: { financial_year_id: lockedFinancialYear.id },
+      });
+      const receiptNumber = `DZT/REC/${lockedFinancialYear.name}/${String(count + 1).padStart(4, '0')}`;
 
       // 1. Create CustomerPayment record
       const payment = manager.create(CustomerPayment, {
         receipt_number: receiptNumber,
         customer_id: dto.customer_id,
-        payment_date: dto.payment_date || new Date(),
+        payment_date: paymentDate,
         amount: totalAmount,
         unallocated_amount: unallocatedAmount,
         payment_mode: dto.payment_mode,
@@ -227,15 +303,32 @@ export class ReceivablesService {
         reference_number: dto.reference_number,
         remarks: dto.remarks,
         status: PaymentStatus.POSTED,
-        financial_year_id: activeFy.id,
+        financial_year_id: lockedFinancialYear.id,
         created_by_id: userId,
         idempotency_key: key || null,
       });
       const savedPayment = await manager.save(payment);
 
       // 2. Process Allocations & update invoices
-      for (const item of validatedAllocations) {
-        const inv = item.invoice;
+      for (const item of [...validatedAllocations].sort((a, b) =>
+        a.invoice.id.localeCompare(b.invoice.id),
+      )) {
+        const inv = await manager.findOne(Invoice, {
+          where: { id: item.invoice.id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!inv) throw new BadRequestException(`Invoice not found: ${item.invoice.id}`);
+        if (inv.customer_id !== dto.customer_id) {
+          throw new BadRequestException(`Invoice ${inv.invoice_number} does not belong to selected customer`);
+        }
+        if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
+          throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
+        }
+        if (item.amount > Number(inv.balance_due) + 0.01) {
+          throw new BadRequestException(
+            `Allocated amount ₹${item.amount} exceeds invoice ${inv.invoice_number} remaining balance due ₹${inv.balance_due}`,
+          );
+        }
         const allocAmount = item.amount;
 
         const allocation = manager.create(PaymentAllocation, {
@@ -251,7 +344,12 @@ export class ReceivablesService {
           inv.status = InvoiceStatus.PAID;
           inv.balance_due = 0;
         } else {
-          inv.status = InvoiceStatus.PARTIALLY_PAID;
+          const dueDate = new Date(inv.due_date).toISOString().slice(0, 10);
+          const today = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+          }).format(new Date());
+          inv.status =
+            dueDate < today ? InvoiceStatus.OVERDUE : InvoiceStatus.PARTIALLY_PAID;
         }
         await manager.save(inv);
       }
@@ -262,7 +360,7 @@ export class ReceivablesService {
       // Credit: Customer Advances = unallocatedAmount (if unallocatedAmount > 0)
       const lines: { account_id: string; debit: number; credit: number }[] = [
         {
-          account_id: receivingAccount.ledger_account_id,
+          account_id: lockedReceivingAccount.ledger_account_id,
           debit: totalAmount,
           credit: 0,
         },
@@ -286,10 +384,10 @@ export class ReceivablesService {
 
       const journalEntry = await this.accountingService.postJournalEntry({
         narration: `Receipt ${receiptNumber} from customer${unallocatedAmount > 0 ? ` (includes ₹${unallocatedAmount} advance)` : ''}`,
-        posting_date: dto.payment_date || new Date(),
+        posting_date: paymentDate,
         source_type: JournalSourceType.RECEIPT,
         source_id: savedPayment.id,
-        financial_year_id: activeFy.id,
+        financial_year_id: lockedFinancialYear.id,
         created_by_id: userId,
         idempotency_key: key ? `receipt-journal:${key}` : undefined,
         lines,
@@ -299,13 +397,25 @@ export class ReceivablesService {
       await manager.save(savedPayment);
 
       // 4. Update bank account balance
-      receivingAccount.current_balance = Number(
-        (Number(receivingAccount.current_balance) + totalAmount).toFixed(2),
+      lockedReceivingAccount.current_balance = Number(
+        (Number(lockedReceivingAccount.current_balance) + totalAmount).toFixed(2),
       );
-      await manager.save(receivingAccount);
+      await manager.save(lockedReceivingAccount);
 
-      return savedPayment.id;
-    });
+        return savedPayment.id;
+      });
+    } catch (error: any) {
+      if (key && (error?.driverError?.code === '23505' || error?.code === '23505')) {
+        const concurrentReceipt = await this.paymentRepository.findOne({
+          where: { idempotency_key: key },
+          relations: ['customer', 'receiving_account', 'allocations', 'allocations.invoice', 'journal_entry'],
+        });
+        if (concurrentReceipt && matchesIdempotentRequest(concurrentReceipt)) {
+          return concurrentReceipt;
+        }
+      }
+      throw error;
+    }
 
     await this.auditService.log({
       user_id: userId,
@@ -352,45 +462,66 @@ export class ReceivablesService {
     const advanceAccount = await this.accountingService.getAccountByCode('2500');
     if (!advanceAccount) throw new BadRequestException('Customer Advances account (2500) not found');
 
-    let totalAllocating = 0;
-    const validatedAllocations: { invoice: Invoice; amount: number }[] = [];
-
+    const allocationByInvoice = new Map<string, number>();
     for (const alloc of dto.allocations) {
-      const allocAmount = Number(Number(alloc.allocated_amount).toFixed(2));
-      if (allocAmount <= 0) continue;
-
-      const inv = await this.invoiceRepository.findOne({ where: { id: alloc.invoice_id } });
-      if (!inv) throw new BadRequestException(`Invoice not found: ${alloc.invoice_id}`);
-      if (inv.customer_id !== payment.customer_id) {
-        throw new BadRequestException(`Invoice ${inv.invoice_number} does not belong to receipt customer`);
+      const rawAmount = Number(alloc.allocated_amount);
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        throw new BadRequestException('Allocation amounts must be valid positive numbers.');
       }
-      if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
-        throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
-      }
-      if (allocAmount > Number(inv.balance_due) + 0.01) {
-        throw new BadRequestException(
-          `Allocated amount ₹${allocAmount} exceeds invoice ${inv.invoice_number} balance due ₹${inv.balance_due}`,
-        );
-      }
-
-      totalAllocating += allocAmount;
-      validatedAllocations.push({ invoice: inv, amount: allocAmount });
-    }
-
-    totalAllocating = Number(totalAllocating.toFixed(2));
-    if (totalAllocating > availableAdvance + 0.01) {
-      throw new BadRequestException(
-        `Total allocation (₹${totalAllocating}) exceeds available advance (₹${availableAdvance})`,
+      allocationByInvoice.set(
+        alloc.invoice_id,
+        Number(((allocationByInvoice.get(alloc.invoice_id) || 0) + rawAmount).toFixed(2)),
       );
     }
 
+    const requestedTotal = Number(
+      Array.from(allocationByInvoice.values()).reduce((sum, amount) => sum + amount, 0).toFixed(2),
+    );
+    if (requestedTotal > availableAdvance + 0.01) {
+      throw new BadRequestException(
+        `Total allocation (₹${requestedTotal}) exceeds available advance (₹${availableAdvance})`,
+      );
+    }
+
+    let totalAllocating = 0;
     await this.dataSource.transaction(async (manager) => {
-      for (const item of validatedAllocations) {
-        const inv = item.invoice;
-        const allocAmount = item.amount;
+      const lockedPayment = await manager.findOne(CustomerPayment, {
+        where: { id: payment.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedPayment || lockedPayment.status !== PaymentStatus.POSTED) {
+        throw new BadRequestException('Only posted receipts can be allocated');
+      }
+
+      const currentAvailableAdvance = Number(lockedPayment.unallocated_amount) || 0;
+      if (requestedTotal > currentAvailableAdvance + 0.01) {
+        throw new BadRequestException(
+          `Total allocation (₹${requestedTotal}) exceeds available advance (₹${currentAvailableAdvance})`,
+        );
+      }
+
+      for (const [invoiceId, allocAmount] of Array.from(allocationByInvoice.entries()).sort(
+        ([left], [right]) => left.localeCompare(right),
+      )) {
+        const inv = await manager.findOne(Invoice, {
+          where: { id: invoiceId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!inv) throw new BadRequestException(`Invoice not found: ${invoiceId}`);
+        if (inv.customer_id !== lockedPayment.customer_id) {
+          throw new BadRequestException(`Invoice ${inv.invoice_number} does not belong to receipt customer`);
+        }
+        if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
+          throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
+        }
+        if (allocAmount > Number(inv.balance_due) + 0.01) {
+          throw new BadRequestException(
+            `Allocated amount ₹${allocAmount} exceeds invoice ${inv.invoice_number} balance due ₹${inv.balance_due}`,
+          );
+        }
 
         const allocation = manager.create(PaymentAllocation, {
-          payment_id: payment.id,
+          payment_id: lockedPayment.id,
           invoice_id: inv.id,
           allocated_amount: allocAmount,
         });
@@ -402,20 +533,29 @@ export class ReceivablesService {
           inv.status = InvoiceStatus.PAID;
           inv.balance_due = 0;
         } else {
-          inv.status = InvoiceStatus.PARTIALLY_PAID;
+          const dueDate = new Date(inv.due_date).toISOString().slice(0, 10);
+          const today = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+          }).format(new Date());
+          inv.status =
+            dueDate < today ? InvoiceStatus.OVERDUE : InvoiceStatus.PARTIALLY_PAID;
         }
         await manager.save(inv);
+        totalAllocating += allocAmount;
       }
 
-      payment.unallocated_amount = Number((availableAdvance - totalAllocating).toFixed(2));
-      await manager.save(payment);
+      totalAllocating = Number(totalAllocating.toFixed(2));
+      lockedPayment.unallocated_amount = Number(
+        (currentAvailableAdvance - totalAllocating).toFixed(2),
+      );
+      await manager.save(lockedPayment);
 
       // Post Journal Entry: Debit Customer Advance, Credit Accounts Receivable
       await this.accountingService.postJournalEntry({
-        narration: `Allocation of advance receipt ${payment.receipt_number} to invoice(s)`,
+        narration: `Allocation of advance receipt ${lockedPayment.receipt_number} to invoice(s)`,
         posting_date: new Date(),
         source_type: JournalSourceType.RECEIPT,
-        source_id: payment.id,
+        source_id: lockedPayment.id,
         financial_year_id: activeFy.id,
         created_by_id: userId,
           lines: [
@@ -440,7 +580,7 @@ export class ReceivablesService {
       entity_id: payment.id,
       new_values: {
         allocated_total: totalAllocating,
-        remaining_advance: payment.unallocated_amount,
+        remaining_advance: Number((availableAdvance - totalAllocating).toFixed(2)),
       },
     });
 
@@ -476,15 +616,36 @@ export class ReceivablesService {
     if (!advanceAccount) throw new BadRequestException('Customer Advances account (2500) not found');
 
     await this.dataSource.transaction(async (manager) => {
+      const lockedPayment = await manager.findOne(CustomerPayment, {
+        where: { id: payment.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedPayment || lockedPayment.status === PaymentStatus.REVERSED) {
+        throw new BadRequestException('This receipt is already reversed');
+      }
+
+      const lockedReceivingAccount = await manager.findOne(CashBankAccount, {
+        where: { id: lockedPayment.receiving_account_id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedReceivingAccount) throw new BadRequestException('Receiving account not found');
+
       const now = new Date();
       now.setHours(0, 0, 0, 0);
 
       let allocatedTotal = 0;
-      for (const alloc of payment.allocations || []) {
+      const allocations = await manager.find(PaymentAllocation, {
+        where: { payment_id: lockedPayment.id },
+        order: { invoice_id: 'ASC' },
+      });
+      for (const alloc of allocations) {
         const allocAmount = Number(alloc.allocated_amount) || 0;
         allocatedTotal += allocAmount;
 
-        const inv = await manager.findOne(Invoice, { where: { id: alloc.invoice_id } });
+        const inv = await manager.findOne(Invoice, {
+          where: { id: alloc.invoice_id },
+          lock: { mode: 'pessimistic_write' },
+        });
         if (inv) {
           inv.amount_paid = Math.max(0, Number((Number(inv.amount_paid) - allocAmount).toFixed(2)));
           inv.balance_due = Number((Number(inv.balance_due) + allocAmount).toFixed(2));
@@ -504,14 +665,14 @@ export class ReceivablesService {
       }
 
       allocatedTotal = Number(allocatedTotal.toFixed(2));
-      const unallocatedAmount = Number(payment.unallocated_amount) || 0;
-      const totalAmount = Number(payment.amount);
+      const unallocatedAmount = Number(lockedPayment.unallocated_amount) || 0;
+      const totalAmount = Number(lockedPayment.amount);
 
       // Reverse bank account balance
-      receivingAccount.current_balance = Number(
-        (Number(receivingAccount.current_balance) - totalAmount).toFixed(2),
+      lockedReceivingAccount.current_balance = Number(
+        (Number(lockedReceivingAccount.current_balance) - totalAmount).toFixed(2),
       );
-      await manager.save(receivingAccount);
+      await manager.save(lockedReceivingAccount);
 
       // Post Reversal Journal: Debit AR, Debit Customer Advance, Credit Bank
       const lines: { account_id: string; debit: number; credit: number }[] = [];
@@ -533,27 +694,27 @@ export class ReceivablesService {
       }
 
       lines.push({
-        account_id: receivingAccount.ledger_account_id,
+        account_id: lockedReceivingAccount.ledger_account_id,
         debit: 0,
         credit: totalAmount,
       });
 
       await this.accountingService.postJournalEntry({
-        narration: `Reversal of Receipt ${payment.receipt_number}: ${dto.reason || 'User reversal'}`,
+        narration: `Reversal of Receipt ${lockedPayment.receipt_number}: ${dto.reason}`,
         posting_date: new Date(),
         source_type: JournalSourceType.RECEIPT,
-        source_id: payment.id,
+        source_id: lockedPayment.id,
         financial_year_id: activeFy.id,
         created_by_id: userId,
         lines,
       }, manager);
 
-      payment.status = PaymentStatus.REVERSED;
-      payment.remarks = payment.remarks
-        ? `${payment.remarks} | REVERSED: ${dto.reason || 'User requested reversal'}`
+      lockedPayment.status = PaymentStatus.REVERSED;
+      lockedPayment.remarks = lockedPayment.remarks
+        ? `${lockedPayment.remarks} | REVERSED: ${dto.reason}`
         : `REVERSED: ${dto.reason || 'User requested reversal'}`;
-      payment.unallocated_amount = 0;
-      await manager.save(payment);
+      lockedPayment.unallocated_amount = 0;
+      await manager.save(lockedPayment);
     });
 
     await this.auditService.log({

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PayablesService } from './payables.service';
+import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
+import { Vendor } from '../vendors/entities/vendor.entity';
+import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 
 function createService(overrides: any = {}) {
   const dataSource = {
@@ -11,24 +14,23 @@ function createService(overrides: any = {}) {
       name: '2025-26',
     }),
   };
-  const bankAccountRepository = {
-    findOne: vi.fn().mockResolvedValue({
-      id: 'bank-1',
-      ledger_account_id: 'ledger-bank',
-    }),
-  };
   const accountingService = {
     getAccountByCode: vi.fn().mockResolvedValue({ id: 'ap-1' }),
+  };
+  const auditService = {
+    log: vi.fn().mockResolvedValue(undefined),
   };
 
   return new PayablesService(
     {} as any,
     {} as any,
     {} as any,
-    bankAccountRepository as any,
-    accountingService as any,
-    companyService as any,
+    {} as any,
+    {} as any,
     dataSource as any,
+    companyService as any,
+    accountingService as any,
+    auditService as any,
   );
 }
 
@@ -51,7 +53,7 @@ describe('PayablesService payment validation', () => {
         },
         'user-1',
       ),
-    ).rejects.toThrow('Amount must be greater than zero');
+    ).rejects.toThrow('Payment amount must be greater than zero');
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -60,10 +62,17 @@ describe('PayablesService payment validation', () => {
       count: vi.fn().mockResolvedValue(0),
       create: vi.fn((_: unknown, value: unknown) => value),
       save: vi.fn().mockResolvedValue({ id: 'payment-1' }),
-      findOne: vi.fn().mockResolvedValue({
-        id: 'bill-1',
-        vendor_id: 'vendor-2',
-        balance_due: 100,
+      findOne: vi.fn().mockImplementation(async (entity: unknown) => {
+        if (entity === CashBankAccount) {
+          return { id: 'bank-1', ledger_account_id: 'ledger-bank' };
+        }
+        if (entity === Vendor) {
+          return { id: 'vendor-1', bank_verification_status: 'VERIFIED' };
+        }
+        if (entity === VendorBill) {
+          return { id: 'bill-1', vendor_id: 'vendor-2', balance_due: 100 };
+        }
+        return null;
       }),
     };
     const service = createService({ manager });
@@ -79,8 +88,6 @@ describe('PayablesService payment validation', () => {
         },
         'user-1',
       ),
-    ).rejects.toThrow(
-      'Payment allocation bill does not belong to the selected vendor',
-    );
+    ).rejects.toThrow('Bill belongs to another vendor');
   });
 });
