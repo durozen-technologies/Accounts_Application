@@ -51,8 +51,14 @@ interface NotificationStyle {
   textColor: string;
 }
 
-function getNotificationData(response: any) {
-  return response.data?.data ?? response.data;
+function getNotificationData<
+  T = { data?: Notification[]; unread_count?: number; total_pages?: number },
+>(response: { data?: { data?: T } | T }): T | undefined {
+  const outer = response.data;
+  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
+    return outer.data;
+  }
+  return outer as T | undefined;
 }
 
 function getNotificationStyle(type: string): NotificationStyle {
@@ -253,7 +259,13 @@ export default function NotificationDropdown({
   }, []);
 
   useEffect(() => {
-    void loadNotifications(page);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadNotifications(page);
+    });
+    return () => {
+      active = false;
+    };
   }, [loadNotifications, page]);
 
   const loadUnreadCount = useCallback(async () => {
@@ -267,7 +279,10 @@ export default function NotificationDropdown({
   }, []);
 
   useEffect(() => {
-    void loadUnreadCount();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadUnreadCount();
+    });
 
     const interval = window.setInterval(async () => {
       try {
@@ -300,7 +315,10 @@ export default function NotificationDropdown({
       void loadUnreadCount();
     }, 30000);
 
-    return () => window.clearInterval(interval);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [loadNotifications, loadUnreadCount, page]);
 
   async function markAsRead(id: string) {

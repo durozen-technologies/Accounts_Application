@@ -24,7 +24,8 @@ type TestLine = {
 };
 
 function queryBuilder(lines: TestLine[], accountId: string) {
-  let postedOnly = false;
+  let allowedStatuses: JournalStatus[] | null = null;
+  let afterDate: string | undefined;
   let beforeDate: string | undefined;
   let asOfDate: string | undefined;
   let selectedSums = false;
@@ -38,17 +39,21 @@ function queryBuilder(lines: TestLine[], accountId: string) {
     },
     andWhere: (query: string, params: any) => {
       if (params?.status) {
-        expect(params.status).toBe(JournalStatus.POSTED);
-        postedOnly = true;
+        allowedStatuses = [params.status];
       }
+      if (Array.isArray(params?.statuses)) {
+        expect(params.statuses).toEqual([JournalStatus.POSTED, JournalStatus.REVERSED]);
+        allowedStatuses = params.statuses;
+      }
+      if (query.includes('posting_date >= :startDate')) afterDate = params.startDate;
       if (query.includes('posting_date < :startDate')) beforeDate = params.startDate;
       if (query.includes('posting_date <= :asOfDate')) asOfDate = params.asOfDate;
       return builder;
     },
     orderBy: () => builder,
     addOrderBy: () => builder,
-    select: () => {
-      selectedSums = true;
+    select: (_expr: string, alias?: string) => {
+      if (alias === 'total_debit') selectedSums = true;
       return builder;
     },
     addSelect: () => builder,
@@ -70,7 +75,8 @@ function queryBuilder(lines: TestLine[], accountId: string) {
   function filterLines() {
     return lines.filter((line) =>
       line.account_id === accountId &&
-      (!postedOnly || line.journal_entry.status === JournalStatus.POSTED) &&
+      (!allowedStatuses || allowedStatuses.includes(line.journal_entry.status)) &&
+      (!afterDate || line.journal_entry.posting_date >= new Date(afterDate)) &&
       (!beforeDate || line.journal_entry.posting_date < new Date(beforeDate)) &&
       (!asOfDate || line.journal_entry.posting_date <= new Date(asOfDate)),
     );
@@ -147,16 +153,31 @@ describe('AccountingService journal reversal reporting', () => {
     expect(result.closing_balance).toBe(100);
   });
 
-  it('excludes the reversed original and includes the posted reversal in the ledger', async () => {
-    const service = createService(account, [queryBuilder([reversedOriginal, postedReversal], account.id)]);
+  it('nets reversed original and posted reversal to zero in the ledger (500 regression)', async () => {
+    const rev500Orig: TestLine = {
+      ...reversedOriginal,
+      debit: 500,
+      credit: 0,
+    };
+    const rev500Rev: TestLine = {
+      ...postedReversal,
+      debit: 0,
+      credit: 500,
+    };
+    const service = createService(account, [queryBuilder([rev500Orig, rev500Rev], account.id)]);
 
     const result = await service.getLedger(account.id);
 
-    expect(result.transactions.map((line) => line.journal_entry_id)).toEqual(['reversal-journal']);
-    expect(result.closing_balance).toBe(-100);
+    expect(result.transactions.map((line) => line.journal_entry_id)).toEqual([
+      'original-journal',
+      'reversal-journal',
+    ]);
+    expect(result.transactions[0]).toMatchObject({ debit: 500, credit: 0, running_balance: 500 });
+    expect(result.transactions[1]).toMatchObject({ debit: 0, credit: 500, running_balance: 0 });
+    expect(result.closing_balance).toBe(0);
   });
 
-  it('excludes the reversed original from brought-forward balance', async () => {
+  it('nets prior-period original and post-period reversal accurately with brought-forward balance', async () => {
     const service = createService(account, [
       queryBuilder([reversedOriginal, postedReversal], account.id),
       queryBuilder([reversedOriginal, postedReversal], account.id),
@@ -164,19 +185,19 @@ describe('AccountingService journal reversal reporting', () => {
 
     const result = await service.getLedger(account.id, '2026-04-01');
 
-    expect(result.brought_forward_balance).toBe(0);
-    expect(result.closing_balance).toBe(-100);
+    expect(result.brought_forward_balance).toBe(100);
+    expect(result.closing_balance).toBe(0);
     expect(result.transactions.map((line) => line.journal_entry_id)).toEqual(['reversal-journal']);
   });
 
-  it('uses only the posted reversal in Trial Balance', async () => {
+  it('nets reversed original and posted reversal to zero in Trial Balance', async () => {
     const revenue = { id: 'revenue-ledger', code: '4000', name: 'Revenue', account_type: 'INCOME' };
     const revenueOriginal: TestLine = {
       ...postedOriginal,
       id: 'revenue-original-line',
       account_id: revenue.id,
       debit: 0,
-      credit: 100,
+      credit: 500,
       journal_entry: {
         ...postedOriginal.journal_entry,
         status: JournalStatus.REVERSED,
@@ -186,10 +207,12 @@ describe('AccountingService journal reversal reporting', () => {
       ...postedReversal,
       id: 'revenue-reversal-line',
       account_id: revenue.id,
-      debit: 100,
+      debit: 500,
       credit: 0,
     };
-    const lines = [reversedOriginal, postedReversal, revenueOriginal, revenueReversal];
+    const cash500Orig: TestLine = { ...reversedOriginal, debit: 500, credit: 0 };
+    const cash500Rev: TestLine = { ...postedReversal, debit: 0, credit: 500 };
+    const lines = [cash500Orig, cash500Rev, revenueOriginal, revenueReversal];
     const service = createService(
       account,
       [
@@ -202,15 +225,15 @@ describe('AccountingService journal reversal reporting', () => {
     const result = await service.getTrialBalance('2026-04-30');
 
     expect(result.accounts).toEqual([
-      { code: '1000', name: 'Cash', account_type: 'ASSET', debit: 0, credit: 100 },
-      { code: '4000', name: 'Revenue', account_type: 'INCOME', debit: 100, credit: 0 },
+      { code: '1000', name: 'Cash', account_type: 'ASSET', debit: 0, credit: 0 },
+      { code: '4000', name: 'Revenue', account_type: 'INCOME', debit: 0, credit: 0 },
     ]);
-    expect(result.total_debit).toBe(100);
-    expect(result.total_credit).toBe(100);
+    expect(result.total_debit).toBe(0);
+    expect(result.total_credit).toBe(0);
     expect(result.is_balanced).toBe(true);
   });
 
-  it('keeps cash and bank balances based only on the posted reversal', async () => {
+  it('nets cash and bank balances to zero after reversal', async () => {
     const bank = { id: 'bank-ledger', code: '1100', name: 'Bank', account_type: 'ASSET' };
     const cashOriginal: TestLine = {
       ...postedOriginal,
@@ -249,10 +272,16 @@ describe('AccountingService journal reversal reporting', () => {
     const cashResult = await service.getLedger(account.id);
     const bankResult = await service.getLedger(bank.id);
 
-    expect(cashResult.closing_balance).toBe(-100);
-    expect(cashResult.transactions.map((line) => line.journal_entry_id)).toEqual(['reversal-journal']);
-    expect(bankResult.closing_balance).toBe(100);
-    expect(bankResult.transactions.map((line) => line.journal_entry_id)).toEqual(['reversal-journal']);
+    expect(cashResult.closing_balance).toBe(0);
+    expect(cashResult.transactions.map((line) => line.journal_entry_id)).toEqual([
+      'original-journal',
+      'reversal-journal',
+    ]);
+    expect(bankResult.closing_balance).toBe(0);
+    expect(bankResult.transactions.map((line) => line.journal_entry_id)).toEqual([
+      'original-journal',
+      'reversal-journal',
+    ]);
   });
 });
 
@@ -537,5 +566,188 @@ describe('AccountingService journal reversal', () => {
       .rejects.toThrow('line save failed');
     expect(original.status).toBe(JournalStatus.POSTED);
     expect(original.reversed_by_id).toBeNull();
+  });
+
+  it('rejects sub-cent 0.004 lines and more than 2 decimal places when posting journals', async () => {
+    const service = new AccountingService({} as any, {} as any, {} as any, {} as any);
+
+    await expect(
+      service.postJournalEntry({
+        posting_date: new Date('2026-04-01'),
+        source_type: JournalSourceType.MANUAL,
+        financial_year_id: 'fy-1',
+        created_by_id: 'user-1',
+        lines: [
+          { account_id: 'a1', debit: 0.004, credit: 0 },
+          { account_id: 'a2', debit: 0, credit: 0.004 },
+        ],
+      }),
+    ).rejects.toThrow('Amounts cannot have more than 2 decimal places');
+
+    await expect(
+      service.postJournalEntry({
+        posting_date: new Date('2026-04-01'),
+        source_type: JournalSourceType.MANUAL,
+        financial_year_id: 'fy-1',
+        created_by_id: 'user-1',
+        lines: [
+          { account_id: 'a1', debit: 0, credit: 0 },
+          { account_id: 'a2', debit: 10, credit: 0 },
+        ],
+      }),
+    ).rejects.toThrow('Line must have either debit or credit greater than zero');
+  });
+
+  it('requires financial_year_id for opening balance and only blocks if a POSTED opening journal exists', async () => {
+    const findOne = vi.fn(async () => null);
+    const manager: any = {
+      query: vi.fn(async () => undefined),
+      getRepository: () => ({ findOne }),
+    };
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb(manager)) } as any,
+    );
+
+    await expect(
+      service.postOpeningBalance({
+        posting_date: new Date('2026-04-01'),
+        financial_year_id: '',
+        created_by_id: 'user-1',
+        lines: [
+          { account_id: 'a1', debit: 100, credit: 0 },
+          { account_id: 'a2', debit: 0, credit: 100 },
+        ],
+      }),
+    ).rejects.toThrow('Financial year is required for opening balance');
+
+    const postSpy = vi.spyOn(service, 'postJournalEntry').mockResolvedValue({ id: 'opening-1' } as any);
+    await service.postOpeningBalance({
+      posting_date: new Date('2026-04-01'),
+      financial_year_id: 'fy-2026',
+      created_by_id: 'user-1',
+      lines: [
+        { account_id: 'a1', debit: 100, credit: 0 },
+        { account_id: 'a2', debit: 0, credit: 100 },
+      ],
+    });
+    expect(findOne).toHaveBeenCalledWith({
+      where: {
+        source_type: JournalSourceType.OPENING,
+        financial_year_id: 'fy-2026',
+        status: JournalStatus.POSTED,
+      },
+    });
+    expect(postSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates an account cleanly when optional auditService is omitted', async () => {
+    const saved = { id: 'coa-1', code: '1090', name: 'Petty Bank', account_type: 'ASSET' };
+    const manager: any = {
+      create: vi.fn((_e: any, d: any) => d),
+      save: vi.fn(async () => saved),
+    };
+    const service = new AccountingService(
+      { findOne: vi.fn(async () => null) } as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb(manager)) } as any,
+    );
+
+    await expect(service.createAccount({ code: '1090', name: 'Petty Bank' })).resolves.toEqual(saved);
+  });
+
+  it('edits Chart of Accounts name/parent while blocking circular hierarchies and immutable code/type changes', async () => {
+    const account: any = { id: 'coa-child', code: '5091', name: 'Old Travel', account_type: 'EXPENSE', parent_id: null, is_active: true };
+    const parent: any = { id: 'coa-parent', code: '5090', name: 'Travel', account_type: 'EXPENSE', parent_id: null, is_active: true };
+    const repo = {
+      findOne: vi.fn(async ({ where }: any) => {
+        if (where.id === 'coa-child') return account;
+        if (where.id === 'coa-parent') return parent;
+        return null;
+      }),
+      save: vi.fn(async (entity: any) => entity),
+    };
+    const auditService = { log: vi.fn(async () => undefined) };
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb({ getRepository: () => repo })) } as any,
+      auditService as any,
+    );
+
+    await expect(service.updateAccount('coa-child', { code: '9999' })).rejects.toThrow(
+      'Account code and account type are immutable',
+    );
+    await expect(service.updateAccount('coa-child', { parent_id: 'coa-child' })).rejects.toThrow(
+      'An account cannot be its own parent',
+    );
+
+    parent.parent_id = 'coa-child';
+    await expect(service.updateAccount('coa-child', { parent_id: 'coa-parent' })).rejects.toThrow(
+      'Circular parent account hierarchy is not allowed',
+    );
+    parent.parent_id = null;
+
+    const updated = await service.updateAccount('coa-child', { name: '  Domestic Travel  ', parent_id: 'coa-parent' }, 'user-1');
+    expect(updated.name).toBe('Domestic Travel');
+    expect(updated.parent_id).toBe('coa-parent');
+    expect(auditService.log).toHaveBeenCalledTimes(1);
+  });
+
+  it('guards Chart of Accounts deactivation against system accounts, balances, children, and cash/bank links, and supports reactivation', async () => {
+    const accountsMap: Record<string, any> = {
+      sys: { id: 'sys', code: '1000', is_system_account: true, is_active: true, parent_id: null },
+      parent: { id: 'parent', code: '5000', is_system_account: false, is_active: true, parent_id: null },
+      balanced: { id: 'balanced', code: '5092', is_system_account: false, is_active: true, parent_id: 'parent' },
+    };
+    let postedNet = { debit: 100, credit: 0 };
+    let activeChildrenCount = 0;
+    let activeCashBankCount = 0;
+    const qb: any = {
+      leftJoin: () => qb,
+      where: () => qb,
+      andWhere: () => qb,
+      select: () => qb,
+      addSelect: () => qb,
+      getRawOne: async () => postedNet,
+    };
+    const coaRepo = {
+      findOne: vi.fn(async ({ where }: any) => accountsMap[where.id] || null),
+      count: vi.fn(async () => activeChildrenCount),
+      save: vi.fn(async (entity: any) => entity),
+    };
+    const manager: any = {
+      getRepository: (e: any) => (e?.name === 'JournalEntryLine' ? { createQueryBuilder: () => qb } : coaRepo),
+      query: vi.fn(async () => [{ count: activeCashBankCount }]),
+    };
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb(manager)) } as any,
+    );
+
+    await expect(service.deactivateAccount('sys')).rejects.toThrow('System control accounts cannot be deactivated');
+    activeChildrenCount = 1;
+    await expect(service.deactivateAccount('parent')).rejects.toThrow('Deactivate active sub-accounts');
+    activeChildrenCount = 0;
+    activeCashBankCount = 1;
+    await expect(service.deactivateAccount('balanced')).rejects.toThrow('Deactivate the linked Cash/Bank account');
+    activeCashBankCount = 0;
+    await expect(service.deactivateAccount('balanced')).rejects.toThrow('non-zero posted balance');
+
+    postedNet = { debit: 100, credit: 100 };
+    const deactivated = await service.deactivateAccount('balanced');
+    expect(deactivated.is_active).toBe(false);
+
+    accountsMap.parent.is_active = false;
+    await expect(service.reactivateAccount('balanced')).rejects.toThrow('Reactivate the parent account');
+    accountsMap.parent.is_active = true;
+    const reactivated = await service.reactivateAccount('balanced');
+    expect(reactivated.is_active).toBe(true);
   });
 });

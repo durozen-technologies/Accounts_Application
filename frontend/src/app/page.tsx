@@ -234,7 +234,22 @@ export default function DashboardPage() {
   const [summary, setSummary] =
     useState<DashboardSummary>(initialSummary);
 
-  const [recentTx, setRecentTx] = useState<any[]>([]);
+interface RecentJournalLine {
+  debit?: number | string;
+  credit?: number | string;
+}
+
+interface RecentJournalTx {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  status: string;
+  lines?: RecentJournalLine[];
+}
+
+  const [recentTx, setRecentTx] = useState<RecentJournalTx[]>([]);
   const [recAgeing, setRecAgeing] = useState<AgeingSummary>({});
   const [payAgeing, setPayAgeing] = useState<AgeingSummary>({});
 
@@ -364,7 +379,7 @@ export default function DashboardPage() {
   const loadRecentTransactions = useCallback(() => {
     if (!selectedFinancialYear) return;
 
-    return fetchSection<any[]>(
+    return fetchSection<RecentJournalTx[]>(
       'transactions',
       () =>
         api.get('/dashboard/recent-transactions', {
@@ -514,34 +529,41 @@ export default function DashboardPage() {
     const fyRange = getFinancialYearRange(selectedFinancialYear);
 
     appliedSummaryRangeRef.current = fyRange;
-    setAppliedSummaryRange(fyRange);
-    setAppliedSummaryLabel('This Financial Year');
-    setSelectedFilter('This Financial Year');
-    setCustomStartDate(fyRange.startDate);
-    setCustomEndDate(fyRange.endDate);
-    setCustomRangeError(null);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setAppliedSummaryRange(fyRange);
+      setAppliedSummaryLabel('This Financial Year');
+      setSelectedFilter('This Financial Year');
+      setCustomStartDate(fyRange.startDate);
+      setCustomEndDate(fyRange.endDate);
+      setCustomRangeError(null);
 
-    void fetchSection<DashboardSummary>(
-      'summary',
-      () =>
-        api.get('/dashboard/summary', {
-          params: {
-            financialYearId: selectedFinancialYear.id,
-            startDate: fyRange.startDate,
-            endDate: fyRange.endDate,
-          },
-        }),
-      (data) => {
-        setSummary({
-          ...initialSummary,
-          ...(data || {}),
-        });
-      },
-    );
+      void fetchSection<DashboardSummary>(
+        'summary',
+        () =>
+          api.get('/dashboard/summary', {
+            params: {
+              financialYearId: selectedFinancialYear.id,
+              startDate: fyRange.startDate,
+              endDate: fyRange.endDate,
+            },
+          }),
+        (data) => {
+          setSummary({
+            ...initialSummary,
+            ...(data || {}),
+          });
+        },
+      );
 
-    void loadRecentTransactions();
-    void loadReceivablesAgeing();
-    void loadPayablesAgeing();
+      void loadRecentTransactions();
+      void loadReceivablesAgeing();
+      void loadPayablesAgeing();
+    });
+    return () => {
+      active = false;
+    };
   }, [
     isAuthChecked,
     isAuthLoading,
@@ -1136,13 +1158,13 @@ export default function DashboardPage() {
                     <tbody className="divide-y divide-[#e8edf3]">
                       {recentTx.map((tx) => {
                         const totalDebit = (tx.lines || []).reduce(
-                          (sum: number, line: any) =>
+                          (sum: number, line: RecentJournalLine) =>
                             sum + Number(line.debit || 0),
                           0,
                         );
 
                         const totalCredit = (tx.lines || []).reduce(
-                          (sum: number, line: any) =>
+                          (sum: number, line: RecentJournalLine) =>
                             sum + Number(line.credit || 0),
                           0,
                         );

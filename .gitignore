@@ -9,3 +9,9 @@ yarn-debug.log*
 yarn-error.log*
 .DS_Store
 *.log
+
+# Local database backups and temporary diagnostics
+*.dump
+backend-build-errors.txt
+frontend-build-errors.txt
+backend/src/modules/accounting/accounting.service.ts.opening-backup

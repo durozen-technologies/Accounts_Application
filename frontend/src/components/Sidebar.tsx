@@ -4,7 +4,7 @@
 import type { LucideIcon } from 'lucide-react';
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { usePathname, useSearchParams } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 
 import {
   LayoutDashboard,
@@ -69,6 +69,7 @@ const auditModulePaths: Record<string, string> = {
 
 export default function Sidebar() {
   const pathname = usePathname();
+  const router = useRouter();
   const searchParams = useSearchParams();
 
   const { user, logout, isLoading } = useAuthStore();
@@ -84,7 +85,13 @@ export default function Sidebar() {
     : pathname;
 
   useEffect(() => {
-    setIsMobileOpen(false);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) setIsMobileOpen(false);
+    });
+    return () => {
+      active = false;
+    };
   }, [pathname]);
 
   useEffect(() => {
@@ -107,7 +114,7 @@ export default function Sidebar() {
 
   const handleLogout = async () => {
     await logout();
-    window.location.href = '/login';
+    router.push('/login');
   };
 
   const getRoleLabel = () => {

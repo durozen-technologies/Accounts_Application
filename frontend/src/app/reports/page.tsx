@@ -4,9 +4,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR } from '../../lib/format';
+import type { jsPDF as JsPdfType } from 'jspdf';
+import type { RowInput, UserOptions as AutoTableUserOptions } from 'jspdf-autotable';
 import api from '../../lib/api';
 import { Download, FileSpreadsheet, Printer, CheckCircle2, RefreshCw } from 'lucide-react';
-import { exportReportExcel } from '../../lib/exportExcel';
+import { exportReportExcel, type ExportReport } from '../../lib/exportExcel';
 import { useAuthStore } from '../../store/auth.store';
 
 type ReportTab =
@@ -269,6 +271,7 @@ type CashBankOption = {
   id: string;
   account_name: string;
   account_type: string;
+  is_active?: boolean;
   ledger_account?: { name?: string };
 };
 
@@ -292,20 +295,278 @@ const getPeriodLabel = (filters: ReportFilters) => {
   return 'For all available dates (default)';
 };
 
+type PdfDocument = JsPdfType & {
+  lastAutoTable?: { finalY: number };
+};
+type JsPdfConstructor = new (options?: {
+  orientation?: 'portrait' | 'landscape' | 'p' | 'l';
+  unit?: 'pt' | 'px' | 'in' | 'mm' | 'cm' | 'ex' | 'em' | 'pc';
+  format?: string | number[];
+}) => PdfDocument;
+type AutoTableFn = (doc: PdfDocument, options: AutoTableUserOptions) => void;
+
+interface BlockedReportInfo {
+  title: string;
+  reason: string;
+  owner: string;
+  contract: string;
+}
+
+interface ReportAccountRow {
+  code?: string;
+  name?: string;
+  amount?: number | string;
+  debit?: number | string;
+  credit?: number | string;
+}
+
+interface PnlReportData {
+  period?: { startDate?: string; endDate?: string };
+  income?: { accounts?: ReportAccountRow[]; total_income?: number | string };
+  expenses?: { accounts?: ReportAccountRow[]; total_expense?: number | string };
+  net_profit?: number | string;
+}
+
+interface BalanceSheetReportData {
+  as_of_date?: string;
+  is_balanced?: boolean;
+  assets?: { accounts?: ReportAccountRow[]; total_assets?: number | string };
+  liabilities?: { accounts?: ReportAccountRow[]; total_liabilities?: number | string };
+  equity?: { accounts?: ReportAccountRow[]; current_year_earnings?: number | string };
+  total_liabilities_and_equity?: number | string;
+}
+
+interface CashFlowReportData {
+  operating_activities?: { net_cash_from_operations?: number | string };
+  investing_activities?: { net_cash_from_investing?: number | string };
+  financing_activities?: { net_cash_from_financing?: number | string };
+  net_change_in_cash?: number | string;
+}
+
+interface TrialBalanceReportData {
+  as_of_date?: string;
+  is_balanced?: boolean;
+  total_debit?: number | string;
+  total_credit?: number | string;
+  accounts?: ReportAccountRow[];
+}
+
+interface CustomerLedgerRow {
+  date?: string | Date;
+  type?: string;
+  ref_number?: string;
+  description?: string;
+  debit?: number | string;
+  credit?: number | string;
+  running_balance?: number | string;
+  status?: string;
+}
+
+interface CustomerLedgerReportData {
+  customer?: { name?: string; customer_code?: string };
+  summary?: {
+    opening_balance?: number | string;
+    total_invoiced?: number | string;
+    total_paid?: number | string;
+    outstanding_balance?: number | string;
+  };
+  ledger?: CustomerLedgerRow[];
+  __filtered?: boolean;
+}
+
+interface AgeingReportData {
+  current?: number | string;
+  days1_30?: number | string;
+  days31_60?: number | string;
+  days61_90?: number | string;
+  above90?: number | string;
+  total_outstanding?: number | string;
+  total_payable?: number | string;
+}
+
+interface ExpenseReportRow {
+  id: string;
+  expense_number?: string;
+  expense_date?: string | Date;
+  category_id?: string;
+  vendor_id?: string;
+  category?: { name?: string } | null;
+  vendor?: { name?: string } | null;
+  description?: string;
+  taxable_amount?: number | string;
+  cgst_amount?: number | string;
+  sgst_amount?: number | string;
+  igst_amount?: number | string;
+  total_amount?: number | string;
+  payment_mode?: string;
+  status?: string;
+}
+
+interface GstInvoiceRow {
+  invoice_number?: string;
+  invoice_date?: string | Date;
+  customer_name?: string;
+  customer_gstin?: string;
+  taxable_value?: number | string;
+  cgst?: number | string;
+  sgst?: number | string;
+  igst?: number | string;
+  total_value?: number | string;
+}
+
+interface GstTaxRateRow {
+  name?: string;
+  tax_name?: string;
+  rate?: number | string;
+  cgst_rate?: number | string;
+  sgst_rate?: number | string;
+  igst_rate?: number | string;
+}
+
+interface GstReportData {
+  gstr1?: {
+    summary?: {
+      total_invoices?: number;
+      total_taxable?: number | string;
+      total_cgst?: number | string;
+      total_sgst?: number | string;
+      total_igst?: number | string;
+      total_tax?: number | string;
+    };
+    b2b_invoices?: GstInvoiceRow[];
+    b2c_invoices?: GstInvoiceRow[];
+  } | null;
+  gstr3b?: {
+    output_tax?: {
+      taxable_value?: number | string;
+      cgst?: number | string;
+      sgst?: number | string;
+      igst?: number | string;
+      total_output_tax?: number | string;
+    };
+    eligible_itc?: {
+      taxable_value?: number | string;
+      cgst?: number | string;
+      sgst?: number | string;
+      igst?: number | string;
+      total_itc?: number | string;
+    };
+    net_tax_position?: {
+      cgst_payable?: number | string;
+      sgst_payable?: number | string;
+      igst_payable?: number | string;
+      total_net_payable?: number | string;
+    };
+  } | null;
+  rates?: GstTaxRateRow[];
+  period?: { startDate: string; endDate: string };
+}
+
+interface CashBookTransactionRow {
+  id: string;
+  transaction_date?: string | Date;
+  transaction_type?: string;
+  reference_type?: string;
+  reference_id?: string;
+  description?: string;
+  amount?: number | string;
+  running_balance?: number | string;
+  status?: string;
+  is_reversal?: boolean;
+}
+
+interface CashBookReportData {
+  account?: { account_name?: string; account_type?: string } | null;
+  opening_balance?: number | string;
+  closing_balance?: number | string;
+  transactions?: CashBookTransactionRow[];
+}
+
+interface SalesRegisterRow {
+  id: string;
+  invoice_number?: string;
+  invoice_date?: string | Date;
+  customer_id?: string;
+  customer?: { name?: string; gstin?: string } | null;
+  status?: string;
+  taxable_amount?: number | string;
+  cgst_amount?: number | string;
+  sgst_amount?: number | string;
+  igst_amount?: number | string;
+  total_amount?: number | string;
+  balance_due?: number | string;
+}
+
+interface PurchaseRegisterRow {
+  id: string;
+  bill_number?: string;
+  vendor_bill_number?: string;
+  bill_date?: string | Date;
+  vendor_id?: string;
+  vendor?: { name?: string; gstin?: string } | null;
+  status?: string;
+  taxable_amount?: number | string;
+  cgst_amount?: number | string;
+  sgst_amount?: number | string;
+  igst_amount?: number | string;
+  total_amount?: number | string;
+  balance_due?: number | string;
+}
+
+interface RequiresSelectionPlaceholder {
+  requiresSelection: 'customer' | 'account';
+}
+
+interface BlockedReportPlaceholder {
+  blocked: BlockedReportInfo;
+}
+
+interface ReportsByTab {
+  PNL: PnlReportData | null;
+  BALANCE_SHEET: BalanceSheetReportData | null;
+  CASH_FLOW: CashFlowReportData | null;
+  TRIAL_BALANCE: TrialBalanceReportData | null;
+  CUSTOMER_LEDGER: CustomerLedgerReportData | RequiresSelectionPlaceholder | null;
+  VENDOR_LEDGER: BlockedReportPlaceholder;
+  RECEIVABLES_AGEING: AgeingReportData | null;
+  PAYABLES_AGEING: AgeingReportData | null;
+  PAYROLL_REPORT: BlockedReportPlaceholder;
+  EXPENSE_REPORT: { rows?: ExpenseReportRow[] } | null;
+  GST_REPORT: GstReportData | null;
+  CASH_BOOK: CashBookReportData | RequiresSelectionPlaceholder | null;
+  BANK_BOOK: CashBookReportData | RequiresSelectionPlaceholder | null;
+  SALES_REGISTER: { rows?: SalesRegisterRow[] } | null;
+  PURCHASE_REGISTER: { rows?: PurchaseRegisterRow[] } | null;
+}
+
+const hasRequiresSelection = (
+  value: unknown,
+): value is RequiresSelectionPlaceholder =>
+  Boolean(value && typeof value === 'object' && 'requiresSelection' in value);
+
+const isExportableReport = (report: ReportTab): report is ExportReport =>
+  report !== 'VENDOR_LEDGER' && report !== 'PAYROLL_REPORT';
+
 export default function ReportsPage() {
   const user = useAuthStore((state) => state.user);
   const [activeReport, setActiveReport] = useState<ReportTab>('PNL');
-  const [reports, setReports] = useState<Record<ReportTab, any>>(() =>
-    ALL_REPORT_TABS.reduce((acc, tab) => {
-      if (blockedReportMessages[tab]) {
-        acc[tab] = { blocked: blockedReportMessages[tab] };
-      } else {
-        const selection = getSelectionRequirement(tab);
-        acc[tab] = selection ? { requiresSelection: selection } : null;
-      }
-      return acc;
-    }, {} as Record<ReportTab, any>),
-  );
+  const [reports, setReports] = useState<ReportsByTab>(() => ({
+    PNL: null,
+    BALANCE_SHEET: null,
+    CASH_FLOW: null,
+    TRIAL_BALANCE: null,
+    CUSTOMER_LEDGER: { requiresSelection: 'customer' },
+    VENDOR_LEDGER: { blocked: blockedReportMessages.VENDOR_LEDGER! },
+    RECEIVABLES_AGEING: null,
+    PAYABLES_AGEING: null,
+    PAYROLL_REPORT: { blocked: blockedReportMessages.PAYROLL_REPORT! },
+    EXPENSE_REPORT: null,
+    GST_REPORT: null,
+    CASH_BOOK: { requiresSelection: 'account' },
+    BANK_BOOK: { requiresSelection: 'account' },
+    SALES_REGISTER: null,
+    PURCHASE_REGISTER: null,
+  }));
   const [loading, setLoading] = useState<Record<ReportTab, boolean>>(() =>
     ALL_REPORT_TABS.reduce((acc, tab) => {
       acc[tab] =
@@ -359,38 +620,38 @@ export default function ReportsPage() {
       setErrors((current) => ({ ...current, [report]: null }));
 
       try {
-        let data: any = null;
+        let data: ReportsByTab[ReportTab] = null;
 
         if (report === 'PNL') {
           const params: Record<string, string> = {};
           if (filters.startDate) params.startDate = filters.startDate;
           if (filters.endDate) params.endDate = filters.endDate;
           const response = await api.get('/reports/profit-loss', { params });
-          data = response.data?.data ?? null;
+          data = (response.data?.data as PnlReportData | undefined) ?? null;
         } else if (report === 'BALANCE_SHEET') {
           const params: Record<string, string> = {};
           if (filters.asOfDate) params.asOfDate = filters.asOfDate;
           const response = await api.get('/reports/balance-sheet', { params });
-          data = response.data?.data ?? null;
+          data = (response.data?.data as BalanceSheetReportData | undefined) ?? null;
         } else if (report === 'CASH_FLOW') {
           const params: Record<string, string> = {};
           if (filters.startDate) params.startDate = filters.startDate;
           if (filters.endDate) params.endDate = filters.endDate;
           const response = await api.get('/reports/cash-flow', { params });
-          data = response.data?.data ?? null;
+          data = (response.data?.data as CashFlowReportData | undefined) ?? null;
         } else if (report === 'TRIAL_BALANCE') {
           const params: Record<string, string> = {};
           if (filters.asOfDate) params.asOfDate = filters.asOfDate;
           const response = await api.get('/reports/trial-balance', { params });
-          data = response.data?.data ?? null;
+          data = (response.data?.data as TrialBalanceReportData | undefined) ?? null;
         } else if (report === 'CUSTOMER_LEDGER') {
           if (!filters.customerId) {
             data = { requiresSelection: 'customer' };
           } else {
             const response = await api.get(`/customers/${filters.customerId}/ledger`);
-            const ledgerData = response.data?.data ?? null;
+            const ledgerData = (response.data?.data as CustomerLedgerReportData | undefined) ?? null;
             const rows = Array.isArray(ledgerData?.ledger)
-              ? ledgerData.ledger.filter((row: any) =>
+              ? ledgerData.ledger.filter((row) =>
                   inDateRange(row.date, filters.startDate, filters.endDate),
                 )
               : [];
@@ -398,14 +659,14 @@ export default function ReportsPage() {
           }
         } else if (report === 'RECEIVABLES_AGEING') {
           const response = await api.get('/receipts/ageing');
-          data = response.data?.data ?? null;
+          data = (response.data?.data as AgeingReportData | undefined) ?? null;
         } else if (report === 'PAYABLES_AGEING') {
           const response = await api.get('/vendor-payments/ageing');
-          data = response.data?.data ?? null;
+          data = (response.data?.data as AgeingReportData | undefined) ?? null;
         } else if (report === 'EXPENSE_REPORT') {
           const response = await api.get('/expenses');
-          const items = Array.isArray(response.data?.data) ? response.data.data : [];
-          const rows = items.filter((item: any) => {
+          const items: ExpenseReportRow[] = Array.isArray(response.data?.data) ? response.data.data : [];
+          const rows = items.filter((item) => {
             if (!inDateRange(item.expense_date, filters.startDate, filters.endDate)) return false;
             if (filters.categoryId && item.category_id !== filters.categoryId) return false;
             if (filters.vendorId && item.vendor_id !== filters.vendorId) return false;
@@ -422,28 +683,31 @@ export default function ReportsPage() {
             api.get('/gst/rates'),
           ]);
           data = {
-            gstr1: gstr1Res.data?.data ?? null,
-            gstr3b: gstr3bRes.data?.data ?? null,
-            rates: Array.isArray(ratesRes.data?.data) ? ratesRes.data.data : [],
+            gstr1: (gstr1Res.data?.data as GstReportData['gstr1']) ?? null,
+            gstr3b: (gstr3bRes.data?.data as GstReportData['gstr3b']) ?? null,
+            rates: Array.isArray(ratesRes.data?.data) ? (ratesRes.data.data as GstTaxRateRow[]) : [],
             period: { startDate: filters.startDate || '', endDate: filters.endDate || '' },
           };
         } else if (report === 'CASH_BOOK' || report === 'BANK_BOOK') {
           if (!filters.accountId) {
             data = { requiresSelection: 'account' };
           } else {
-            const response = await api.get(`/cash-bank/accounts/${filters.accountId}/transactions`);
-            const txData = response.data?.data ?? null;
+            const response = await api.get(`/cash-bank/accounts/${filters.accountId}/transactions`, {
+              params: {
+                ...(filters.startDate ? { startDate: filters.startDate } : {}),
+                ...(filters.endDate ? { endDate: filters.endDate } : {}),
+              },
+            });
+            const txData = (response.data?.data as CashBookReportData | undefined) ?? null;
             const transactions = Array.isArray(txData?.transactions)
-              ? txData.transactions.filter((tx: any) =>
-                  inDateRange(tx.transaction_date, filters.startDate, filters.endDate),
-                )
+              ? txData.transactions.filter((tx) => tx.status === 'POSTED' || tx.is_reversal === true)
               : [];
             data = { ...txData, transactions };
           }
         } else if (report === 'SALES_REGISTER') {
           const response = await api.get('/invoices');
-          const items = Array.isArray(response.data?.data) ? response.data.data : [];
-          const rows = items.filter((inv: any) => {
+          const items: SalesRegisterRow[] = Array.isArray(response.data?.data) ? response.data.data : [];
+          const rows = items.filter((inv) => {
             if (!POSTED_SALES_STATUSES.has(String(inv.status))) return false;
             if (!inDateRange(inv.invoice_date, filters.startDate, filters.endDate)) return false;
             if (filters.customerId && inv.customer_id !== filters.customerId) return false;
@@ -453,8 +717,8 @@ export default function ReportsPage() {
           data = { rows };
         } else if (report === 'PURCHASE_REGISTER') {
           const response = await api.get('/vendor-bills');
-          const items = Array.isArray(response.data?.data) ? response.data.data : [];
-          const rows = items.filter((bill: any) => {
+          const items: PurchaseRegisterRow[] = Array.isArray(response.data?.data) ? response.data.data : [];
+          const rows = items.filter((bill) => {
             if (String(bill.status) === 'CANCELLED') return false;
             if (!inDateRange(bill.bill_date, filters.startDate, filters.endDate)) return false;
             if (filters.vendorId && bill.vendor_id !== filters.vendorId) return false;
@@ -477,11 +741,18 @@ export default function ReportsPage() {
   );
 
   useEffect(() => {
-    void loadReport('PNL', createEmptyReportFilters());
-    void loadReport('BALANCE_SHEET', createEmptyReportFilters());
-    void loadReport('CASH_FLOW', createEmptyReportFilters());
-    void loadReport('VENDOR_LEDGER', createEmptyReportFilters());
-    void loadReport('PAYROLL_REPORT', createEmptyReportFilters());
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      void loadReport('PNL', createEmptyReportFilters());
+      void loadReport('BALANCE_SHEET', createEmptyReportFilters());
+      void loadReport('CASH_FLOW', createEmptyReportFilters());
+      void loadReport('VENDOR_LEDGER', createEmptyReportFilters());
+      void loadReport('PAYROLL_REPORT', createEmptyReportFilters());
+    });
+    return () => {
+      active = false;
+    };
   }, [loadReport]);
 
   useEffect(() => {
@@ -492,17 +763,24 @@ export default function ReportsPage() {
       const applied = appliedFilters[report];
       if (!hasValidSelectionForReport(report, applied)) {
         const requirement = getSelectionRequirement(report);
-        setErrors((current) =>
-          current[report] == null ? current : { ...current, [report]: null },
-        );
-        setLoading((current) =>
-          current[report] === false ? current : { ...current, [report]: false },
-        );
-        setReports((current) => {
-          const existing = current[report] as { requiresSelection?: 'customer' | 'account' } | null;
-          if (existing?.requiresSelection === requirement) return current;
-          return { ...current, [report]: { requiresSelection: requirement } };
+        let active = true;
+        void Promise.resolve().then(() => {
+          if (!active) return;
+          setErrors((current) =>
+            current[report] == null ? current : { ...current, [report]: null },
+          );
+          setLoading((current) =>
+            current[report] === false ? current : { ...current, [report]: false },
+          );
+          setReports((current) => {
+            const existing = current[report] as { requiresSelection?: 'customer' | 'account' } | null;
+            if (existing?.requiresSelection === requirement) return current;
+            return { ...current, [report]: { requiresSelection: requirement } };
+          });
         });
+        return () => {
+          active = false;
+        };
       }
       return;
     }
@@ -556,20 +834,35 @@ export default function ReportsPage() {
           api.get('/cash-bank/accounts'),
         ]);
         if (!active) return;
+        interface RawNamedEntity {
+          id: string;
+          name: string;
+          customer_code?: string;
+          vendor_code?: string;
+        }
         setCustomers(
-          (Array.isArray(customersRes.data?.data) ? customersRes.data.data : []).map((c: any) => ({
+          (Array.isArray(customersRes.data?.data)
+            ? (customersRes.data.data as RawNamedEntity[])
+            : []
+          ).map((c) => ({
             id: c.id,
             label: `${c.name}${c.customer_code ? ` (${c.customer_code})` : ''}`,
           })),
         );
         setVendors(
-          (Array.isArray(vendorsRes.data?.data) ? vendorsRes.data.data : []).map((v: any) => ({
+          (Array.isArray(vendorsRes.data?.data)
+            ? (vendorsRes.data.data as RawNamedEntity[])
+            : []
+          ).map((v) => ({
             id: v.id,
             label: `${v.name}${v.vendor_code ? ` (${v.vendor_code})` : ''}`,
           })),
         );
         setExpenseCategories(
-          (Array.isArray(categoriesRes.data?.data) ? categoriesRes.data.data : []).map((c: any) => ({
+          (Array.isArray(categoriesRes.data?.data)
+            ? (categoriesRes.data.data as RawNamedEntity[])
+            : []
+          ).map((c) => ({
             id: c.id,
             label: c.name,
           })),
@@ -613,7 +906,7 @@ export default function ReportsPage() {
     !errors[activeReport] &&
     (hasReportData(selectedReportData) ||
       isRenderableEmptyReportPayload(activeReport, selectedReportData)) &&
-    !(selectedReportData as any)?.requiresSelection;
+    !hasRequiresSelection(selectedReportData);
 
   const handlePrintReport = () => {
     if (!canPrintSelectedReport) return;
@@ -714,17 +1007,17 @@ export default function ReportsPage() {
   };
 
   const exportSelectedReportExcel = async () => {
-    if (!canPrintSelectedReport || excelExporting) return;
+    if (!canPrintSelectedReport || excelExporting || !isExportableReport(activeReport)) return;
     setExcelExporting(true);
     try {
       await exportReportExcel(
-        activeReport as any,
+        activeReport,
         selectedReportData,
         {
           ...appliedFilters[activeReport],
           reportLabel: reportLabels[activeReport],
           generatedAt: new Date().toISOString(),
-        } as any,
+        },
       );
     } catch (err) {
       console.error('Excel export failed:', err);
@@ -752,14 +1045,19 @@ export default function ReportsPage() {
     if (!canPrintSelectedReport || pdfExporting) return;
     setPdfExporting(true);
     try {
-      const jsPdfModule = await import('jspdf');
-      const JsPdfCtor = (jsPdfModule as any).jsPDF ?? (jsPdfModule as any).default;
-      const autoTableModule = await import('jspdf-autotable');
-      const autoTableFn = (autoTableModule as any).default ?? (autoTableModule as any).autoTable;
+      const jsPdfModule = (await import('jspdf')) as {
+        jsPDF?: JsPdfConstructor;
+        default?: JsPdfConstructor;
+      };
+      const JsPdfCtor = jsPdfModule.jsPDF ?? jsPdfModule.default;
+      const autoTableModule = (await import('jspdf-autotable')) as {
+        default?: AutoTableFn;
+        autoTable?: AutoTableFn;
+      };
+      const autoTableFn = autoTableModule.default ?? autoTableModule.autoTable;
       if (!JsPdfCtor || !autoTableFn) throw new Error('PDF libraries unavailable');
 
       const report = activeReport;
-      const data = selectedReportData as any;
       const filters = appliedFilters[report];
       const doc = new JsPdfCtor({ orientation: isLandscapeReport(report) ? 'landscape' : 'portrait', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -777,11 +1075,13 @@ export default function ReportsPage() {
       if (filters.asOfDate) meta.push(`As of: ${filters.asOfDate}`);
       if (filters.startDate || filters.endDate) meta.push(`Period: ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}`);
       if (report === 'CUSTOMER_LEDGER') {
-        const c = data?.customer || {};
+        const ledgerReport = reports.CUSTOMER_LEDGER;
+        const c = ledgerReport && !hasRequiresSelection(ledgerReport) ? ledgerReport.customer || {} : {};
         meta.push(`Customer: ${c.name || '-'}${c.customer_code ? ` (${c.customer_code})` : ''}`);
       }
       if (report === 'CASH_BOOK' || report === 'BANK_BOOK') {
-        const a = data?.account || {};
+        const bookReport = reports[report];
+        const a = bookReport && !hasRequiresSelection(bookReport) ? bookReport.account || {} : {};
         meta.push(`Account: ${a.account_name || '-'}${a.account_type ? ` (${a.account_type})` : ''}`);
       }
       if (report === 'RECEIVABLES_AGEING' || report === 'PAYABLES_AGEING') meta.push('As of: Current API snapshot');
@@ -793,7 +1093,11 @@ export default function ReportsPage() {
       });
       y += 2;
 
-      const commonTable = (head: any[][], body: any[][], options: any = {}) => {
+      const commonTable = (
+        head: RowInput[],
+        body: RowInput[],
+        options: Partial<AutoTableUserOptions> = {},
+      ) => {
         autoTableFn(doc, {
           startY: y,
           head,
@@ -806,24 +1110,27 @@ export default function ReportsPage() {
           showHead: 'everyPage',
           ...options,
         });
-        y = (doc as any).lastAutoTable?.finalY ? (doc as any).lastAutoTable.finalY + 6 : y + 6;
+        y = doc.lastAutoTable?.finalY ? doc.lastAutoTable.finalY + 6 : y + 6;
       };
 
       if (report === 'PNL') {
-        commonTable([['Revenue / Operating Income', 'Amount']], [...(data?.income?.accounts || []).map((a: any) => [String(a.name ?? ''), formatPdfMoney(a.amount)]), [{ content: 'Total Income (A)', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.income?.total_income), styles: { fontStyle: 'bold', halign: 'right' } }]], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
-        commonTable([['Operating Expenses', 'Amount']], [...(data?.expenses?.accounts || []).map((a: any) => [String(a.name ?? ''), formatPdfMoney(a.amount)]), [{ content: 'Total Expenses (B)', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.expenses?.total_expense), styles: { fontStyle: 'bold', halign: 'right' } }]], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
+        const data = reports.PNL;
+        commonTable([['Revenue / Operating Income', 'Amount']], [...(data?.income?.accounts || []).map((a) => [String(a.name ?? ''), formatPdfMoney(a.amount)]), [{ content: 'Total Income (A)', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.income?.total_income), styles: { fontStyle: 'bold', halign: 'right' } }]], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
+        commonTable([['Operating Expenses', 'Amount']], [...(data?.expenses?.accounts || []).map((a) => [String(a.name ?? ''), formatPdfMoney(a.amount)]), [{ content: 'Total Expenses (B)', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.expenses?.total_expense), styles: { fontStyle: 'bold', halign: 'right' } }]], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
         commonTable([['Result', 'Amount']], [[{ content: 'Net Profit / (Loss) (A - B)', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.net_profit), styles: { fontStyle: 'bold', halign: 'right' } }]], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
       } else if (report === 'BALANCE_SHEET') {
-        const rows: any[][] = [];
-        (data?.assets?.accounts || []).forEach((a: any) => rows.push(['Assets', String(a.name ?? ''), formatPdfMoney(a.amount)]));
+        const data = reports.BALANCE_SHEET;
+        const rows: RowInput[] = [];
+        (data?.assets?.accounts || []).forEach((a) => rows.push(['Assets', String(a.name ?? ''), formatPdfMoney(a.amount)]));
         rows.push(['Assets', 'Total Assets', formatPdfMoney(data?.assets?.total_assets)]);
-        (data?.liabilities?.accounts || []).forEach((a: any) => rows.push(['Liabilities', String(a.name ?? ''), formatPdfMoney(a.amount)]));
+        (data?.liabilities?.accounts || []).forEach((a) => rows.push(['Liabilities', String(a.name ?? ''), formatPdfMoney(a.amount)]));
         rows.push(['Liabilities', 'Total Liabilities', formatPdfMoney(data?.liabilities?.total_liabilities)]);
-        (data?.equity?.accounts || []).forEach((a: any) => rows.push(['Equity', String(a.name ?? ''), formatPdfMoney(a.amount)]));
+        (data?.equity?.accounts || []).forEach((a) => rows.push(['Equity', String(a.name ?? ''), formatPdfMoney(a.amount)]));
         if (data?.equity?.current_year_earnings != null) rows.push(['Equity', 'Current Year Earnings (P&L)', formatPdfMoney(data.equity.current_year_earnings)]);
         rows.push([{ content: 'Total', styles: { fontStyle: 'bold' } }, { content: 'Total Liabilities & Equity', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.total_liabilities_and_equity), styles: { fontStyle: 'bold', halign: 'right' } }]);
         commonTable([['Section', 'Account / Line Item', 'Amount']], rows, { columnStyles: { 2: { halign: 'right', cellWidth: 45 } } });
       } else if (report === 'CASH_FLOW') {
+        const data = reports.CASH_FLOW;
         commonTable([['Activity', 'Amount']], [
           ['Cash Flow from Operating Activities', formatPdfMoney(data?.operating_activities?.net_cash_from_operations)],
           ['Cash Flow from Investing Activities', formatPdfMoney(data?.investing_activities?.net_cash_from_investing)],
@@ -831,12 +1138,15 @@ export default function ReportsPage() {
           [{ content: 'Net Change in Cash & Cash Equivalents', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.net_change_in_cash), styles: { fontStyle: 'bold', halign: 'right' } }],
         ], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
       } else if (report === 'TRIAL_BALANCE') {
+        const data = reports.TRIAL_BALANCE;
         const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
-        const body = accounts.map((a: any) => [String(a.code ?? ''), String(a.name ?? ''), formatPdfMoney(a.debit), formatPdfMoney(a.credit)]);
+        const body: RowInput[] = accounts.map((a) => [String(a.code ?? ''), String(a.name ?? ''), formatPdfMoney(a.debit), formatPdfMoney(a.credit)]);
         if (accounts.length === 0) body.push(['-', 'No account entries available', formatPdfMoney(0), formatPdfMoney(0)]);
         body.push([{ content: 'TOTAL', colSpan: 2, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.total_debit ?? 0), styles: { fontStyle: 'bold', halign: 'right' } }, { content: formatPdfMoney(data?.total_credit ?? 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
         commonTable([['Account Code', 'Account Name', 'Debit', 'Credit']], body, { columnStyles: { 2: { halign: 'right' }, 3: { halign: 'right' } } });
       } else if (report === 'CUSTOMER_LEDGER') {
+        const ledgerReport = reports.CUSTOMER_LEDGER;
+        const data = ledgerReport && !hasRequiresSelection(ledgerReport) ? ledgerReport : null;
         const summary = data?.summary || {};
         commonTable([['Summary', 'Amount']], [
           ['Opening Balance', formatPdfMoney(summary.opening_balance)],
@@ -845,23 +1155,26 @@ export default function ReportsPage() {
           [{ content: 'Outstanding Balance', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(summary.outstanding_balance), styles: { fontStyle: 'bold', halign: 'right' } }],
         ], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
         const rows = Array.isArray(data?.ledger) ? data.ledger : [];
-        commonTable([['Date', 'Type', 'Reference', 'Description', 'Debit', 'Credit', 'Running Balance']], rows.map((row: any) => [toDateString(row.date), String(row.type ?? ''), String(row.ref_number ?? ''), String(row.description ?? ''), formatPdfMoney(row.debit), formatPdfMoney(row.credit), formatPdfMoney(row.running_balance)]), { styles: { fontSize: 7.5, cellPadding: 1.8, overflow: 'linebreak' }, columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } } });
+        commonTable([['Date', 'Type', 'Reference', 'Description', 'Debit', 'Credit', 'Running Balance']], rows.map((row) => [toDateString(row.date), String(row.type ?? ''), String(row.ref_number ?? ''), String(row.description ?? ''), formatPdfMoney(row.debit), formatPdfMoney(row.credit), formatPdfMoney(row.running_balance)]), { styles: { fontSize: 7.5, cellPadding: 1.8, overflow: 'linebreak' }, columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } } });
       } else if (report === 'RECEIVABLES_AGEING' || report === 'PAYABLES_AGEING') {
-        const totalKey = report === 'RECEIVABLES_AGEING' ? 'total_outstanding' : 'total_payable';
+        const data = reports[report];
+        const total = report === 'RECEIVABLES_AGEING' ? data?.total_outstanding : data?.total_payable;
         commonTable([['Bucket', 'Amount']], [
           ['Current', formatPdfMoney(data?.current)],
           ['1-30 Days', formatPdfMoney(data?.days1_30)],
           ['31-60 Days', formatPdfMoney(data?.days31_60)],
           ['61-90 Days', formatPdfMoney(data?.days61_90)],
           ['Above 90 Days', formatPdfMoney(data?.above90)],
-          [{ content: 'Total', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.[totalKey]), styles: { fontStyle: 'bold', halign: 'right' } }],
+          [{ content: 'Total', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(total), styles: { fontStyle: 'bold', halign: 'right' } }],
         ], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
       } else if (report === 'EXPENSE_REPORT') {
+        const data = reports.EXPENSE_REPORT;
         const rows = Array.isArray(data?.rows) ? data.rows : [];
-        const body = rows.length ? rows.map((r: any) => [toDateString(r.expense_date), String(r.category?.name ?? '-'), String(r.description ?? '-'), formatPdfMoney(r.total_amount)]) : [['-', '-', 'No expense records available', formatPdfMoney(0)]];
-        body.push([{ content: 'Total Expenses', colSpan: 3, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(rows.length ? sumBy(rows, (r: any) => r.total_amount) : 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
+        const body: RowInput[] = rows.length ? rows.map((r) => [toDateString(r.expense_date), String(r.category?.name ?? '-'), String(r.description ?? '-'), formatPdfMoney(r.total_amount)]) : [['-', '-', 'No expense records available', formatPdfMoney(0)]];
+        body.push([{ content: 'Total Expenses', colSpan: 3, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(rows.length ? sumBy(rows, (r) => r.total_amount) : 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
         commonTable([['Date', 'Category', 'Description', 'Amount']], body, { columnStyles: { 3: { halign: 'right', cellWidth: 40 } } });
       } else if (report === 'GST_REPORT') {
+        const data = reports.GST_REPORT;
         const g1 = data?.gstr1 || {};
         const g3 = data?.gstr3b || {};
         const rates = Array.isArray(data?.rates) ? data.rates : [];
@@ -876,28 +1189,35 @@ export default function ReportsPage() {
         const b2b = g1.b2b_invoices || [];
         const b2c = g1.b2c_invoices || [];
         const invoices = [...b2b, ...b2c];
-        commonTable([['Type', 'Invoice No', 'Date', 'Customer', 'GSTIN', 'Taxable', 'GST', 'Total']], invoices.map((i: any, idx: number) => [idx < b2b.length ? 'B2B' : 'B2C', String(i.invoice_number ?? ''), toDateString(i.invoice_date), String(i.customer_name ?? ''), String(i.customer_gstin ?? ''), formatPdfMoney(i.taxable_value), formatPdfMoney(n(i.cgst) + n(i.sgst) + n(i.igst)), formatPdfMoney(i.total_value)]), { styles: { fontSize: 7, cellPadding: 1.6, overflow: 'linebreak' }, columnStyles: { 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' } } });
+        commonTable([['Type', 'Invoice No', 'Date', 'Customer', 'GSTIN', 'Taxable', 'GST', 'Total']], invoices.map((i, idx) => [idx < b2b.length ? 'B2B' : 'B2C', String(i.invoice_number ?? ''), toDateString(i.invoice_date), String(i.customer_name ?? ''), String(i.customer_gstin ?? ''), formatPdfMoney(i.taxable_value), formatPdfMoney(n(i.cgst) + n(i.sgst) + n(i.igst)), formatPdfMoney(i.total_value)]), { styles: { fontSize: 7, cellPadding: 1.6, overflow: 'linebreak' }, columnStyles: { 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' } } });
         commonTable([['GSTR-3B Summary', 'Value']], [
           ['Output Taxable', formatPdfMoney(g3.output_tax?.taxable_value)],
           ['Output Tax', formatPdfMoney(g3.output_tax?.total_output_tax)],
           ['Eligible ITC', formatPdfMoney(g3.eligible_itc?.total_itc)],
           [{ content: 'Total Net Payable', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(g3.net_tax_position?.total_net_payable), styles: { fontStyle: 'bold', halign: 'right' } }],
         ], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
-        if (rates.length) commonTable([['Rate Name', 'Rate %', 'CGST %', 'SGST %', 'IGST %']], rates.map((r: any) => [String(r.name ?? ''), String(r.rate ?? ''), String(r.cgst_rate ?? ''), String(r.sgst_rate ?? ''), String(r.igst_rate ?? '')]));
+        if (rates.length) commonTable([['Rate Name', 'Rate %', 'CGST %', 'SGST %', 'IGST %']], rates.map((r) => [String(r.name ?? r.tax_name ?? ''), String(r.rate ?? ''), String(r.cgst_rate ?? ''), String(r.sgst_rate ?? ''), String(r.igst_rate ?? '')]));
       } else if (report === 'CASH_BOOK' || report === 'BANK_BOOK') {
+        const bookReport = reports[report];
+        const data = bookReport && !hasRequiresSelection(bookReport) ? bookReport : null;
         const txs = Array.isArray(data?.transactions) ? data.transactions : [];
-        commonTable([['Date', 'Type', 'Reference', 'Description', 'Amount', 'Running Balance']], txs.map((t: any) => [toDateString(t.transaction_date), String(t.transaction_type ?? ''), `${t.reference_type || '-'}${t.reference_id ? `: ${String(t.reference_id).slice(0, 8)}` : ''}`, String(t.description ?? ''), formatPdfMoney(t.amount), formatPdfMoney(t.running_balance)]), { styles: { fontSize: 7.5, cellPadding: 1.8, overflow: 'linebreak' }, columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' } } });
-      } else if (report === 'SALES_REGISTER' || report === 'PURCHASE_REGISTER') {
-        const rows = Array.isArray(data?.rows) ? data.rows : [];
-        const isSales = report === 'SALES_REGISTER';
-        const body = rows.length ? rows.map((r: any) => isSales
-          ? [String(r.invoice_number ?? ''), toDateString(r.invoice_date), String(r.customer?.name ?? '-'), formatPdfMoney(r.taxable_amount), formatPdfMoney(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount)), formatPdfMoney(r.total_amount)]
-          : [String(r.bill_number ?? ''), toDateString(r.bill_date), String(r.vendor?.name ?? '-'), formatPdfMoney(r.taxable_amount), formatPdfMoney(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount)), formatPdfMoney(r.total_amount)]
-        ) : [['-', '-', isSales ? 'No sales records available' : 'No purchase records available', formatPdfMoney(0), formatPdfMoney(0), formatPdfMoney(0)]];
-        body.push([{ content: isSales ? 'Total Sales' : 'Total Purchases', colSpan: 5, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(rows.length ? sumBy(rows, (r: any) => r.total_amount) : 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
-        commonTable([isSales ? ['Invoice No', 'Date', 'Customer', 'Taxable', 'GST', 'Total'] : ['Bill No', 'Date', 'Vendor', 'Taxable', 'GST', 'Total']], body, { columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' } } });
+        commonTable([['Balance', 'Amount']], [
+          ['Opening Balance', formatPdfMoney(data?.opening_balance)],
+          [{ content: 'Closing Balance', styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(data?.closing_balance), styles: { fontStyle: 'bold', halign: 'right' } }],
+        ], { columnStyles: { 1: { halign: 'right', cellWidth: 45 } } });
+        commonTable([['Date', 'Type', 'Reference', 'Description', 'Amount', 'Running Balance']], txs.map((t) => [toDateString(t.transaction_date), String(t.transaction_type ?? ''), `${t.reference_type || '-'}${t.reference_id ? `: ${String(t.reference_id).slice(0, 8)}` : ''}`, String(t.description ?? ''), formatPdfMoney(t.amount), formatPdfMoney(t.running_balance)]), { styles: { fontSize: 7.5, cellPadding: 1.8, overflow: 'linebreak' }, columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' } } });
+      } else if (report === 'SALES_REGISTER') {
+        const rows = Array.isArray(reports.SALES_REGISTER?.rows) ? reports.SALES_REGISTER.rows : [];
+        const body: RowInput[] = rows.length ? rows.map((r) => [String(r.invoice_number ?? ''), toDateString(r.invoice_date), String(r.customer?.name ?? '-'), formatPdfMoney(r.taxable_amount), formatPdfMoney(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount)), formatPdfMoney(r.total_amount)]) : [['-', '-', 'No sales records available', formatPdfMoney(0), formatPdfMoney(0), formatPdfMoney(0)]];
+        body.push([{ content: 'Total Sales', colSpan: 5, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(rows.length ? sumBy(rows, (r) => r.total_amount) : 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
+        commonTable([['Invoice No', 'Date', 'Customer', 'Taxable', 'GST', 'Total']], body, { columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' } } });
+      } else if (report === 'PURCHASE_REGISTER') {
+        const rows = Array.isArray(reports.PURCHASE_REGISTER?.rows) ? reports.PURCHASE_REGISTER.rows : [];
+        const body: RowInput[] = rows.length ? rows.map((r) => [String(r.bill_number ?? ''), toDateString(r.bill_date), String(r.vendor?.name ?? '-'), formatPdfMoney(r.taxable_amount), formatPdfMoney(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount)), formatPdfMoney(r.total_amount)]) : [['-', '-', 'No purchase records available', formatPdfMoney(0), formatPdfMoney(0), formatPdfMoney(0)]];
+        body.push([{ content: 'Total Purchases', colSpan: 5, styles: { fontStyle: 'bold' } }, { content: formatPdfMoney(rows.length ? sumBy(rows, (r) => r.total_amount) : 0), styles: { fontStyle: 'bold', halign: 'right' } }]);
+        commonTable([['Bill No', 'Date', 'Vendor', 'Taxable', 'GST', 'Total']], body, { columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' } } });
       } else if (report === 'VENDOR_LEDGER' || report === 'PAYROLL_REPORT') {
-        commonTable([['Status', 'Message']], [['Blocked', String((data as any)?.blocked?.reason || 'Report is unavailable due to dependency.')]]);
+        commonTable([['Status', 'Message']], [['Blocked', String(reports[report]?.blocked?.reason || 'Report is unavailable due to dependency.')]]);
       } else {
         commonTable([['Info']], [[`${reportLabels[report]} data is not available for PDF export.`]]);
       }
@@ -913,16 +1233,20 @@ export default function ReportsPage() {
 
 
   const cashAccounts = useMemo(
-    () => cashBankAccounts.filter((a) => CASH_ACCOUNT_TYPES.has(a.account_type)),
+    () => cashBankAccounts.filter((a) => a.is_active !== false && CASH_ACCOUNT_TYPES.has(a.account_type)),
     [cashBankAccounts],
   );
   const bankAccounts = useMemo(
-    () => cashBankAccounts.filter((a) => BANK_ACCOUNT_TYPES.has(a.account_type)),
+    () => cashBankAccounts.filter((a) => a.is_active !== false && BANK_ACCOUNT_TYPES.has(a.account_type)),
     [cashBankAccounts],
   );
 
   const renderBlocked = (report: ReportTab) => {
-    const blocked = blockedReportMessages[report] || (selectedReportData as any)?.blocked;
+    const blocked =
+      blockedReportMessages[report] ||
+      (selectedReportData && typeof selectedReportData === 'object' && 'blocked' in selectedReportData
+        ? selectedReportData.blocked
+        : undefined);
     if (!blocked) return null;
     return (
       <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900 space-y-2">
@@ -964,10 +1288,10 @@ export default function ReportsPage() {
         </div>
       );
     }
-    if ((selectedReportData as any)?.requiresSelection) {
+    if (hasRequiresSelection(selectedReportData)) {
       return (
         <div className="m5-no-print rounded-xl border border-[#e8edf3] bg-white p-8 text-center text-sm text-[#758195]">
-          {(selectedReportData as any).requiresSelection === 'customer'
+          {selectedReportData.requiresSelection === 'customer'
             ? 'Select a customer and click Apply to view the Customer Ledger.'
             : `Select a ${activeReport === 'CASH_BOOK' ? 'cash' : 'bank'} account and click Apply to view this report.`}
         </div>
@@ -985,7 +1309,7 @@ export default function ReportsPage() {
     }
 
     // existing PNL/BS/CF + new reports
-    if (activeReport === 'PNL') {
+    if (activeReport === 'PNL' && pnl) {
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-8 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-6">
           <div className="text-center pb-4 border-b border-[#e8edf3]">
@@ -996,7 +1320,7 @@ export default function ReportsPage() {
           <div className="space-y-3">
             <h3 className="font-bold text-xs uppercase text-[#17223a] tracking-wider">Revenue / Operating Income</h3>
             <div className="divide-y divide-[#e8edf3] text-xs">
-              {pnl.income?.accounts?.map((acc: any) => (
+              {pnl.income?.accounts?.map((acc) => (
                 <div key={acc.code} className="py-2.5 flex justify-between"><span className="text-[#17223a] font-medium">{acc.name}</span><span className="font-bold text-[#17223a]">{formatINR(acc.amount)}</span></div>
               ))}
               <div className="py-2.5 flex justify-between font-bold text-[#17223a] bg-[#edf6f4] px-3 rounded-lg border border-[#1b9e76]/20"><span>Total Income (A):</span><span className="text-[#1b9e76]">{formatINR(pnl.income?.total_income)}</span></div>
@@ -1005,7 +1329,7 @@ export default function ReportsPage() {
           <div className="space-y-3">
             <h3 className="font-bold text-xs uppercase text-[#17223a] tracking-wider">Operating Expenses</h3>
             <div className="divide-y divide-[#e8edf3] text-xs">
-              {pnl.expenses?.accounts?.map((acc: any) => (
+              {pnl.expenses?.accounts?.map((acc) => (
                 <div key={acc.code} className="py-2.5 flex justify-between"><span className="text-[#17223a] font-medium">{acc.name}</span><span className="font-bold text-[#17223a]">{formatINR(acc.amount)}</span></div>
               ))}
               <div className="py-2.5 flex justify-between font-bold text-[#17223a] bg-[#feecef] px-3 rounded-lg border border-[#d75a67]/20"><span>Total Expenses (B):</span><span className="text-[#d75a67]">{formatINR(pnl.expenses?.total_expense)}</span></div>
@@ -1018,7 +1342,7 @@ export default function ReportsPage() {
         </div>
       );
     }
-    if (activeReport === 'BALANCE_SHEET') {
+    if (activeReport === 'BALANCE_SHEET' && balanceSheet) {
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-8 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-6">
           <div className="text-center pb-4 border-b border-[#e8edf3]">
@@ -1029,13 +1353,13 @@ export default function ReportsPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8 text-xs">
             <div className="space-y-4">
               <h3 className="font-bold text-xs uppercase text-[#173e48] tracking-wider pb-1 border-b border-[#e8edf3]">I. Assets</h3>
-              <div className="divide-y divide-[#e8edf3]">{balanceSheet.assets?.accounts?.map((acc: any) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}</div>
+              <div className="divide-y divide-[#e8edf3]">{balanceSheet.assets?.accounts?.map((acc) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}</div>
               <div className="p-3 bg-[#edf6f4] border border-[#d5e0dd] rounded-lg flex justify-between font-bold text-[#173e48]"><span>Total Assets:</span><span>{formatINR(balanceSheet.assets?.total_assets)}</span></div>
             </div>
             <div className="space-y-4">
               <h3 className="font-bold text-xs uppercase text-[#17223a] tracking-wider pb-1 border-b border-[#e8edf3]">II. Liabilities & Equity</h3>
-              <div className="space-y-2"><div className="text-[11px] font-bold text-[#8993a5] uppercase">Liabilities</div><div className="divide-y divide-[#e8edf3]">{balanceSheet.liabilities?.accounts?.map((acc: any) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}</div></div>
-              <div className="space-y-2 pt-2 border-t border-[#e8edf3]"><div className="text-[11px] font-bold text-[#8993a5] uppercase">Equity</div><div className="divide-y divide-[#e8edf3]">{balanceSheet.equity?.accounts?.map((acc: any) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}<div className="py-2 flex justify-between text-[#173e48] font-semibold"><span>Current Year Earnings (P&L):</span><span>{formatINR(balanceSheet.equity?.current_year_earnings)}</span></div></div></div>
+              <div className="space-y-2"><div className="text-[11px] font-bold text-[#8993a5] uppercase">Liabilities</div><div className="divide-y divide-[#e8edf3]">{balanceSheet.liabilities?.accounts?.map((acc) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}</div></div>
+              <div className="space-y-2 pt-2 border-t border-[#e8edf3]"><div className="text-[11px] font-bold text-[#8993a5] uppercase">Equity</div><div className="divide-y divide-[#e8edf3]">{balanceSheet.equity?.accounts?.map((acc) => (<div key={acc.code} className="py-2 flex justify-between"><span className="text-[#17223a]">{acc.name}</span><span className="font-semibold text-[#17223a]">{formatINR(acc.amount)}</span></div>))}<div className="py-2 flex justify-between text-[#173e48] font-semibold"><span>Current Year Earnings (P&L):</span><span>{formatINR(balanceSheet.equity?.current_year_earnings)}</span></div></div></div>
               <div className="p-3 bg-[#f6f8fb] border border-[#e8edf3] rounded-lg flex justify-between font-bold text-[#17223a]"><span>Total Liabilities & Equity:</span><span>{formatINR(balanceSheet.total_liabilities_and_equity)}</span></div>
             </div>
           </div>
@@ -1043,7 +1367,7 @@ export default function ReportsPage() {
         </div>
       );
     }
-    if (activeReport === 'CASH_FLOW') {
+    if (activeReport === 'CASH_FLOW' && cashFlow) {
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-8 shadow-[0_1px_2px_rgba(220,225,232,0.35)] space-y-6">
           <div className="text-center pb-4 border-b border-[#e8edf3]">
@@ -1065,8 +1389,8 @@ export default function ReportsPage() {
       ? `As of ${appliedFilters[activeReport].asOfDate}`
       : getPeriodLabel(appliedFilters[activeReport]);
 
-    if (activeReport === 'TRIAL_BALANCE') {
-      const tb = selectedReportData;
+    if (activeReport === 'TRIAL_BALANCE' && reports.TRIAL_BALANCE) {
+      const tb = reports.TRIAL_BALANCE;
       const accounts = Array.isArray(tb.accounts) ? tb.accounts : [];
       const hasEntries = accounts.length > 0;
       return (
@@ -1075,7 +1399,7 @@ export default function ReportsPage() {
           {renderTable(
             ['Account Code', 'Account Name', 'Debit', 'Credit'],
             hasEntries ? (
-              accounts.map((a: any) => (
+              accounts.map((a) => (
                 <tr key={`${a.code}-${a.name}`}><td className="px-3 py-2">{a.code}</td><td className="px-3 py-2">{a.name}</td><td className="px-3 py-2">{formatINR(a.debit)}</td><td className="px-3 py-2">{formatINR(a.credit)}</td></tr>
               ))
             ) : (
@@ -1089,8 +1413,8 @@ export default function ReportsPage() {
         </div>
       );
     }
-    if (activeReport === 'CUSTOMER_LEDGER') {
-      const c = selectedReportData;
+    if (activeReport === 'CUSTOMER_LEDGER' && reports.CUSTOMER_LEDGER && !hasRequiresSelection(reports.CUSTOMER_LEDGER)) {
+      const c = reports.CUSTOMER_LEDGER;
       const ledgerRows = c.ledger || [];
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
@@ -1101,32 +1425,38 @@ export default function ReportsPage() {
             <div className="rounded-lg border p-3"><div className="text-[#758195]">Total Paid</div><div className="font-bold">{formatINR(c.summary?.total_paid)}</div></div>
             <div className="rounded-lg border p-3"><div className="text-[#758195]">Outstanding</div><div className="font-bold">{formatINR(c.summary?.outstanding_balance)}</div></div>
           </div>
-          {renderTable(['Date', 'Type', 'Reference', 'Description', 'Debit', 'Credit', 'Running Balance', 'Status'], ledgerRows.map((r: any, i: number) => (
+          {renderTable(['Date', 'Type', 'Reference', 'Description', 'Debit', 'Credit', 'Running Balance', 'Status'], ledgerRows.map((r, i) => (
             <tr key={`${r.ref_number}-${i}`}><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.date)}</td><td className="px-3 py-2">{r.type}</td><td className="px-3 py-2">{r.ref_number}</td><td className="px-3 py-2">{r.description}</td><td className="px-3 py-2">{formatINR(r.debit)}</td><td className="px-3 py-2">{formatINR(r.credit)}</td><td className="px-3 py-2 font-semibold">{formatINR(r.running_balance)}</td><td className="px-3 py-2">{r.status}</td></tr>
           )))}
           <p className="text-[11px] text-[#758195]">Ledger entries are derived from the existing customer ledger API (posted invoices and receipts). Client-side date filtering is applied to displayed/exported rows when a date range is selected.</p>
         </div>
       );
     }
-    if (activeReport === 'RECEIVABLES_AGEING' || activeReport === 'PAYABLES_AGEING') {
-      const d = selectedReportData;
+    if ((activeReport === 'RECEIVABLES_AGEING' || activeReport === 'PAYABLES_AGEING') && reports[activeReport]) {
+      const d = reports[activeReport]!;
       const total = activeReport === 'RECEIVABLES_AGEING' ? d.total_outstanding : d.total_payable;
+      const ageingBuckets: Array<{ label: string; key: 'current' | 'days1_30' | 'days31_60' | 'days61_90' | 'above90' }> = [
+        { label: 'Current', key: 'current' },
+        { label: '1-30 Days', key: 'days1_30' },
+        { label: '31-60 Days', key: 'days31_60' },
+        { label: '61-90 Days', key: 'days61_90' },
+        { label: 'Above 90 Days', key: 'above90' },
+      ];
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
           <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">{reportLabels[activeReport]}</h2><p className="text-xs text-[#758195]">As of current API snapshot (Amounts in INR ₹). No date/customer/vendor filters are provided by the existing ageing API.</p></div>
           {renderTable(['Bucket', 'Amount (INR)'], (
             <>
-              {['Current','1-30 Days','31-60 Days','61-90 Days','Above 90 Days'].map((label, idx) => {
-                const key = ['current','days1_30','days31_60','days61_90','above90'][idx];
-                return <tr key={key}><td className="px-3 py-2">{label}</td><td className="px-3 py-2 font-semibold">{formatINR(d[key])}</td></tr>;
-              })}
+              {ageingBuckets.map(({ label, key }) => (
+                <tr key={key}><td className="px-3 py-2">{label}</td><td className="px-3 py-2 font-semibold">{formatINR(d[key])}</td></tr>
+              ))}
             </>
           ), <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2">Total</td><td className="px-3 py-2">{formatINR(total)}</td></tr></tfoot>)}
         </div>
       );
     }
-    if (activeReport === 'EXPENSE_REPORT') {
-      const rows = Array.isArray(selectedReportData.rows) ? selectedReportData.rows : [];
+    if (activeReport === 'EXPENSE_REPORT' && reports.EXPENSE_REPORT) {
+      const rows = Array.isArray(reports.EXPENSE_REPORT.rows) ? reports.EXPENSE_REPORT.rows : [];
       const hasEntries = rows.length > 0;
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
@@ -1134,21 +1464,21 @@ export default function ReportsPage() {
           {renderTable(
             ['Date', 'Category', 'Description', 'Amount'],
             hasEntries ? (
-              rows.map((r: any) => (
+              rows.map((r) => (
                 <tr key={r.id}><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.expense_date)}</td><td className="px-3 py-2">{r.category?.name || '-'}</td><td className="px-3 py-2">{r.description}</td><td className="px-3 py-2 font-semibold">{formatINR(r.total_amount)}</td></tr>
               ))
             ) : (
               <tr><td className="px-3 py-6 text-center text-sm text-[#758195]" colSpan={4}>No expense records available</td></tr>
             ),
-            <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2" colSpan={3}>Total Expenses</td><td className="px-3 py-2">{formatINR(hasEntries ? sumBy(rows, (r: any) => r.total_amount) : 0)}</td></tr></tfoot>,
+            <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2" colSpan={3}>Total Expenses</td><td className="px-3 py-2">{formatINR(hasEntries ? sumBy(rows, (r) => r.total_amount) : 0)}</td></tr></tfoot>,
           )}
         </div>
       );
     }
-    if (activeReport === 'GST_REPORT') {
-      const g1 = selectedReportData.gstr1 || {};
-      const g3 = selectedReportData.gstr3b || {};
-      const g1Rows = [...(g1.b2b_invoices || []).map((i: any) => ({ ...i, __type: 'B2B' })), ...(g1.b2c_invoices || []).map((i: any) => ({ ...i, __type: 'B2C' }))];
+    if (activeReport === 'GST_REPORT' && reports.GST_REPORT) {
+      const g1 = reports.GST_REPORT.gstr1 || {};
+      const g3 = reports.GST_REPORT.gstr3b || {};
+      const g1Rows = [...(g1.b2b_invoices || []).map((i) => ({ ...i, __type: 'B2B' })), ...(g1.b2c_invoices || []).map((i) => ({ ...i, __type: 'B2C' }))];
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-6">
           <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">GST Report</h2><p className="text-xs text-[#758195]">{period} (Amounts in INR ₹). Based on existing GSTR-1/GSTR-3B/GST rates APIs.</p></div>
@@ -1158,7 +1488,7 @@ export default function ReportsPage() {
             <div className="rounded-lg border p-3"><div className="text-[#758195]">Net Payable</div><div className="font-bold">{formatINR(g3.net_tax_position?.total_net_payable)}</div></div>
             <div className="rounded-lg border p-3"><div className="text-[#758195]">GSTR-1 Invoices</div><div className="font-bold">{g1.summary?.total_invoices ?? 0}</div></div>
           </div>
-          <div><h3 className="font-bold text-sm mb-2">GSTR-1 (Sales)</h3>{renderTable(['Type','Invoice No','Date','Customer','GSTIN','Taxable','CGST','SGST','IGST','Total'], g1Rows.map((i: any, idx: number) => (<tr key={`${i.invoice_number}-${idx}`}><td className="px-3 py-2">{i.__type}</td><td className="px-3 py-2">{i.invoice_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(i.invoice_date)}</td><td className="px-3 py-2">{i.customer_name}</td><td className="px-3 py-2">{i.customer_gstin}</td><td className="px-3 py-2">{formatINR(i.taxable_value)}</td><td className="px-3 py-2">{formatINR(i.cgst)}</td><td className="px-3 py-2">{formatINR(i.sgst)}</td><td className="px-3 py-2">{formatINR(i.igst)}</td><td className="px-3 py-2 font-semibold">{formatINR(i.total_value)}</td></tr>)))}</div>
+          <div><h3 className="font-bold text-sm mb-2">GSTR-1 (Sales)</h3>{renderTable(['Type','Invoice No','Date','Customer','GSTIN','Taxable','CGST','SGST','IGST','Total'], g1Rows.map((i, idx) => (<tr key={`${i.invoice_number}-${idx}`}><td className="px-3 py-2">{i.__type}</td><td className="px-3 py-2">{i.invoice_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(i.invoice_date)}</td><td className="px-3 py-2">{i.customer_name}</td><td className="px-3 py-2">{i.customer_gstin}</td><td className="px-3 py-2">{formatINR(i.taxable_value)}</td><td className="px-3 py-2">{formatINR(i.cgst)}</td><td className="px-3 py-2">{formatINR(i.sgst)}</td><td className="px-3 py-2">{formatINR(i.igst)}</td><td className="px-3 py-2 font-semibold">{formatINR(i.total_value)}</td></tr>)))}</div>
           <div><h3 className="font-bold text-sm mb-2">GSTR-3B Summary</h3>{renderTable(['Section','Taxable','CGST','SGST','IGST','Total'], (<>
             <tr><td className="px-3 py-2">Output Tax</td><td className="px-3 py-2">{formatINR(g3.output_tax?.taxable_value)}</td><td className="px-3 py-2">{formatINR(g3.output_tax?.cgst)}</td><td className="px-3 py-2">{formatINR(g3.output_tax?.sgst)}</td><td className="px-3 py-2">{formatINR(g3.output_tax?.igst)}</td><td className="px-3 py-2 font-semibold">{formatINR(g3.output_tax?.total_output_tax)}</td></tr>
             <tr><td className="px-3 py-2">Eligible ITC</td><td className="px-3 py-2">{formatINR(g3.eligible_itc?.taxable_value)}</td><td className="px-3 py-2">{formatINR(g3.eligible_itc?.cgst)}</td><td className="px-3 py-2">{formatINR(g3.eligible_itc?.sgst)}</td><td className="px-3 py-2">{formatINR(g3.eligible_itc?.igst)}</td><td className="px-3 py-2 font-semibold">{formatINR(g3.eligible_itc?.total_itc)}</td></tr>
@@ -1167,42 +1497,60 @@ export default function ReportsPage() {
         </div>
       );
     }
-    if (activeReport === 'CASH_BOOK' || activeReport === 'BANK_BOOK') {
-      const account = selectedReportData.account || {};
-      const txs = selectedReportData.transactions || [];
+    if ((activeReport === 'CASH_BOOK' || activeReport === 'BANK_BOOK') && reports[activeReport] && !hasRequiresSelection(reports[activeReport])) {
+      const bookData = reports[activeReport] as CashBookReportData;
+      const account = bookData.account || {};
+      const txs = bookData.transactions || [];
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
           <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">{reportLabels[activeReport]}</h2><p className="text-xs text-[#758195]">{account.account_name} ({account.account_type}) · {period} (Amounts in INR ₹)</p></div>
-          {renderTable(['Date', 'Type', 'Reference', 'Description', 'Amount', 'Running Balance'], txs.map((t: any) => (
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="rounded-lg border border-[#e8edf3] bg-[#f6f8fb] p-3"><div className="text-[#758195]">Opening Balance</div><div className="font-bold text-[#173e48]">{formatINR(bookData.opening_balance)}</div></div>
+            <div className="rounded-lg border border-[#e8edf3] bg-[#f6f8fb] p-3"><div className="text-[#758195]">Closing Balance</div><div className="font-bold text-[#173e48]">{formatINR(bookData.closing_balance)}</div></div>
+          </div>
+          {renderTable(['Date', 'Type', 'Reference', 'Description', 'Amount', 'Running Balance'], txs.map((t) => (
             <tr key={t.id}><td className="px-3 py-2 whitespace-nowrap">{toDateString(t.transaction_date)}</td><td className="px-3 py-2">{t.transaction_type}</td><td className="px-3 py-2">{t.reference_type || '-'}{t.reference_id ? `: ${String(t.reference_id).slice(0,8)}` : ''}</td><td className="px-3 py-2">{t.description || '-'}</td><td className="px-3 py-2 font-semibold">{formatINR(t.amount)}</td><td className="px-3 py-2 font-semibold">{formatINR(t.running_balance)}</td></tr>
           )))}
-          <p className="text-[11px] text-[#758195]">Transactions are from the existing cash/bank transactions API; date filtering is applied client-side to displayed/exported rows.</p>
+          <p className="text-[11px] text-[#758195]">Transactions and period balances are supplied by the cash/bank API for the selected account and date range.</p>
         </div>
       );
     }
-    if (activeReport === 'SALES_REGISTER' || activeReport === 'PURCHASE_REGISTER') {
-      const rows = Array.isArray(selectedReportData.rows) ? selectedReportData.rows : [];
+    if (activeReport === 'SALES_REGISTER' && reports.SALES_REGISTER) {
+      const rows = Array.isArray(reports.SALES_REGISTER.rows) ? reports.SALES_REGISTER.rows : [];
       const hasEntries = rows.length > 0;
-      const isSales = activeReport === 'SALES_REGISTER';
       return (
         <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
-          <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">{reportLabels[activeReport]}</h2><p className="text-xs text-[#758195]">{period} (Amounts in INR ₹). {isSales ? 'Posted/non-draft sales invoices from existing invoices API.' : 'Vendor bills from existing vendor-bills API.'} Client-side filters applied where selected.</p></div>
+          <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">{reportLabels[activeReport]}</h2><p className="text-xs text-[#758195]">{period} (Amounts in INR ₹). Posted/non-draft sales invoices from existing invoices API. Client-side filters applied where selected.</p></div>
           {renderTable(
-            isSales
-              ? ['Invoice No', 'Date', 'Customer', 'Taxable Amount', 'GST', 'Total']
-              : ['Bill No', 'Date', 'Vendor', 'Taxable Amount', 'GST', 'Total'],
+            ['Invoice No', 'Date', 'Customer', 'Taxable Amount', 'GST', 'Total'],
             hasEntries ? (
-              rows.map((r: any) =>
-                isSales ? (
-                  <tr key={r.id}><td className="px-3 py-2">{r.invoice_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.invoice_date)}</td><td className="px-3 py-2">{r.customer?.name || '-'}</td><td className="px-3 py-2">{formatINR(r.taxable_amount)}</td><td className="px-3 py-2">{formatINR(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount))}</td><td className="px-3 py-2 font-semibold">{formatINR(r.total_amount)}</td></tr>
-                ) : (
-                  <tr key={r.id}><td className="px-3 py-2">{r.bill_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.bill_date)}</td><td className="px-3 py-2">{r.vendor?.name || '-'}</td><td className="px-3 py-2">{formatINR(r.taxable_amount)}</td><td className="px-3 py-2">{formatINR(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount))}</td><td className="px-3 py-2 font-semibold">{formatINR(r.total_amount)}</td></tr>
-                ),
-              )
+              rows.map((r) => (
+                <tr key={r.id}><td className="px-3 py-2">{r.invoice_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.invoice_date)}</td><td className="px-3 py-2">{r.customer?.name || '-'}</td><td className="px-3 py-2">{formatINR(r.taxable_amount)}</td><td className="px-3 py-2">{formatINR(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount))}</td><td className="px-3 py-2 font-semibold">{formatINR(r.total_amount)}</td></tr>
+              ))
             ) : (
-              <tr><td className="px-3 py-6 text-center text-sm text-[#758195]" colSpan={6}>{isSales ? 'No sales records available' : 'No purchase records available'}</td></tr>
+              <tr><td className="px-3 py-6 text-center text-sm text-[#758195]" colSpan={6}>No sales records available</td></tr>
             ),
-            <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2" colSpan={5}>{isSales ? 'Total Sales' : 'Total Purchases'}</td><td className="px-3 py-2">{formatINR(hasEntries ? sumBy(rows, (r: any) => r.total_amount) : 0)}</td></tr></tfoot>,
+            <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2" colSpan={5}>Total Sales</td><td className="px-3 py-2">{formatINR(hasEntries ? sumBy(rows, (r) => r.total_amount) : 0)}</td></tr></tfoot>,
+          )}
+        </div>
+      );
+    }
+    if (activeReport === 'PURCHASE_REGISTER' && reports.PURCHASE_REGISTER) {
+      const rows = Array.isArray(reports.PURCHASE_REGISTER.rows) ? reports.PURCHASE_REGISTER.rows : [];
+      const hasEntries = rows.length > 0;
+      return (
+        <div id="m5-report-print-root" className="bg-white rounded-xl border border-[#e8edf3] p-6 space-y-4">
+          <div className="border-b border-[#e8edf3] pb-3"><h2 className="text-lg font-bold text-[#17223a]">{reportLabels[activeReport]}</h2><p className="text-xs text-[#758195]">{period} (Amounts in INR ₹). Vendor bills from existing vendor-bills API. Client-side filters applied where selected.</p></div>
+          {renderTable(
+            ['Bill No', 'Date', 'Vendor', 'Taxable Amount', 'GST', 'Total'],
+            hasEntries ? (
+              rows.map((r) => (
+                <tr key={r.id}><td className="px-3 py-2">{r.bill_number}</td><td className="px-3 py-2 whitespace-nowrap">{toDateString(r.bill_date)}</td><td className="px-3 py-2">{r.vendor?.name || '-'}</td><td className="px-3 py-2">{formatINR(r.taxable_amount)}</td><td className="px-3 py-2">{formatINR(n(r.cgst_amount) + n(r.sgst_amount) + n(r.igst_amount))}</td><td className="px-3 py-2 font-semibold">{formatINR(r.total_amount)}</td></tr>
+              ))
+            ) : (
+              <tr><td className="px-3 py-6 text-center text-sm text-[#758195]" colSpan={6}>No purchase records available</td></tr>
+            ),
+            <tfoot className="bg-[#f6f8fb] font-bold"><tr><td className="px-3 py-2" colSpan={5}>Total Purchases</td><td className="px-3 py-2">{formatINR(hasEntries ? sumBy(rows, (r) => r.total_amount) : 0)}</td></tr></tfoot>,
           )}
         </div>
       );

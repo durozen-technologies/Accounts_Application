@@ -209,12 +209,29 @@ async function main() {
   const reversedMatch = await request(`/cash-bank/statements/${reversalStatement.lines[0].id}/match`, { method: 'POST', body: JSON.stringify({ journal_line_id: postedReversalLine.id }) }, cookies);
   assert(reversedMatch.response.status === 201, `Posted reversal match failed: ${reversedMatch.response.status} ${JSON.stringify(reversedMatch.body)}`);
 
-  const outstandingCsv = 'Date,Description,Reference,Debit,Credit,Balance\n2026-04-02,M4 TEST OUTSTANDING PAYMENT,M4-REF-2,500,0,10500';
-  const outstandingImport = await request('/cash-bank/statements/import', { method: 'POST', body: JSON.stringify({ bank_account_id: account.id, csv: outstandingCsv, opening_balance: 11000, closing_balance: 10500 }) }, cookies);
+  const badOpeningCsv = 'Date,Description,Reference,Debit,Credit,Balance\n2026-04-02,M4 TEST WRONG OPENING,M4-REF-BAD-OPEN,0,200,11200';
+  const clearedApr2Journal = await saveJournal(`${tag}-CLEARED-APR2`, '2026-04-02', JournalStatus.POSTED, 200);
+  const clearedApr2Line = clearedApr2Journal.lines[0] as JournalEntryLine;
+  const badOpeningImport = await request('/cash-bank/statements/import', { method: 'POST', body: JSON.stringify({ bank_account_id: account.id, csv: badOpeningCsv, opening_balance: 11000, closing_balance: 11200 }) }, cookies);
+  assert(badOpeningImport.response.status === 201, `Bad opening statement import failed: ${badOpeningImport.response.status}`);
+  const badOpeningMatch = await request(`/cash-bank/statements/${badOpeningImport.body.lines[0].id}/match`, { method: 'POST', body: JSON.stringify({ journal_line_id: clearedApr2Line.id }) }, cookies);
+  assert(badOpeningMatch.response.status === 201, `Bad opening line match failed: ${badOpeningMatch.response.status}`);
+  const badOpeningReconcile = await request(`/cash-bank/statements/${badOpeningImport.body.id}/reconcile`, { method: 'POST' }, cookies);
+  assert(badOpeningReconcile.response.status === 400, `Mismatched opening balance was not rejected: ${badOpeningReconcile.response.status}`);
+  const badOpeningUnmatch = await request(`/cash-bank/statements/${badOpeningImport.body.lines[0].id}/unmatch`, { method: 'POST' }, cookies);
+  assert(badOpeningUnmatch.response.status === 201, `Cleanup unmatch failed: ${badOpeningUnmatch.response.status}`);
+
+  const outstandingCsv = 'Date,Description,Reference,Debit,Credit,Balance\n2026-04-02,M4 TEST CLEARED DEPOSIT,M4-REF-2,0,200,10200';
+  const outstandingImport = await request('/cash-bank/statements/import', { method: 'POST', body: JSON.stringify({ bank_account_id: account.id, csv: outstandingCsv, opening_balance: 10000, closing_balance: 10200 }) }, cookies);
   assert(outstandingImport.response.status === 201, `Outstanding transaction import failed: ${outstandingImport.response.status}`);
   const outstandingStatementId = outstandingImport.body.id;
+  const outstandingLineId = outstandingImport.body.lines[0].id;
+  const unmatchedReconcile = await request(`/cash-bank/statements/${outstandingStatementId}/reconcile`, { method: 'POST' }, cookies);
+  assert(unmatchedReconcile.response.status === 400, `Unmatched statement was not rejected: ${unmatchedReconcile.response.status}`);
+  const outstandingMatch = await request(`/cash-bank/statements/${outstandingLineId}/match`, { method: 'POST', body: JSON.stringify({ journal_line_id: clearedApr2Line.id }) }, cookies);
+  assert(outstandingMatch.response.status === 201, `Outstanding cleared line match failed: ${outstandingMatch.response.status} ${JSON.stringify(outstandingMatch.body)}`);
   const outstandingReconcile = await request(`/cash-bank/statements/${outstandingStatementId}/reconcile`, { method: 'POST' }, cookies);
-  assert(outstandingReconcile.response.status === 201 && Number(outstandingReconcile.body.difference) === 0, `Outstanding transaction reconciliation failed: ${outstandingReconcile.response.status} ${JSON.stringify(outstandingReconcile.body)}`);
+  assert(outstandingReconcile.response.status === 201 && Number(outstandingReconcile.body.difference) === 0 && Number(outstandingReconcile.body.outstanding_book?.net) === 500, `Outstanding transaction reconciliation failed: ${outstandingReconcile.response.status} ${JSON.stringify(outstandingReconcile.body)}`);
 
   const book = await request(`/cash-bank/accounts/${account.id}/book`, {}, cookies);
   assert(book.response.status === 200, `Book balance lookup failed: ${book.response.status}`);

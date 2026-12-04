@@ -18,7 +18,13 @@ interface AuthState {
   login: (
     email: string,
     password: string,
-  ) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{
+    success: boolean;
+    error?: string;
+    status?: number;
+    code?: string;
+    isNetworkError?: boolean;
+  }>;
 
   logout: () => Promise<void>;
   checkAuth: () => Promise<boolean>;
@@ -78,12 +84,24 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
 
       let message = 'Invalid email or password';
+      let status: number | undefined;
+      let code: string | undefined;
+      let isNetworkError = false;
 
       if (axios.isAxiosError(error)) {
-        message =
-          error.response?.data?.error?.message ||
-          error.response?.data?.message ||
-          message;
+        status = error.response?.status;
+        code = error.code;
+        if (!error.response) {
+          isNetworkError = true;
+          message = 'Unable to reach authentication server. Please verify the backend service is running.';
+        } else if (error.response.status >= 500) {
+          message = 'Authentication service error. Please try again shortly.';
+        } else {
+          message =
+            error.response?.data?.error?.message ||
+            error.response?.data?.message ||
+            message;
+        }
       } else if (error instanceof Error) {
         message = error.message;
       }
@@ -91,6 +109,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return {
         success: false,
         error: message,
+        status,
+        code,
+        isNetworkError,
       };
     }
   },

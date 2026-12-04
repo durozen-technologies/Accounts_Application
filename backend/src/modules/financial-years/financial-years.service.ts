@@ -284,8 +284,8 @@ export class FinancialYearsService {
       .where('entry.financial_year_id = :id', {
         id: financialYear.id,
       })
-      .andWhere('entry.status = :status', {
-        status: JournalStatus.POSTED,
+      .andWhere('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
       })
       .andWhere('entry.posting_date >= :startDate', {
         startDate,
@@ -1015,8 +1015,8 @@ export class FinancialYearsService {
           .where('entry.financial_year_id = :id', {
             id: financialYear.id,
           })
-          .andWhere('entry.status = :status', {
-            status: JournalStatus.POSTED,
+          .andWhere('entry.status IN (:...statuses)', {
+            statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
           })
           .andWhere(
             '(entry.posting_date < :startDate OR entry.posting_date > :endDate)',

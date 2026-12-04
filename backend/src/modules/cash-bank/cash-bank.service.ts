@@ -3,14 +3,18 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, In } from 'typeorm';
 import { EntityManager } from 'typeorm';
 import { CashBankAccount } from './entities/cash-bank-account.entity';
 import { AccountTransaction } from './entities/account-transaction.entity';
+import { BankStatement, BankStatementStatus } from './entities/bank-statement.entity';
+import { BankStatementLine, BankStatementLineStatus } from './entities/bank-statement-line.entity';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { AuditService } from '../audit/audit.service';
 import { AccountTransactionType } from '../../shared/enums/account-transaction-type.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
@@ -29,6 +33,8 @@ export class CashBankService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+    @Optional()
+    private readonly auditService?: AuditService,
   ) {}
 
   private async getPostedAssetBalance(manager: EntityManager, ledgerAccountId: string): Promise<number> {
@@ -36,7 +42,9 @@ export class CashBankService {
       .createQueryBuilder('line')
       .leftJoin('line.journal_entry', 'entry')
       .where('line.account_id = :ledgerAccountId', { ledgerAccountId })
-      .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
+      .andWhere('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      })
       .select('COALESCE(SUM(line.debit), 0)', 'debit')
       .addSelect('COALESCE(SUM(line.credit), 0)', 'credit')
       .getRawOne();
@@ -70,6 +78,12 @@ export class CashBankService {
       throw new BadRequestException('Unsupported Cash/Bank account type');
     }
     if (!data.ledger_account_id) throw new BadRequestException('A ledger account is required');
+    const duplicateLedger = typeof this.accountRepository.findOne === 'function'
+      ? await this.accountRepository.findOne({ where: { ledger_account_id: data.ledger_account_id } })
+      : null;
+    if (duplicateLedger) {
+      throw new ConflictException('This ledger account is already linked to another Cash/Bank account');
+    }
     const ledgerAccount = await this.accountingService.getAccountById(data.ledger_account_id);
     if (!ledgerAccount.is_active || ledgerAccount.account_type !== 'ASSET') {
       throw new BadRequestException('Cash/Bank accounts must link to an active asset ledger account');
@@ -83,6 +97,173 @@ export class CashBankService {
     }
     const acc = this.accountRepository.create(data);
     return this.accountRepository.save(acc);
+  }
+
+  async updateAccount(
+    id: string,
+    data: {
+      account_name?: string;
+      bank_name?: string | null;
+      account_number?: string | null;
+      ifsc_code?: string | null;
+    },
+    userId?: string,
+    ipAddress?: string,
+  ): Promise<CashBankAccount> {
+    const account = await this.findById(id);
+    if (data.account_name !== undefined && !data.account_name.trim()) {
+      throw new BadRequestException('Account name is required');
+    }
+    const oldValues = {
+      account_name: account.account_name,
+      bank_name: account.bank_name,
+      account_number: account.account_number,
+      ifsc_code: account.ifsc_code,
+      is_active: account.is_active,
+    };
+    if (data.account_name !== undefined) account.account_name = data.account_name.trim();
+    if (data.bank_name !== undefined) account.bank_name = data.bank_name?.trim() || null;
+    if (data.account_number !== undefined) account.account_number = data.account_number?.trim() || null;
+    if (data.ifsc_code !== undefined) account.ifsc_code = data.ifsc_code?.trim() || null;
+    const saved = await this.accountRepository.save(account);
+    if (this.auditService) {
+      await this.auditService.log({
+        user_id: userId || null,
+        action: 'UPDATE',
+        entity_type: 'CASH_BANK_ACCOUNT',
+        entity_id: saved.id,
+        old_values: oldValues,
+        new_values: {
+          account_name: saved.account_name,
+          bank_name: saved.bank_name,
+          account_number: saved.account_number,
+          ifsc_code: saved.ifsc_code,
+          is_active: saved.is_active,
+        },
+        ip_address: ipAddress || null,
+      });
+    }
+    return saved;
+  }
+
+  async deactivateAccount(id: string, userId?: string, ipAddress?: string): Promise<CashBankAccount> {
+    const run = async (manager: EntityManager): Promise<CashBankAccount> => {
+      const repo = manager.getRepository(CashBankAccount);
+      const account = await repo.findOne({ where: { id } });
+      if (!account) {
+        throw new NotFoundException('Cash/Bank account not found');
+      }
+      if (!account.is_active) {
+        throw new BadRequestException('Cash/Bank account is already inactive');
+      }
+
+      const lineRepo = manager.getRepository(JournalEntryLine);
+      if (lineRepo && typeof lineRepo.createQueryBuilder === 'function') {
+        const balance = await this.getPostedAssetBalance(manager, account.ledger_account_id);
+        if (Math.round(balance * 100) !== 0) {
+          throw new BadRequestException(
+            'Cannot deactivate a Cash/Bank account with a non-zero posted balance',
+          );
+        }
+      }
+
+      const stmtRepo = manager.getRepository(BankStatement);
+      if (stmtRepo && typeof stmtRepo.count === 'function') {
+        const unreconciledStatements = await stmtRepo.count({
+          where: { bank_account_id: id, status: BankStatementStatus.IMPORTED },
+        });
+        if (unreconciledStatements > 0) {
+          throw new BadRequestException(
+            'Complete or clear pending bank reconciliation statements before deactivating this account',
+          );
+        }
+      }
+
+      const statementLineRepo = manager.getRepository(BankStatementLine);
+      if (statementLineRepo && typeof statementLineRepo.createQueryBuilder === 'function') {
+        const unmatchedLines = await statementLineRepo
+          .createQueryBuilder('line')
+          .innerJoin('line.statement', 'statement')
+          .where('statement.bank_account_id = :accountId', { accountId: id })
+          .andWhere('line.status = :status', { status: BankStatementLineStatus.UNMATCHED })
+          .getCount();
+        if (unmatchedLines > 0) {
+          throw new BadRequestException(
+            'Resolve unmatched bank statement lines before deactivating this account',
+          );
+        }
+      }
+
+      account.is_active = false;
+      const saved = await repo.save(account);
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'DEACTIVATE',
+            entity_type: 'CASH_BANK_ACCOUNT',
+            entity_id: saved.id,
+            old_values: { is_active: true },
+            new_values: { is_active: false },
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
+      return saved;
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(run);
+    }
+    const fallbackManager: any = this.accountRepository.manager || {
+      getRepository: (entity: any) => (entity === CashBankAccount ? this.accountRepository : undefined),
+    };
+    return run(fallbackManager);
+  }
+
+  async reactivateAccount(id: string, userId?: string, ipAddress?: string): Promise<CashBankAccount> {
+    const run = async (manager: EntityManager): Promise<CashBankAccount> => {
+      const repo = manager.getRepository(CashBankAccount);
+      const account = await repo.findOne({ where: { id } });
+      if (!account) {
+        throw new NotFoundException('Cash/Bank account not found');
+      }
+      if (account.is_active) {
+        throw new BadRequestException('Cash/Bank account is already active');
+      }
+
+      const ledgerAccount = await this.accountingService.getAccountById(account.ledger_account_id);
+      if (!ledgerAccount.is_active || ledgerAccount.account_type !== 'ASSET') {
+        throw new BadRequestException('Linked asset ledger account must be active before reactivating this Cash/Bank account');
+      }
+
+      account.is_active = true;
+      const saved = await repo.save(account);
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'REACTIVATE',
+            entity_type: 'CASH_BANK_ACCOUNT',
+            entity_id: saved.id,
+            old_values: { is_active: false },
+            new_values: { is_active: true },
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
+      return saved;
+    };
+
+    if (typeof this.dataSource?.transaction === 'function') {
+      return this.dataSource.transaction(run);
+    }
+    const fallbackManager: any = this.accountRepository.manager || {
+      getRepository: (entity: any) => (entity === CashBankAccount ? this.accountRepository : undefined),
+    };
+    return run(fallbackManager);
   }
 
   async postTransaction(
@@ -300,7 +481,28 @@ export class CashBankService {
   }
 
   private normalizeDate(value: Date | string | undefined): string {
-    return new Date(value || new Date()).toISOString();
+    if (!value) return '';
+    if (typeof value === 'string') {
+      const match = value.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+      if (match) return match[1];
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    if (
+      date.getUTCHours() === 0 &&
+      date.getUTCMinutes() === 0 &&
+      date.getUTCSeconds() === 0
+    ) {
+      return date.toISOString().slice(0, 10);
+    }
+    if (
+      date.getHours() === 0 &&
+      date.getMinutes() === 0 &&
+      date.getSeconds() === 0
+    ) {
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    }
+    return date.toISOString().slice(0, 10);
   }
 
   private assertTransactionPayloadMatches(
@@ -362,7 +564,7 @@ export class CashBankService {
   }
 
   // Get statement / transaction list for an account
-  async getTransactions(accountId: string) {
+  async getTransactions(accountId: string, startDate?: string, endDate?: string) {
     const account = await this.findById(accountId);
     const transactions = await this.txRepository
       .createQueryBuilder('transaction')
@@ -374,33 +576,177 @@ export class CashBankService {
         { referenceType: 'JOURNAL' },
       )
       .where('transaction.account_id = :accountId', { accountId })
-      .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
+      .andWhere('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      })
       .orderBy('transaction.transaction_date', 'DESC')
       .addOrderBy('transaction.created_at', 'DESC')
       .getMany();
+    const journalIds = transactions.map((transaction) => transaction.reference_id).filter(Boolean);
+    const reversalEntries: JournalEntry[] = journalIds.length && typeof this.dataSource.getRepository === 'function'
+      ? await this.dataSource.getRepository(JournalEntry).find({
+        where: { reversal_of_id: In(journalIds), status: JournalStatus.POSTED },
+        relations: ['lines'],
+      })
+      : [];
+    const reversalJournalIds = new Set(reversalEntries.map((entry) => entry.reversal_of_id));
+    const orphanReversedJournalIds = new Set(
+      transactions
+        .filter((transaction) => (transaction as AccountTransaction & { journal_entry?: JournalEntry }).journal_entry?.status === JournalStatus.REVERSED)
+        .filter((transaction) => !reversalJournalIds.has(transaction.reference_id))
+        .map((transaction) => transaction.reference_id),
+    );
+    const originalByJournalId = new Map(
+      transactions.map((transaction) => [transaction.reference_id, transaction]),
+    );
+    const historyRows = [
+      ...transactions.map((transaction: AccountTransaction & { journal_entry?: JournalEntry }) => ({
+          ...transaction,
+          journal_id: transaction.reference_id,
+          entry_number: transaction.journal_entry?.entry_number ?? null,
+          source_type: transaction.journal_entry?.source_type ?? null,
+          source_id: transaction.journal_entry?.source_id ?? null,
+          status: transaction.journal_entry?.status ?? null,
+          balance_delta: orphanReversedJournalIds.has(transaction.reference_id)
+            ? 0
+            : [
+            AccountTransactionType.RECEIPT,
+            AccountTransactionType.TRANSFER_IN,
+            AccountTransactionType.DEPOSIT,
+            AccountTransactionType.INTEREST,
+              ].includes(transaction.transaction_type)
+                ? this.normalizeAmount(Number(transaction.amount))
+                : this.normalizeAmount(-Number(transaction.amount)),
+          journal_entry: undefined,
+        })),
+      ...reversalEntries.flatMap((reversal) => {
+          const original = originalByJournalId.get(reversal.reversal_of_id || '');
+          const line = reversal.lines?.find((entryLine) => entryLine.account_id === account.ledger_account_id);
+          if (!original || !line) return [];
+          return [{
+            id: `reversal-${reversal.id}`,
+            account_id: account.id,
+            transaction_type: original.transaction_type,
+            amount: this.normalizeAmount(Number(line.debit) + Number(line.credit)),
+            balance_delta: this.normalizeAmount(Number(line.debit) - Number(line.credit)),
+            reference_type: 'JOURNAL',
+            reference_id: reversal.id,
+            description: reversal.narration,
+            transaction_date: reversal.posting_date,
+            created_at: reversal.created_at,
+            journal_id: reversal.id,
+            entry_number: reversal.entry_number,
+            source_type: reversal.source_type,
+            source_id: reversal.source_id,
+            status: reversal.status,
+            is_reversal: true,
+          }];
+        }),
+    ];
+    const compareHistoryRows = (a: any, b: any) => {
+      const aDate = new Date(a.transaction_date).getTime();
+      const bDate = new Date(b.transaction_date).getTime();
+      if (!Number.isFinite(aDate) || !Number.isFinite(bDate)) return 0;
+      const dateDifference = aDate - bDate;
+      if (dateDifference !== 0) return dateDifference;
+      const aCreated = new Date((a as any).created_at || (a as any).journal_entry?.created_at || 0).getTime();
+      const bCreated = new Date((b as any).created_at || (b as any).journal_entry?.created_at || 0).getTime();
+      if (aCreated !== bCreated) return aCreated - bCreated;
+      return String(a.id).localeCompare(String(b.id));
+    };
+    const chronologicalRows = [...historyRows].sort(compareHistoryRows);
+    const ledger = typeof this.accountingService.getLedger === 'function'
+      ? await this.accountingService.getLedger(account.ledger_account_id)
+      : null;
+    const ledgerTransactions = ledger?.transactions || [];
+    const ledgerBalances = new Map<string, number>();
+    const ledgerBalanceRows: Array<{ date: string; balance: number }> = [];
+    let ledgerRunningBalance = 0;
+    if (ledgerTransactions.length > 0) {
+      const firstLedgerRow = ledgerTransactions[0];
+      ledgerRunningBalance = this.normalizeAmount(
+        Number(firstLedgerRow.running_balance || 0)
+        - (Number(firstLedgerRow.debit || 0) - Number(firstLedgerRow.credit || 0)),
+      );
+      for (const ledgerRow of ledgerTransactions) {
+        const delta = this.normalizeAmount(Number(ledgerRow.debit || 0) - Number(ledgerRow.credit || 0));
+        if (!orphanReversedJournalIds.has(ledgerRow.journal_entry_id)) {
+          ledgerRunningBalance = this.normalizeAmount(ledgerRunningBalance + delta);
+        }
+        ledgerBalances.set(ledgerRow.journal_entry_id, ledgerRunningBalance);
+        const ledgerDate = ledgerRow.posting_date ? this.normalizeDate(ledgerRow.posting_date) : '';
+        if (ledgerDate) {
+          ledgerBalanceRows.push({ date: ledgerDate, balance: ledgerRunningBalance });
+        }
+      }
+    }
+    const openingBalance = this.normalizeAmount(
+      ledgerTransactions
+        .filter((ledgerRow) => ledgerRow.source_type === JournalSourceType.OPENING)
+        .reduce((sum, ledgerRow) => sum + Number(ledgerRow.debit || 0) - Number(ledgerRow.credit || 0), 0),
+    );
+    let runningBalance = chronologicalRows.length > 0
+      ? this.normalizeAmount(Number((chronologicalRows[0] as any).running_balance || 0) - Number((chronologicalRows[0] as any).balance_delta || 0))
+      : openingBalance;
+    let fallbackBalance = ledgerTransactions.length > 0 ? ledgerRunningBalance : runningBalance;
+    for (const row of chronologicalRows) {
+      const ledgerBalance = ledgerBalances.get((row as any).journal_id);
+      if (ledgerBalance !== undefined) {
+        runningBalance = ledgerBalance;
+        fallbackBalance = ledgerBalance;
+      } else {
+        fallbackBalance = this.normalizeAmount(fallbackBalance + Number((row as any).balance_delta || 0));
+        runningBalance = fallbackBalance;
+      }
+      (row as any).running_balance = runningBalance;
+      delete (row as any).balance_delta;
+    }
+    const startDateKey = startDate ? this.normalizeDate(startDate) : '';
+    const endDateKey = endDate ? this.normalizeDate(endDate) : '';
+    const periodRows = chronologicalRows.filter((row) => {
+      const rowDate = this.normalizeDate((row as any).transaction_date);
+      if (startDateKey && rowDate < startDateKey) return false;
+      if (endDateKey && rowDate > endDateKey) return false;
+      return true;
+    });
+    const ledgerOpeningRow = startDateKey
+      ? [...ledgerBalanceRows].reverse().find((row) => row.date < startDateKey)
+      : null;
+    const periodOpeningBalance = startDateKey
+      ? this.normalizeAmount(ledgerOpeningRow?.balance ?? openingBalance)
+      : openingBalance;
+    const ledgerClosingRow = endDateKey
+      ? [...ledgerBalanceRows].reverse().find((row) => row.date <= endDateKey)
+      : ledgerBalanceRows[ledgerBalanceRows.length - 1];
+    const periodClosingBalance = ledgerBalanceRows.length > 0
+      ? this.normalizeAmount(ledgerClosingRow?.balance ?? periodOpeningBalance)
+      : periodRows.length > 0
+        ? this.normalizeAmount(Number((periodRows[periodRows.length - 1] as any).running_balance))
+        : periodOpeningBalance;
     return {
       account,
-      transactions: transactions.map((transaction: AccountTransaction & { journal_entry?: JournalEntry }) => ({
-        ...transaction,
-        journal_id: transaction.reference_id,
-        entry_number: transaction.journal_entry?.entry_number ?? null,
-        source_type: transaction.journal_entry?.source_type ?? null,
-        source_id: transaction.journal_entry?.source_id ?? null,
-        journal_entry: undefined,
-      })),
+      opening_balance: periodOpeningBalance,
+      closing_balance: periodClosingBalance,
+      transactions: periodRows.sort((a, b) => compareHistoryRows(b, a)),
     };
   }
 
   async getBook(accountId: string, startDate?: string, endDate?: string) {
     const account = await this.findById(accountId);
     const ledger = await this.accountingService.getLedger(account.ledger_account_id, startDate, endDate);
+    const totalDebit = this.normalizeAmount(
+      ledger.transactions.reduce((sum, row) => sum + Number(row.debit), 0),
+    );
+    const totalCredit = this.normalizeAmount(
+      ledger.transactions.reduce((sum, row) => sum + Number(row.credit), 0),
+    );
     return {
       book_type: account.account_type === 'CASH' || account.account_type === 'PETTY_CASH' ? 'CASH_BOOK' : 'BANK_BOOK',
       account,
-      opening_balance: ledger.brought_forward_balance ?? 0,
-      total_debit: ledger.transactions.reduce((sum, row) => sum + Number(row.debit), 0),
-      total_credit: ledger.transactions.reduce((sum, row) => sum + Number(row.credit), 0),
-      closing_balance: ledger.closing_balance,
+      opening_balance: this.normalizeAmount(ledger.brought_forward_balance ?? 0),
+      total_debit: totalDebit,
+      total_credit: totalCredit,
+      closing_balance: this.normalizeAmount(ledger.closing_balance),
       transactions: ledger.transactions,
     };
   }

@@ -131,8 +131,8 @@ export class DashboardService {
         .where('line.account_id IN (:...incomeIds)', {
           incomeIds,
         })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       this.applyJournalFilters(
@@ -162,8 +162,8 @@ export class DashboardService {
         .where('line.account_id IN (:...expenseIds)', {
           expenseIds,
         })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       this.applyJournalFilters(
@@ -222,8 +222,8 @@ export class DashboardService {
         .where('line.account_id = :accountId', {
           accountId: salaryAccount.id,
         })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (financialYearId) {

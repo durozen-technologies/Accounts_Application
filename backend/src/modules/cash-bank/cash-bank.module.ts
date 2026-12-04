@@ -10,12 +10,14 @@ import { BankStatement } from './entities/bank-statement.entity';
 import { BankStatementLine } from './entities/bank-statement-line.entity';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import { BankReconciliationController } from './bank-reconciliation.controller';
+import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([CashBankAccount, AccountTransaction, BankStatement, BankStatementLine]),
     AccountingModule,
     CompanyModule,
+    AuditModule,
   ],
   controllers: [CashBankController, BankReconciliationController],
   providers: [CashBankService, BankReconciliationService],

@@ -4,13 +4,13 @@ import React, { useEffect, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
-import api from '../../lib/api';
+import type { jsPDF as JsPdfType } from 'jspdf';
+import type { UserOptions as AutoTableUserOptions } from 'jspdf-autotable';
+import api, { getApiErrorMessage } from '../../lib/api';
 import {
   Users,
   Play,
-  CheckCircle,
   FileText,
-  DollarSign,
   Send,
   Eye,
   PlusCircle,
@@ -142,12 +142,72 @@ const isEmployeeDetailsRecord = (
   );
 };
 
+type PdfDocument = JsPdfType & {
+  lastAutoTable?: { finalY: number };
+};
+type JsPdfConstructor = new (options?: {
+  orientation?: 'portrait' | 'landscape' | 'p' | 'l';
+  unit?: 'pt' | 'px' | 'in' | 'mm' | 'cm' | 'ex' | 'em' | 'pc';
+  format?: string | number[];
+}) => PdfDocument;
+type AutoTableFn = (doc: PdfDocument, options: AutoTableUserOptions) => void;
+
+interface PayrollRunItem {
+  id: string;
+  payroll_run_id: string;
+  basic: number | string;
+  hra: number | string;
+  allowances: number | string;
+  gross_earnings: number | string;
+  pf_deduction: number | string;
+  net_pay: number | string;
+  payment_status: string;
+  employee?: {
+    id?: string;
+    name?: string;
+    employee_code?: string;
+    bank_name?: string | null;
+    bank_account_number?: string | null;
+  } | null;
+}
+
+interface PayrollRunRecord {
+  id: string;
+  payroll_month: number;
+  payroll_year: number;
+  total_gross: number | string;
+  total_deductions: number | string;
+  total_net_pay: number | string;
+  status: string;
+  items?: PayrollRunItem[];
+}
+
+interface PayrollEmployeeRecord {
+  id: string;
+  employee_code?: string;
+  name: string;
+  department: string;
+  designation: string;
+  joining_date: string | Date;
+  status: 'ACTIVE' | 'INACTIVE' | 'TERMINATED';
+  basic_salary: number | string;
+  hra: number | string;
+  allowances: number | string;
+}
+
+interface PayrollBankAccount {
+  id: string;
+  account_name: string;
+  account_type?: string;
+  current_balance?: number | string;
+}
+
 export default function PayrollPage() {
-  const [payrollRuns, setPayrollRuns] = useState<any[]>([]);
-  const [employees, setEmployees] = useState<any[]>([]);
-  const [bankAccounts, setBankAccounts] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedRun, setSelectedRun] = useState<any | null>(null);
+  const [payrollRuns, setPayrollRuns] = useState<PayrollRunRecord[]>([]);
+  const [employees, setEmployees] = useState<PayrollEmployeeRecord[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<PayrollBankAccount[]>([]);
+  const [, setLoading] = useState(true);
+  const [selectedRun, setSelectedRun] = useState<PayrollRunRecord | null>(null);
   const [selectedEmployee, setSelectedEmployee] =
     useState<EmployeeEditRecord | null>(null);
   const [employeeDetails, setEmployeeDetails] =
@@ -191,7 +251,7 @@ export default function PayrollPage() {
   const [allowances, setAllowances] = useState('10000');
 
   // Disburse salary modal
-  const [payingItem, setPayingItem] = useState<any | null>(null);
+  const [payingItem, setPayingItem] = useState<PayrollRunItem | null>(null);
   const [disburseAccountId, setDisburseAccountId] = useState('');
 
   const loadData = async () => {
@@ -215,7 +275,13 @@ export default function PayrollPage() {
   };
 
   useEffect(() => {
-    loadData();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadData();
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleCalculatePayroll = async () => {
@@ -227,8 +293,8 @@ export default function PayrollPage() {
       await api.post('/payroll/calculate', { month, year });
       alert('Payroll calculated successfully!');
       loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to calculate payroll');
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to calculate payroll'));
     }
   };
 
@@ -242,8 +308,8 @@ export default function PayrollPage() {
         const updated = await api.get(`/payroll/${runId}`);
         setSelectedRun(updated.data?.data || null);
       }
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to post payroll');
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to post payroll'));
     }
   };
 
@@ -262,8 +328,8 @@ export default function PayrollPage() {
         const updated = await api.get(`/payroll/${selectedRun.id}`);
         setSelectedRun(updated.data?.data || null);
       }
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to disburse salary');
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to disburse salary'));
     }
   };
 
@@ -283,8 +349,8 @@ export default function PayrollPage() {
       setShowEmpModal(false);
       setEmpName('');
       loadData();
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to create employee');
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to create employee'));
     }
   };
 
@@ -428,7 +494,7 @@ export default function PayrollPage() {
     return `${code}-${index}`;
   };
 
-  const handleViewPayslips = async (run: any) => {
+  const handleViewPayslips = async (run: PayrollRunRecord) => {
     if (!run?.id || payslipsLoadingRunId) return;
 
     const label = `Month ${run.payroll_month ?? '-'} / ${run.payroll_year ?? '-'}`;
@@ -666,10 +732,16 @@ export default function PayrollPage() {
   };
 
   const loadPdfLibs = async () => {
-    const jsPdfModule = await import('jspdf');
-    const JsPdfCtor = (jsPdfModule as any).jsPDF ?? (jsPdfModule as any).default;
-    const autoTableModule = await import('jspdf-autotable');
-    const autoTableFn = (autoTableModule as any).default ?? (autoTableModule as any).autoTable;
+    const jsPdfModule = (await import('jspdf')) as {
+      jsPDF?: JsPdfConstructor;
+      default?: JsPdfConstructor;
+    };
+    const JsPdfCtor = jsPdfModule.jsPDF ?? jsPdfModule.default;
+    const autoTableModule = (await import('jspdf-autotable')) as {
+      default?: AutoTableFn;
+      autoTable?: AutoTableFn;
+    };
+    const autoTableFn = autoTableModule.default ?? autoTableModule.autoTable;
     if (!JsPdfCtor || !autoTableFn) {
       throw new Error('PDF libraries could not be loaded.');
     }
@@ -677,7 +749,7 @@ export default function PayrollPage() {
   };
 
   const addPdfHeader = (
-    doc: any,
+    doc: PdfDocument,
     companyName: string,
     companyAddress: string,
     title: string,
@@ -746,7 +818,7 @@ export default function PayrollPage() {
         margin: { left: 14, right: 14 },
         pageBreak: 'avoid',
       });
-      y = (doc as any).lastAutoTable.finalY + 6;
+      y = (doc.lastAutoTable?.finalY ?? y) + 6;
 
       autoTableFn(doc, {
         startY: y,
@@ -764,7 +836,7 @@ export default function PayrollPage() {
         margin: { left: 14, right: 14 },
         pageBreak: 'avoid',
       });
-      y = (doc as any).lastAutoTable.finalY + 6;
+      y = (doc.lastAutoTable?.finalY ?? y) + 6;
 
       autoTableFn(doc, {
         startY: y,
@@ -781,7 +853,7 @@ export default function PayrollPage() {
         margin: { left: 14, right: 14 },
         pageBreak: 'avoid',
       });
-      y = (doc as any).lastAutoTable.finalY + 6;
+      y = (doc.lastAutoTable?.finalY ?? y) + 6;
 
       autoTableFn(doc, {
         startY: y,
@@ -794,7 +866,7 @@ export default function PayrollPage() {
         margin: { left: 14, right: 14 },
         pageBreak: 'avoid',
       });
-      y = (doc as any).lastAutoTable.finalY + 6;
+      y = (doc.lastAutoTable?.finalY ?? y) + 6;
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
@@ -824,7 +896,7 @@ export default function PayrollPage() {
       const payslips = payslipsData.payslips;
       const doc = new JsPdfCtor({ orientation: 'landscape', unit: 'mm', format: 'a4' });
 
-      let y = addPdfHeader(doc, companyName, companyAddress, 'Payroll Payslips (All Employees)', [
+      const y = addPdfHeader(doc, companyName, companyAddress, 'Payroll Payslips (All Employees)', [
         `Payroll Period: ${period}`,
         `Run Status: ${run.status ?? '-'}`,
         `Employees: ${payslips.length}`,
@@ -938,7 +1010,7 @@ export default function PayrollPage() {
                   {payrollRuns.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-12 text-center text-[#758195]">
-                        No payroll runs calculated yet. Click "Calculate Current Month" to generate.
+                        No payroll runs calculated yet. Click &quot;Calculate Current Month&quot; to generate.
                       </td>
                     </tr>
                   ) : (
@@ -1132,7 +1204,7 @@ export default function PayrollPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#e8edf3]">
-                    {(selectedRun.items || []).map((itm: any) => (
+                    {(selectedRun.items || []).map((itm) => (
                       <tr key={itm.id} className="hover:bg-[#edf6f4]/40 transition-colors">
                         <td className="p-3 font-medium text-[#17223a]">
                           {itm.employee?.name}
@@ -1263,9 +1335,9 @@ export default function PayrollPage() {
                           <p className="font-semibold text-[#758195]">Company</p>
                           <p className="mt-1 font-medium text-[#17223a]">
                             {String(
-                              (payslipsData.company as any)?.legal_name ??
-                                (payslipsData.company as any)?.name ??
-                                (payslipsData.company as any)?.company_name ??
+                              payslipsData.company?.legal_name ??
+                                payslipsData.company?.name ??
+                                payslipsData.company?.company_name ??
                                 '',
                             )}
                           </p>

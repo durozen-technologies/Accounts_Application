@@ -1,22 +1,30 @@
 import {
   Controller,
   Get,
+  Patch,
   Post,
   Body,
   Query,
   Param,
+  ParseUUIDPipe,
   UseGuards,
+  Req,
 } from '@nestjs/common';
+import { Request } from 'express';
 
 import { GstService } from './gst.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  ClassifyVendorBillItcDto,
+  CreateTaxRateDto,
+  UpdateTaxRateDto,
+} from './dto/gst.dto';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Role } from '../../shared/enums/role.enum';
-import { ItcStatus } from './entities/itc-status.enum';
 
 @Controller()
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -33,20 +41,47 @@ export class GstController {
   }
 
   @Get('gst/rates/effective')
-  getEffectiveTaxRate(@Query('taxType') taxType: string, @Query('date') date: string, @Query('hsnSac') hsnSac?: string) {
-    return this.gstService.getEffectiveTaxRate(taxType, date, hsnSac);
+  getEffectiveTaxRate(
+    @Query('taxType') taxType: string,
+    @Query('date') date: string,
+    @Query('hsnSac') hsnSac?: string,
+    @Query('rate') rate?: string,
+    @Query('taxName') taxName?: string,
+  ) {
+    return this.gstService.getEffectiveTaxRate(
+      taxType,
+      date,
+      hsnSac,
+      rate !== undefined && rate !== '' ? Number(rate) : undefined,
+      taxName,
+    );
   }
 
   @Post('gst/rates')
   @Roles(Role.CEO)
   async createTaxRate(
-    @Body() data: any,
+    @Body() data: CreateTaxRateDto,
     @CurrentUser() user: any,
   ) {
-    const taxRate = await this.gstService.createTaxRate(data);
+    const taxRate = await this.gstService.createTaxRate(data as any);
     await this.notificationsService.notifyOtherRoleSafely(user.id, {
       type: 'GST_TAX_RATE_CREATED',
       message: `GST tax rate ${taxRate.tax_name || taxRate.id} was created.`,
+    });
+    return taxRate;
+  }
+
+  @Patch('gst/rates/:id')
+  @Roles(Role.CEO)
+  async updateTaxRate(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() data: UpdateTaxRateDto,
+    @CurrentUser() user: any,
+  ) {
+    const taxRate = await this.gstService.updateTaxRate(id, data as any);
+    await this.notificationsService.notifyOtherRoleSafely(user.id, {
+      type: 'GST_TAX_RATE_UPDATED',
+      message: `GST tax rate ${taxRate.tax_name || taxRate.id} was updated.`,
     });
     return taxRate;
   }
@@ -56,8 +91,9 @@ export class GstController {
   getGstr1(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.gstService.getGstr1Report(startDate, endDate);
+    return this.gstService.getGstr1Report(startDate, endDate, financialYearId);
   }
 
   @Get('reports/gstr3b')
@@ -65,8 +101,9 @@ export class GstController {
   getGstr3b(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.gstService.getGstr3bReport(startDate, endDate);
+    return this.gstService.getGstr3bReport(startDate, endDate, financialYearId);
   }
 
   @Get('reports/gst-summary')
@@ -74,22 +111,25 @@ export class GstController {
   getGstSummary(
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
   ) {
-    return this.gstService.getGstSummary(startDate, endDate);
+    return this.gstService.getGstSummary(startDate, endDate, financialYearId);
   }
 
   @Post('gst/vendor-bills/:id/itc-classification')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   classifyVendorBill(
-    @Param('id') id: string,
-    @Body() body: { status: ItcStatus; notes?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: ClassifyVendorBillItcDto,
     @CurrentUser() user: any,
+    @Req() request?: Request,
   ) {
     return this.gstService.classifyVendorBill(
       id,
       body.status,
       user.id,
       body.notes,
+      request?.ip,
     );
   }
 }

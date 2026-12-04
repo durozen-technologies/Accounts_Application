@@ -7,9 +7,10 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 
 import { formatINR, formatDate } from '../../lib/format';
-import api from '../../lib/api';
+import api, { getApiErrorMessage } from '../../lib/api';
 
 import { useFinancialYearStore } from '../../store/financial-year.store';
+import { useAuthStore } from '../../store/auth.store';
 
 import {
   Scale,
@@ -21,33 +22,107 @@ import {
   RotateCcw,
   Plus,
   Trash2,
+  X,
 } from 'lucide-react';
+
+type AccountingTab = 'TRIAL_BALANCE' | 'LEDGER' | 'JOURNALS' | 'COA' | 'OPENING';
+
+interface ChartAccount {
+  id: string;
+  code: string;
+  name: string;
+  account_type: string;
+  parent_id?: string | null;
+  is_active?: boolean;
+  is_system_account?: boolean;
+  parent?: { code: string; name: string } | null;
+}
+
+interface TrialBalanceAccount {
+  code: string;
+  name: string;
+  account_type: string;
+  debit: number | string;
+  credit: number | string;
+}
+
+interface TrialBalanceData {
+  accounts: TrialBalanceAccount[];
+  is_balanced: boolean;
+  total_debit: number;
+  total_credit: number;
+}
+
+interface LedgerTransaction {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  debit: number;
+  credit: number;
+  running_balance: number;
+}
+
+interface LedgerData {
+  brought_forward_balance?: number;
+  closing_balance: number;
+  transactions: LedgerTransaction[];
+}
+
+interface JournalLineRecord {
+  id: string;
+  debit: number | string;
+  credit: number | string;
+  account?: { code: string; name: string } | null;
+}
+
+interface JournalRecord {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  status: string;
+  reversal_of_id?: string | null;
+  lines?: JournalLineRecord[];
+}
+
+interface ActiveFinancialYearRecord {
+  id: string;
+  name?: string;
+  status: string;
+  start_date: string;
+  end_date: string;
+}
 
 export default function AccountingPage() {
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
   );
+  const userRole = useAuthStore((state) => state.user?.role);
 
   const financialYearId = selectedFinancialYear?.id;
 
-  const [activeTab, setActiveTab] = useState<
-    'TRIAL_BALANCE' | 'LEDGER' | 'JOURNALS' | 'COA' | 'OPENING'
-  >('TRIAL_BALANCE');
+  const [activeTab, setActiveTab] = useState<AccountingTab>('TRIAL_BALANCE');
 
-  const [trialBalance, setTrialBalance] = useState<any>({
+  const [trialBalance, setTrialBalance] = useState<TrialBalanceData>({
     accounts: [],
     is_balanced: true,
     total_debit: 0,
     total_credit: 0,
   });
 
-  const [accounts, setAccounts] = useState<any[]>([]);
+  const [accounts, setAccounts] = useState<ChartAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState('');
-  const [ledgerData, setLedgerData] = useState<any>(null);
+  const [ledgerData, setLedgerData] = useState<LedgerData | null>(null);
   const [ledgerStartDate, setLedgerStartDate] = useState('');
   const [ledgerEndDate, setLedgerEndDate] = useState('');
   const [trialBalanceDate, setTrialBalanceDate] = useState('');
-  const [journals, setJournals] = useState<any[]>([]);
+  const [journals, setJournals] = useState<JournalRecord[]>([]);
+  const [journalPage, setJournalPage] = useState(1);
+  const [journalTotal, setJournalTotal] = useState(0);
+  const journalPageSize = 50;
   const [journalDate, setJournalDate] = useState('');
   const [journalNarration, setJournalNarration] = useState('');
   const [journalLines, setJournalLines] = useState([
@@ -57,7 +132,8 @@ export default function AccountingPage() {
   const [journalSubmitting, setJournalSubmitting] = useState(false);
   const [journalMessage, setJournalMessage] = useState('');
   const [journalIdempotencyKey, setJournalIdempotencyKey] = useState('');
-  const [activeFinancialYear, setActiveFinancialYear] = useState<any>(null);
+  const [activeFinancialYear, setActiveFinancialYear] =
+    useState<ActiveFinancialYearRecord | null>(null);
   const [openingDate, setOpeningDate] = useState('');
   const [openingNarration, setOpeningNarration] = useState('Opening balance');
   const [openingLines, setOpeningLines] = useState([
@@ -67,6 +143,17 @@ export default function AccountingPage() {
   const [openingSubmitting, setOpeningSubmitting] = useState(false);
   const [openingMessage, setOpeningMessage] = useState('');
   const [openingConfirmed, setOpeningConfirmed] = useState(false);
+  const [coaModalOpen, setCoaModalOpen] = useState(false);
+  const [editingCoa, setEditingCoa] = useState<ChartAccount | null>(null);
+  const [coaCode, setCoaCode] = useState('');
+  const [coaName, setCoaName] = useState('');
+  const [coaType, setCoaType] = useState('ASSET');
+  const [coaParentId, setCoaParentId] = useState('');
+  const [coaSubmitting, setCoaSubmitting] = useState(false);
+  const [coaModalError, setCoaModalError] = useState('');
+  const [coaNotice, setCoaNotice] = useState('');
+  const [coaError, setCoaError] = useState('');
+  const [togglingCoaId, setTogglingCoaId] = useState<string | null>(null);
   const [pageError, setPageError] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -143,14 +230,14 @@ export default function AccountingPage() {
     [financialYearId, ledgerStartDate, ledgerEndDate],
   );
 
-  const loadJournals = useCallback(async () => {
+  const loadJournals = useCallback(async (page = 1) => {
     if (!financialYearId) return;
 
     try {
       const res = await api.get('/journals', {
         params: {
-          page: 1,
-          limit: 100,
+          page,
+          limit: journalPageSize,
           financialYearId,
         },
       });
@@ -159,14 +246,20 @@ export default function AccountingPage() {
       const journalItems = Array.isArray(responseData)
         ? responseData
         : responseData?.items || [];
+      const totalCount = Array.isArray(responseData)
+        ? responseData.length
+        : Number(responseData?.total ?? journalItems.length);
 
       setJournals(journalItems);
+      setJournalTotal(totalCount);
+      setJournalPage(page);
     } catch (err) {
       console.error('Failed to load journals:', err);
       setPageError('Unable to load the journal register.');
       setJournals([]);
+      setJournalTotal(0);
     }
-  }, [financialYearId]);
+  }, [financialYearId, journalPageSize]);
 
   const loadActiveFinancialYear = useCallback(async () => {
     try {
@@ -184,8 +277,10 @@ export default function AccountingPage() {
   }, []);
 
   useEffect(() => {
-    setPageError('');
-    void Promise.all([loadAccounts(), loadActiveFinancialYear()]);
+    void Promise.resolve().then(() => {
+      setPageError('');
+      void Promise.all([loadAccounts(), loadActiveFinancialYear()]);
+    });
   }, [loadAccounts, loadActiveFinancialYear]);
 
   useEffect(() => {
@@ -212,9 +307,14 @@ export default function AccountingPage() {
   }, [financialYearId, loadTrialBalance, loadJournals]);
 
   useEffect(() => {
-    if (selectedAccountId && financialYearId) {
-      void loadLedger(selectedAccountId);
-    }
+    if (!selectedAccountId || !financialYearId) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadLedger(selectedAccountId);
+    });
+    return () => {
+      active = false;
+    };
   }, [selectedAccountId, financialYearId, loadLedger]);
 
   const handleReverseJournal = async (id: string) => {
@@ -238,12 +338,8 @@ export default function AccountingPage() {
           ? loadLedger(selectedAccountId)
           : Promise.resolve(),
       ]);
-    } catch (err: any) {
-      alert(
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Failed to reverse journal',
-      );
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to reverse journal'));
     }
   };
 
@@ -301,8 +397,8 @@ export default function AccountingPage() {
         { account_id: '', debit: '', credit: '' },
       ]);
       await Promise.all([loadJournals(), loadTrialBalance(), selectedAccountId ? loadLedger(selectedAccountId) : Promise.resolve()]);
-    } catch (err: any) {
-      setJournalMessage(err.response?.data?.error?.message || 'Journal could not be posted.');
+    } catch (err: unknown) {
+      setJournalMessage(getApiErrorMessage(err, 'Journal could not be posted.'));
     } finally {
       setJournalSubmitting(false);
     }
@@ -358,10 +454,109 @@ export default function AccountingPage() {
       });
       setOpeningMessage('Opening balance posted successfully.');
       await Promise.all([loadJournals(), loadTrialBalance(), selectedAccountId ? loadLedger(selectedAccountId) : Promise.resolve()]);
-    } catch (err: any) {
-      setOpeningMessage(err.response?.data?.error?.message || 'Opening balance could not be posted.');
+    } catch (err: unknown) {
+      setOpeningMessage(getApiErrorMessage(err, 'Opening balance could not be posted.'));
     } finally {
       setOpeningSubmitting(false);
+    }
+  };
+
+  const openCreateCoaModal = () => {
+    setEditingCoa(null);
+    setCoaCode('');
+    setCoaName('');
+    setCoaType('ASSET');
+    setCoaParentId('');
+    setCoaModalError('');
+    setCoaModalOpen(true);
+  };
+
+  const openEditCoaModal = (account: ChartAccount) => {
+    setEditingCoa(account);
+    setCoaCode(account.code);
+    setCoaName(account.name);
+    setCoaType(account.account_type);
+    setCoaParentId(account.parent_id || '');
+    setCoaModalError('');
+    setCoaModalOpen(true);
+  };
+
+  const submitCoaAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (coaSubmitting) return;
+    setCoaModalError('');
+    const trimmedName = coaName.trim();
+    const trimmedCode = coaCode.trim();
+    if (!trimmedName || (!editingCoa && !trimmedCode)) {
+      setCoaModalError(editingCoa ? 'Account name is required.' : 'Account code and name are required.');
+      return;
+    }
+    setCoaSubmitting(true);
+    setCoaNotice('');
+    setCoaError('');
+    try {
+      if (editingCoa) {
+        await api.patch(`/accounts/${editingCoa.id}`, {
+          name: trimmedName,
+          parent_id: coaParentId || null,
+        });
+        setCoaNotice(`Account ${editingCoa.code} updated successfully.`);
+      } else {
+        await api.post('/accounts', {
+          code: trimmedCode,
+          name: trimmedName,
+          account_type: coaType,
+          parent_id: coaParentId || null,
+          is_active: true,
+        });
+        setCoaNotice(`Account ${trimmedCode} created successfully.`);
+      }
+      setCoaModalOpen(false);
+      await Promise.all([loadAccounts(), loadTrialBalance()]);
+    } catch (err: unknown) {
+      setCoaModalError(
+        getApiErrorMessage(
+          err,
+          editingCoa ? 'Chart of account could not be updated.' : 'Chart of account could not be created.',
+        ),
+      );
+    } finally {
+      setCoaSubmitting(false);
+    }
+  };
+
+  const handleDeactivateCoa = async (account: ChartAccount) => {
+    if (togglingCoaId) return;
+    if (!window.confirm(`Deactivate account ${account.code} - ${account.name}? Historical journals and ledger records will be preserved.`)) {
+      return;
+    }
+    setTogglingCoaId(account.id);
+    setCoaError('');
+    setCoaNotice('');
+    try {
+      await api.post(`/accounts/${account.id}/deactivate`);
+      setCoaNotice(`Account ${account.code} deactivated. Historical ledger records remain intact.`);
+      await Promise.all([loadAccounts(), loadTrialBalance()]);
+    } catch (err: unknown) {
+      setCoaError(getApiErrorMessage(err, `Account ${account.code} could not be deactivated.`));
+    } finally {
+      setTogglingCoaId(null);
+    }
+  };
+
+  const handleReactivateCoa = async (account: ChartAccount) => {
+    if (togglingCoaId) return;
+    setTogglingCoaId(account.id);
+    setCoaError('');
+    setCoaNotice('');
+    try {
+      await api.post(`/accounts/${account.id}/reactivate`);
+      setCoaNotice(`Account ${account.code} reactivated successfully.`);
+      await Promise.all([loadAccounts(), loadTrialBalance()]);
+    } catch (err: unknown) {
+      setCoaError(getApiErrorMessage(err, `Account ${account.code} could not be reactivated.`));
+    } finally {
+      setTogglingCoaId(null);
     }
   };
 
@@ -415,20 +610,22 @@ export default function AccountingPage() {
 
           {/* Tab Navigation */}
           <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2">
-            {[
-              { id: 'TRIAL_BALANCE', label: 'Trial Balance', icon: Scale },
-              { id: 'LEDGER', label: 'General Ledger', icon: BookOpen },
-              { id: 'JOURNALS', label: 'Journal Register', icon: FileCheck2 },
-              { id: 'COA', label: 'Chart of Accounts', icon: ListTree },
-              { id: 'OPENING', label: 'Opening Balance', icon: FileCheck2 },
-            ].map((tab) => {
+            {(
+              [
+                { id: 'TRIAL_BALANCE', label: 'Trial Balance', icon: Scale },
+                { id: 'LEDGER', label: 'General Ledger', icon: BookOpen },
+                { id: 'JOURNALS', label: 'Journal Register', icon: FileCheck2 },
+                { id: 'COA', label: 'Chart of Accounts', icon: ListTree },
+                { id: 'OPENING', label: 'Opening Balance', icon: FileCheck2 },
+              ] as const
+            ).map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
 
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id as any)}
+                  onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
                     isActive
                       ? 'bg-[#173e48] text-white shadow-xs'
@@ -511,7 +708,7 @@ export default function AccountingPage() {
                       </thead>
 
                       <tbody className="divide-y divide-[#e8edf3]">
-                        {trialBalance.accounts?.map((acc: any) => (
+                        {trialBalance.accounts?.map((acc) => (
                           <tr
                             key={acc.code}
                             className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -531,13 +728,13 @@ export default function AccountingPage() {
                             </td>
 
                             <td className="py-3 px-4 text-right font-medium text-[#17223a]">
-                              {acc.debit > 0
+                              {Number(acc.debit) > 0
                                 ? formatINR(acc.debit)
                                 : '-'}
                             </td>
 
                             <td className="py-3 px-4 text-right font-medium text-[#17223a]">
-                              {acc.credit > 0
+                              {Number(acc.credit) > 0
                                 ? formatINR(acc.credit)
                                 : '-'}
                             </td>
@@ -674,7 +871,7 @@ export default function AccountingPage() {
                             </td>
                           </tr>
                         ) : (
-                          ledgerData?.transactions?.map((t: any) => (
+                          ledgerData?.transactions?.map((t) => (
                             <tr
                               key={t.id}
                               className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -822,7 +1019,7 @@ export default function AccountingPage() {
 
                             <td className="py-3.5 px-4">
                               <div className="space-y-1">
-                                {j.lines?.map((l: any) => (
+                                {j.lines?.map((l) => (
                                   <div
                                     key={l.id}
                                     className="flex items-center justify-between text-[11px] gap-3"
@@ -855,7 +1052,7 @@ export default function AccountingPage() {
                             </td>
 
                             <td className="py-3.5 px-4 text-center">
-                              {j.status === 'POSTED' && (
+                              {j.status === 'POSTED' && !j.reversal_of_id && (
                                 <button
                                   onClick={() =>
                                     handleReverseJournal(j.id)
@@ -873,6 +1070,31 @@ export default function AccountingPage() {
                       )}
                     </tbody>
                   </table>
+                  {journalTotal > journalPageSize && (
+                    <div className="px-4 py-3 border-t border-[#e8edf3] flex items-center justify-between text-xs text-[#758195] bg-[#f6f8fb]/50">
+                      <span>
+                        Showing {(journalPage - 1) * journalPageSize + 1}–{Math.min(journalPage * journalPageSize, journalTotal)} of {journalTotal} journals
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={journalPage <= 1}
+                          onClick={() => void loadJournals(journalPage - 1)}
+                          className="px-2.5 py-1 rounded border border-[#e8edf3] bg-white font-semibold disabled:opacity-40"
+                        >
+                          Previous
+                        </button>
+                        <button
+                          type="button"
+                          disabled={journalPage * journalPageSize >= journalTotal}
+                          onClick={() => void loadJournals(journalPage + 1)}
+                          className="px-2.5 py-1 rounded border border-[#e8edf3] bg-white font-semibold disabled:opacity-40"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 </div>
               )}
@@ -882,7 +1104,26 @@ export default function AccountingPage() {
               ================================== */}
 
               {activeTab === 'COA' && (
-                <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-[#17223a]">Chart of Accounts</h3>
+                      <p className="text-xs text-[#758195]">Manage ledger accounts cleanly. Deactivating preserves all posted journal history.</p>
+                    </div>
+                    {userRole === 'CEO' && (
+                      <button
+                        type="button"
+                        onClick={openCreateCoaModal}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#173e48] text-white text-xs font-bold hover:bg-[#214e58] transition-colors"
+                      >
+                        <Plus className="h-4 w-4" />
+                        Add Account
+                      </button>
+                    )}
+                  </div>
+                  {coaNotice && <div role="status" className="rounded-lg border border-[#1b9e76]/25 bg-[#edf6f4] px-4 py-3 text-xs font-semibold text-[#173e48]">{coaNotice}</div>}
+                  {coaError && <div role="alert" className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] px-4 py-3 text-xs font-semibold text-[#b64552]">{coaError}</div>}
+                  <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase tracking-wider text-[11px] font-semibold border-b border-[#e8edf3]">
                       <tr>
@@ -894,17 +1135,24 @@ export default function AccountingPage() {
                         <th className="py-3.5 px-4 text-center">
                           Status
                         </th>
+                        {userRole === 'CEO' && (
+                          <th className="py-3.5 px-4 text-center">
+                            Actions
+                          </th>
+                        )}
                       </tr>
                     </thead>
 
                     <tbody className="divide-y divide-[#e8edf3]">
                       {accounts.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-8 text-center text-[#758195]">
+                          <td colSpan={userRole === 'CEO' ? 7 : 6} className="py-8 text-center text-[#758195]">
                             No chart-of-accounts records available.
                           </td>
                         </tr>
-                      ) : accounts.map((a) => (
+                      ) : accounts.map((a) => {
+                        const isActive = a.is_active !== false;
+                        return (
                         <tr
                           key={a.id}
                           className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -946,14 +1194,57 @@ export default function AccountingPage() {
                           </td>
 
                           <td className="py-3 px-4 text-center">
-                            <span className="text-[#1b9e76] font-bold text-[10px] bg-[#edf6f4] px-2 py-0.5 rounded-full border border-[#1b9e76]/20">
-                              Active
+                            <span
+                              className={`font-bold text-[10px] px-2 py-0.5 rounded-full border ${
+                                isActive
+                                  ? 'text-[#1b9e76] bg-[#edf6f4] border-[#1b9e76]/20'
+                                  : 'text-[#d75a67] bg-[#feecef] border-[#d75a67]/20'
+                              }`}
+                            >
+                              {isActive ? 'Active' : 'Inactive'}
                             </span>
                           </td>
+
+                          {userRole === 'CEO' && (
+                            <td className="py-3 px-4 text-center">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={togglingCoaId === a.id}
+                                  onClick={() => openEditCoaModal(a)}
+                                  className="px-2 py-1 rounded border border-[#e8edf3] bg-white text-[10px] font-bold text-[#173e48] hover:bg-[#edf6f4] disabled:opacity-40"
+                                >
+                                  Edit
+                                </button>
+                                {isActive ? (
+                                  <button
+                                    type="button"
+                                    disabled={a.is_system_account || togglingCoaId === a.id}
+                                    title={a.is_system_account ? 'System control accounts cannot be deactivated' : 'Deactivate Account'}
+                                    onClick={() => void handleDeactivateCoa(a)}
+                                    className="px-2 py-1 rounded border border-[#d75a67]/20 bg-[#feecef] text-[10px] font-bold text-[#d75a67] hover:bg-[#fed7db] disabled:opacity-40"
+                                  >
+                                    {togglingCoaId === a.id ? 'Wait…' : 'Deactivate'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={togglingCoaId === a.id}
+                                    onClick={() => void handleReactivateCoa(a)}
+                                    className="px-2 py-1 rounded border border-[#1b9e76]/20 bg-[#edf6f4] text-[10px] font-bold text-[#1b9e76] hover:bg-[#d9efe9] disabled:opacity-40"
+                                  >
+                                    {togglingCoaId === a.id ? 'Wait…' : 'Reactivate'}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
                         </tr>
-                      ))}
+                      );
+                      })}
                     </tbody>
                   </table>
+                </div>
                 </div>
               )}
             </>
@@ -1009,6 +1300,103 @@ export default function AccountingPage() {
             </div>
           )}
         </div>
+
+        {coaModalOpen && (
+          <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#e8edf3]">
+              <div className="flex items-center justify-between pb-3 border-b border-[#e8edf3]">
+                <h3 className="font-bold text-sm text-[#17223a]">
+                  {editingCoa ? `Edit Account — ${editingCoa.code}` : 'Add Chart of Account'}
+                </h3>
+                <button
+                  type="button"
+                  disabled={coaSubmitting}
+                  onClick={() => setCoaModalOpen(false)}
+                  className="text-[#758195] hover:text-[#17223a] disabled:opacity-40"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+              <form onSubmit={submitCoaAccount} className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="font-bold text-[#17223a]">
+                    Code *
+                    <input
+                      required
+                      disabled={Boolean(editingCoa) || coaSubmitting}
+                      value={coaCode}
+                      onChange={(e) => setCoaCode(e.target.value)}
+                      placeholder="e.g. 5090"
+                      className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3] font-mono disabled:bg-[#f6f8fb] disabled:text-[#758195]"
+                    />
+                  </label>
+                  <label className="font-bold text-[#17223a]">
+                    Account Type *
+                    <select
+                      disabled={Boolean(editingCoa) || coaSubmitting}
+                      value={coaType}
+                      onChange={(e) => setCoaType(e.target.value)}
+                      className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3] disabled:bg-[#f6f8fb] disabled:text-[#758195]"
+                    >
+                      <option value="ASSET">ASSET</option>
+                      <option value="LIABILITY">LIABILITY</option>
+                      <option value="EQUITY">EQUITY</option>
+                      <option value="INCOME">INCOME</option>
+                      <option value="EXPENSE">EXPENSE</option>
+                    </select>
+                  </label>
+                </div>
+                <label className="block font-bold text-[#17223a]">
+                  Account Name *
+                  <input
+                    required
+                    disabled={coaSubmitting}
+                    value={coaName}
+                    onChange={(e) => setCoaName(e.target.value)}
+                    placeholder="Account title"
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"
+                  />
+                </label>
+                <label className="block font-bold text-[#17223a]">
+                  Parent Account
+                  <select
+                    disabled={coaSubmitting}
+                    value={coaParentId}
+                    onChange={(e) => setCoaParentId(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"
+                  >
+                    <option value="">None (Top-level)</option>
+                    {accounts
+                      .filter((account) => account.is_active !== false && account.id !== editingCoa?.id && (!editingCoa || account.account_type === editingCoa.account_type))
+                      .map((account) => (
+                        <option key={account.id} value={account.id}>
+                          {account.code} - {account.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                {coaModalError && <p role="alert" className="text-xs font-semibold text-[#b64552]">{coaModalError}</p>}
+                <div className="pt-2 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={coaSubmitting}
+                    onClick={() => setCoaModalOpen(false)}
+                    className="px-3 py-2 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] font-semibold disabled:opacity-40"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={coaSubmitting}
+                    className="px-4 py-2 rounded-lg bg-[#173e48] text-white font-bold disabled:opacity-50"
+                  >
+                    {coaSubmitting ? 'Saving…' : editingCoa ? 'Update Account' : 'Create Account'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );

@@ -2,8 +2,10 @@
 import {
   Controller,
   Get,
+  Patch,
   Post,
   Param,
+  ParseUUIDPipe,
   Body,
   Query,
   UseGuards,
@@ -12,11 +14,16 @@ import {
 
 import { Request } from 'express';
 
+import { AccountingService } from './accounting.service';
 import {
-  AccountingService,
-  PostJournalDto,
-} from './accounting.service';
+  CreateChartOfAccountDto,
+  PostJournalRequestDto,
+  PostOpeningBalanceRequestDto,
+  ReverseJournalDto,
+  UpdateChartOfAccountDto,
+} from './dto/accounting.dto';
 import { NotificationsService } from '../notifications/notifications.service';
+import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -44,7 +51,7 @@ export class AccountingController {
   @Post('accounts')
   @Roles(Role.CEO)
   async createAccount(
-    @Body() data: any,
+    @Body() data: CreateChartOfAccountDto,
     @CurrentUser() user: any,
     @Req() request: Request,
   ) {
@@ -61,11 +68,55 @@ export class AccountingController {
     return account;
   }
 
+  @Patch('accounts/:id')
+  @Roles(Role.CEO)
+  async updateAccount(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() data: UpdateChartOfAccountDto,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    return this.accountingService.updateAccount(
+      id,
+      data,
+      user.id,
+      request.ip,
+    );
+  }
+
+  @Post('accounts/:id/deactivate')
+  @Roles(Role.CEO)
+  async deactivateAccount(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    return this.accountingService.deactivateAccount(
+      id,
+      user.id,
+      request.ip,
+    );
+  }
+
+  @Post('accounts/:id/reactivate')
+  @Roles(Role.CEO)
+  async reactivateAccount(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: any,
+    @Req() request: Request,
+  ) {
+    return this.accountingService.reactivateAccount(
+      id,
+      user.id,
+      request.ip,
+    );
+  }
+
   // Opening Balances
   @Post('opening-balances')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   async postOpeningBalance(
-    @Body() dto: Omit<PostJournalDto, 'source_type' | 'created_by_id'>,
+    @Body() dto: PostOpeningBalanceRequestDto,
     @CurrentUser() user: any,
     @Req() request: Request,
   ) {
@@ -104,13 +155,14 @@ export class AccountingController {
   @Post('journals')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   async postJournal(
-    @Body() dto: PostJournalDto,
+    @Body() dto: PostJournalRequestDto,
     @CurrentUser() user: any,
     @Req() request: Request,
   ) {
     const entry = await this.accountingService.postJournalEntry(
       {
         ...dto,
+        source_type: dto.source_type || JournalSourceType.MANUAL,
         created_by_id: user.id,
       },
       undefined,
@@ -132,8 +184,8 @@ export class AccountingController {
   @RequireReversalPage(ReversalPage.JOURNAL_ENTRIES)
   @UseGuards(ReversalPermissionGuard)
   async reverseJournal(
-    @Param('id') id: string,
-    @Body() body: { reason?: string; posting_date?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: ReverseJournalDto,
     @CurrentUser() user: any,
     @Req() request: Request,
   ) {
@@ -157,7 +209,7 @@ export class AccountingController {
   // General Ledger
   @Get('ledger/:accountId')
   getLedger(
-    @Param('accountId') accountId: string,
+    @Param('accountId', ParseUUIDPipe) accountId: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('financialYearId') financialYearId?: string,

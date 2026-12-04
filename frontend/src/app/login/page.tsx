@@ -4,6 +4,7 @@
 import React, { useEffect, useRef, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '../../store/auth.store';
+import { LoginErrorInput, mapLoginError } from '../../lib/auth-errors';
 
 import {
   Lock,
@@ -28,6 +29,7 @@ function LoginForm() {
 
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasSubmittedLoginRef = useRef(false);
 
   // The global session monitor intentionally skips /login. Check the existing
   // session here so authenticated users do not remain on the login screen.
@@ -54,11 +56,19 @@ function LoginForm() {
     router.replace(user.role === 'ACCOUNTANT' ? '/accountant' : '/');
   }, [router, user]);
 
-  // Display session expiration message
+  // Display session expiration message only before an active login attempt.
   useEffect(() => {
-    if (searchParams.get('session') === 'expired') {
-      setError('Your session has expired. Please log in again.');
-    }
+    if (hasSubmittedLoginRef.current) return;
+    if (searchParams.get('session') !== 'expired') return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active && !hasSubmittedLoginRef.current) {
+        setError('Your session has expired. Please log in again.');
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [searchParams]);
 
   useEffect(() => {
@@ -93,41 +103,32 @@ function LoginForm() {
   };
 
   // Handle login errors
-  const handleLoginError = (message: string) => {
-    const normalizedMessage = message.toLowerCase();
+  const handleLoginError = (input: LoginErrorInput | string) => {
+    const mapped = mapLoginError(
+      typeof input === 'string' ? { message: input } : input,
+    );
 
-    // Login throttling
-    if (
-      normalizedMessage.includes('429') ||
-      normalizedMessage.includes('throttlerexception') ||
-      normalizedMessage.includes('too many requests') ||
-      normalizedMessage.includes('too many login attempts')
-    ) {
-      showThrottleError(
-        'Too many login attempts. Please wait 60 seconds before trying again.',
-      );
+    if (mapped.kind === 'throttle') {
+      showThrottleError(mapped.message);
       return;
     }
 
-    // Deactivated accountant account
-    if (
-      normalizedMessage.includes('deactivated') ||
-      normalizedMessage.includes('account is inactive')
-    ) {
-      setError(
-        'Your account is deactivated. Please contact the administrator.',
-      );
-      return;
-    }
-
-    // Other authentication errors
-    setError('Invalid email address or password.');
+    setError(mapped.message);
   };
 
   const handleSubmit = async (
     e: React.FormEvent<HTMLFormElement>,
   ) => {
     e.preventDefault();
+
+    hasSubmittedLoginRef.current = true;
+
+    if (
+      typeof window !== 'undefined' &&
+      searchParams.get('session') === 'expired'
+    ) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
 
     setError('');
     setThrottleError('');
@@ -156,10 +157,16 @@ function LoginForm() {
       if (result.success) {
         showSuccess();
       } else {
-        handleLoginError(result.error || 'Invalid credentials');
+        handleLoginError({
+          message: result.error || 'Invalid credentials',
+          status: result.status,
+          code: result.code,
+          isNetworkError: result.isNetworkError,
+        });
       }
     } catch (err: unknown) {
       const error = err as {
+        code?: string;
         response?: {
           status?: number;
           data?: {
@@ -184,13 +191,12 @@ function LoginForm() {
         ? backendMessage.join(' ')
         : backendMessage;
 
-      if (status === 429) {
-        showThrottleError(
-          'Too many login attempts. Please wait 60 seconds before trying again.',
-        );
-      } else {
-        handleLoginError(message);
-      }
+      handleLoginError({
+        message,
+        status,
+        code: error?.code,
+        isNetworkError: !error?.response && status === undefined,
+      });
     } finally {
       setLoading(false);
     }

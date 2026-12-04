@@ -4,6 +4,7 @@ import { BankReconciliationService } from './bank-reconciliation.service';
 import { BankStatementStatus } from './entities/bank-statement.entity';
 import { BankStatementLineStatus } from './entities/bank-statement-line.entity';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
+import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
 
 const makeHarness = (overrides: { statement?: any; lines?: any[]; ledger?: any; line?: any; journalLine?: any; postedLineIds?: string[]; duplicateMatch?: any; importSaveError?: any } = {}) => {
   const statement = {
@@ -90,6 +91,10 @@ describe('BankReconciliationService', () => {
     expect(result.map((candidate: any) => candidate.id)).toEqual(['posted-reversal-line']);
     expect(conditions).toContain('entry.status = :status');
     expect(conditions).not.toContain('entry.reversal_of_id IS NULL');
+    expect(conditions).toContain('line.account_id = bank_account.ledger_account_id');
+    expect(conditions).toContain('entry.posting_date = statement_line.transaction_date');
+    expect(conditions).toContain('NOT EXISTS (SELECT 1 FROM bank_statement_lines used WHERE used.matched_journal_line_id = line.id)');
+    expect(conditions).toContain('line.debit = :amount');
   });
 
   it('parses quoted CSV fields and normalizes debit/credit values', () => {
@@ -237,6 +242,50 @@ describe('BankReconciliationService', () => {
     await expect(service.reconcile('statement-1')).rejects.toThrow('already reconciled');
   });
 
+  it('rejects reconciliation when unmatched statement lines remain', async () => {
+    const unmatchedLine = {
+      id: 'line-unmatched',
+      statement_id: 'statement-1',
+      transaction_date: new Date('2026-04-05'),
+      debit: 25,
+      credit: 0,
+      status: BankStatementLineStatus.UNMATCHED,
+      matched_journal_line_id: null,
+    };
+    const { service, statementRepository } = makeHarness({
+      statement: { opening_balance: 1000, closing_balance: 975 },
+      lines: [unmatchedLine],
+      ledger: { brought_forward_balance: 1000, closing_balance: 975, transactions: [] },
+    });
+
+    await expect(service.reconcile('statement-1')).rejects.toThrow('bank statement row(s) remain unmatched');
+    expect(statementRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects reconciliation when statement opening balance disagrees with book opening balance', async () => {
+    const matchedLine = {
+      id: 'line-1',
+      statement_id: 'statement-1',
+      transaction_date: new Date('2026-04-01'),
+      debit: 0,
+      credit: 50,
+      status: BankStatementLineStatus.MATCHED,
+      matched_journal_line_id: 'journal-line-1',
+    };
+    const { service, statementRepository } = makeHarness({
+      statement: { opening_balance: 500, closing_balance: 550 },
+      lines: [matchedLine],
+      ledger: {
+        brought_forward_balance: 1000,
+        closing_balance: 1050,
+        transactions: [{ id: 'journal-line-1', debit: 50, credit: 0 }],
+      },
+    });
+
+    await expect(service.reconcile('statement-1')).rejects.toThrow('does not match book opening balance');
+    expect(statementRepository.save).not.toHaveBeenCalled();
+  });
+
   it('includes posted reversal lines and excludes non-posted lines from outstanding book transactions', async () => {
     const { service, postedLineFilterConditions } = makeHarness({
       ledger: { brought_forward_balance: 1000, closing_balance: 1100, transactions: [
@@ -248,7 +297,7 @@ describe('BankReconciliationService', () => {
     });
     const result = await service.reconcile('statement-1');
     expect(result.outstanding_book).toEqual({ count: 2, net: 100 });
-    expect(postedLineFilterConditions).toContain('entry.status = :status');
+    expect(postedLineFilterConditions).toContain('entry.status IN (:...statuses)');
     expect(postedLineFilterConditions).not.toContain('entry.reversal_of_id IS NULL');
   });
 
@@ -297,5 +346,159 @@ describe('BankReconciliationService', () => {
 
     expect(result.id).toBe('statement-1');
     expect(postedLineFilterConditions).not.toContain('entry.reversal_of_id IS NULL');
+  });
+
+  it('uses exact posting date by default and supports explicit ±3 day tolerance candidate search', async () => {
+    const exactParams: any[] = [];
+    const toleranceConditions: string[] = [];
+    const toleranceParams: any[] = [];
+    const statementLine = {
+      id: 'line-1',
+      status: BankStatementLineStatus.UNMATCHED,
+      transaction_date: '2026-04-10',
+      debit: 0,
+      credit: 500,
+      statement: { status: BankStatementStatus.IMPORTED, bank_account: { ledger_account_id: 'ledger-1', is_active: true } },
+    };
+    const candidatesResult = [
+      { id: 'c-lag', debit: 500, credit: 0, journal_entry: { id: 'j1', entry_number: 'JRN/2026/00001', posting_date: '2026-04-12', status: JournalStatus.POSTED } },
+      { id: 'c-exact', debit: 500, credit: 0, journal_entry: { id: 'j2', entry_number: 'JRN/2026/00002', posting_date: '2026-04-10', status: JournalStatus.POSTED } },
+    ];
+    let currentConditions: string[] = [];
+    let currentParams: any[] = [];
+    const qb: any = {
+      leftJoinAndSelect: () => qb,
+      innerJoin: () => qb,
+      where: (c: string) => { currentConditions.push(c); return qb; },
+      andWhere: (c: string, p?: any) => { currentConditions.push(c); if (p) currentParams.push(p); return qb; },
+      orderBy: () => qb,
+      getMany: vi.fn(async () => currentConditions.some((c) => c.includes('minDate')) ? candidatesResult : [candidatesResult[1]]),
+    };
+    const service = new BankReconciliationService(
+      {} as any,
+      {} as any,
+      { findOne: vi.fn(async () => statementLine) } as any,
+      { getRepository: vi.fn(() => ({ createQueryBuilder: () => qb })) } as any,
+      {} as any,
+    );
+
+    const exact = await service.candidates('line-1');
+    exactParams.push(...currentParams);
+    expect(exact.map((c: any) => ({ id: c.id, match_type: c.match_type, date_diff_days: c.date_diff_days }))).toEqual([
+      { id: 'c-exact', match_type: 'EXACT', date_diff_days: 0 },
+    ]);
+    expect(currentConditions).toContain('entry.posting_date = statement_line.transaction_date');
+
+    currentConditions = [];
+    currentParams = [];
+    const tolerated = await service.candidates('line-1', 3);
+    toleranceConditions.push(...currentConditions);
+    toleranceParams.push(...currentParams);
+    expect(tolerated.map((c: any) => ({ id: c.id, match_type: c.match_type, date_diff_days: c.date_diff_days }))).toEqual([
+      { id: 'c-exact', match_type: 'EXACT', date_diff_days: 0 },
+      { id: 'c-lag', match_type: 'TOLERANCE', date_diff_days: 2 },
+    ]);
+    expect(toleranceConditions).toContain('entry.posting_date >= :minDate');
+    expect(toleranceParams).toContainEqual({ minDate: '2026-04-07' });
+    expect(toleranceParams).toContainEqual({ maxDate: '2026-04-13' });
+  });
+
+  it('rejects candidates search for reconciled statements or invalid toleranceDays', async () => {
+    const reconciledService = new BankReconciliationService(
+      {} as any,
+      {} as any,
+      { findOne: vi.fn(async () => ({ id: 'l1', status: BankStatementLineStatus.UNMATCHED, statement: { status: BankStatementStatus.RECONCILED, bank_account: { is_active: true } } })) } as any,
+      {} as any,
+      {} as any,
+    );
+    await expect(reconciledService.candidates('l1', 4)).rejects.toThrow('Tolerance days must be an integer between 0 and 3');
+    await expect(reconciledService.candidates('l1', 0)).rejects.toThrow('Reconciled bank statements cannot be modified');
+  });
+
+  it('rejects off-date match unless allowDateTolerance=true within ±3 days, and still rejects >3 days', async () => {
+    const offByTwoDays = {
+      line: { id: 'line-1', statement_id: 'statement-1', transaction_date: '2026-04-10', debit: 0, credit: 50, status: BankStatementLineStatus.UNMATCHED, matched_journal_line_id: null, matched_at: null },
+      journalLine: { id: 'jl-1', account_id: 'ledger-1', debit: 50, credit: 0, journal_entry: { status: JournalStatus.POSTED, posting_date: '2026-04-12' } },
+    };
+    await expect(makeHarness(offByTwoDays).service.match('line-1', 'jl-1', false)).rejects.toThrow('Transaction date does not match statement line date');
+    await expect(makeHarness(offByTwoDays).service.match('line-1', 'jl-1', true)).resolves.toMatchObject({ id: 'statement-1' });
+
+    const offByFourDays = {
+      line: { id: 'line-1', statement_id: 'statement-1', transaction_date: '2026-04-10', debit: 0, credit: 50, status: BankStatementLineStatus.UNMATCHED, matched_journal_line_id: null, matched_at: null },
+      journalLine: { id: 'jl-1', account_id: 'ledger-1', debit: 50, credit: 0, journal_entry: { status: JournalStatus.POSTED, posting_date: '2026-04-14' } },
+    };
+    await expect(makeHarness(offByFourDays).service.match('line-1', 'jl-1', true)).rejects.toThrow('Posting date must be within ±3 days of the statement date');
+  });
+
+  it('normalizes DD/MM/YYYY and DD-MM-YYYY dates and computes min/max period dates for descending CSVs', async () => {
+    let savedStatement: any = null;
+    const savedLines: any[] = [];
+    const manager: any = {
+      create: (_entity: any, payload: any) => ({ id: 'stmt-1', ...payload }),
+      save: vi.fn(async (target: any) => {
+        if (Array.isArray(target)) savedLines.push(...target);
+        else savedStatement = target;
+        return target;
+      }),
+      getRepository: () => ({
+        findOne: vi.fn(async () => ({ id: 'stmt-1', ...savedStatement, lines: savedLines })),
+      }),
+    };
+    const service = new BankReconciliationService(
+      { findOne: vi.fn(async () => ({ id: 'bank-1', account_type: CashBankAccountType.CURRENT_ACCOUNT, is_active: true })) } as any,
+      { findOne: vi.fn(async () => ({ id: 'stmt-1', ...savedStatement, lines: savedLines })) } as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb(manager)) } as any,
+      {} as any,
+    );
+
+    const preview = await service.previewCsv(
+      'Date,Description,Debit,Credit\n05/04/2026,UPI PAYMENT,100,0\n01-04-2026,NEFT RECEIPT,0,500',
+    );
+    expect(preview.rows.map((r: any) => r.date)).toEqual(['2026-04-05', '2026-04-01']);
+
+    await service.importCsv(
+      'bank-1',
+      'Date,Description,Debit,Credit\n05/04/2026,UPI PAYMENT,100,0\n01-04-2026,NEFT RECEIPT,0,500',
+      'user-1',
+      10000,
+      10400,
+    );
+    expect(savedStatement.period_start.toISOString().slice(0, 10)).toBe('2026-04-01');
+    expect(savedStatement.period_end.toISOString().slice(0, 10)).toBe('2026-04-05');
+  });
+
+  it('rejects invalid calendar dates, >2 decimal places, intra-CSV duplicates, and CASH account CSV imports', async () => {
+    const accountsRepo = {
+      findOne: vi.fn(async () => ({ id: 'cash-1', account_type: CashBankAccountType.CASH, is_active: true })),
+    };
+    const service = new BankReconciliationService(
+      accountsRepo as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+
+    await expect(service.previewCsv('Date,Description,Debit,Credit\n2026-02-30,BAD DATE,100,0')).rejects.toThrow(
+      'date is not a valid calendar date',
+    );
+    await expect(service.previewCsv('Date,Description,Debit,Credit\n2026-04-01,BAD MONEY,100.123,0')).rejects.toThrow(
+      'cannot have more than 2 decimal places',
+    );
+    await expect(service.importCsv('cash-1', 'Date,Description,Debit,Credit\n2026-04-01,X,100,0', 'user-1', 0, -100)).rejects.toThrow(
+      'Bank statements can only be imported for bank accounts',
+    );
+
+    accountsRepo.findOne.mockResolvedValue({ id: 'bank-1', account_type: CashBankAccountType.CURRENT_ACCOUNT, is_active: true });
+    await expect(
+      service.importCsv(
+        'bank-1',
+        'Date,Description,Debit,Credit\n2026-04-01,DUPLICATE LINE,100,0\n2026-04-01,DUPLICATE LINE,100,0',
+        'user-1',
+        1000,
+        800,
+      ),
+    ).rejects.toThrow('Duplicate statement line detected within CSV import');
   });
 });

@@ -3,8 +3,10 @@ import {
   CanActivate,
   ExecutionContext,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { DataSource } from 'typeorm';
 
 import { Role } from '../../../shared/enums/role.enum';
 import { ReversalPage } from '../../../shared/enums/reversal-page.enum';
@@ -12,9 +14,13 @@ import { REVERSAL_PAGE_KEY } from '../decorators/reversal-page.decorator';
 
 @Injectable()
 export class ReversalPermissionGuard implements CanActivate {
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    @Optional()
+    private readonly dataSource?: DataSource,
+  ) {}
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
     const user = request.user;
 
@@ -41,7 +47,21 @@ export class ReversalPermissionGuard implements CanActivate {
     }
 
     if (user.role === Role.ACCOUNTANT) {
-      const permissions = user.reversal_page_permissions;
+      let permissions = user.reversal_page_permissions;
+
+      if (!permissions && this.dataSource?.isInitialized) {
+        try {
+          const rows = await this.dataSource.query(
+            'SELECT reversal_page_permissions FROM "users" WHERE id = $1',
+            [user.id],
+          );
+          permissions = rows?.[0]?.reversal_page_permissions;
+        } catch (err: any) {
+          if (err?.code !== '42703') {
+            throw err;
+          }
+        }
+      }
 
       if (permissions?.[requiredPage] === true) {
         return true;

@@ -69,7 +69,10 @@ function addTitle(ws: ExcelJS.Worksheet, company: string, report: string, period
     const master = row.getCell(1);
     master.font = font;
     master.alignment = { horizontal: 'center', vertical: 'middle' };
-    (row as any).alignment = { horizontal: 'center', vertical: 'middle' };
+    (row as ExcelJS.Row & { alignment?: Partial<ExcelJS.Alignment> }).alignment = {
+      horizontal: 'center',
+      vertical: 'middle',
+    };
 
     for (let col = 1; col <= safeCols; col++) {
       const cell = row.getCell(col);
@@ -159,10 +162,174 @@ function addFooter(ws: ExcelJS.Worksheet) {
 }
 
 // ---------------------------------------------------------------------------
-// Sheet builders
+// Sheet builders & typed payloads
 // ---------------------------------------------------------------------------
 
-function buildPnl(wb: ExcelJS.Workbook, pnl: any, startDate: string, endDate: string) {
+type ExportFilters = Record<string, unknown>;
+
+interface ReportAccountLine {
+  code?: string;
+  name?: string;
+  account_type?: string;
+  amount?: number | string;
+  debit?: number | string;
+  credit?: number | string;
+}
+
+interface PnlExportData {
+  period?: { startDate?: string; endDate?: string };
+  income?: { accounts?: ReportAccountLine[]; total_income?: number | string };
+  expenses?: { accounts?: ReportAccountLine[]; total_expense?: number | string };
+  net_profit?: number | string;
+}
+
+interface BalanceSheetExportData {
+  as_of_date?: string;
+  is_balanced?: boolean;
+  assets?: { accounts?: ReportAccountLine[]; total_assets?: number | string };
+  liabilities?: { accounts?: ReportAccountLine[] };
+  equity?: { accounts?: ReportAccountLine[]; current_year_earnings?: number | string };
+  total_liabilities_and_equity?: number | string;
+}
+
+interface CashFlowExportData {
+  operating_activities?: { net_cash_from_operations?: number | string };
+  investing_activities?: { net_cash_from_investing?: number | string };
+  financing_activities?: { net_cash_from_financing?: number | string };
+  net_change_in_cash?: number | string;
+}
+
+interface TrialBalanceExportData {
+  as_of_date?: string;
+  is_balanced?: boolean;
+  total_debit?: number | string;
+  total_credit?: number | string;
+  accounts?: ReportAccountLine[];
+}
+
+interface CustomerLedgerRowData {
+  date?: unknown;
+  type?: unknown;
+  ref_number?: unknown;
+  description?: unknown;
+  debit?: unknown;
+  credit?: unknown;
+  running_balance?: unknown;
+  status?: unknown;
+}
+
+interface CustomerLedgerExportData {
+  customer?: { name?: unknown };
+  ledger?: CustomerLedgerRowData[];
+  summary?: {
+    opening_balance?: unknown;
+    total_invoiced?: unknown;
+    total_paid?: unknown;
+    outstanding_balance?: unknown;
+  };
+}
+
+interface AgeingExportData {
+  current?: unknown;
+  days1_30?: unknown;
+  days31_60?: unknown;
+  days61_90?: unknown;
+  above90?: unknown;
+  [key: string]: unknown;
+}
+
+interface ExpenseExportRow {
+  expense_number?: unknown;
+  expense_date?: unknown;
+  category?: { name?: unknown };
+  vendor?: { name?: unknown };
+  description?: unknown;
+  taxable_amount?: unknown;
+  cgst_amount?: unknown;
+  sgst_amount?: unknown;
+  igst_amount?: unknown;
+  total_amount?: unknown;
+  payment_mode?: unknown;
+  status?: unknown;
+}
+
+interface GstInvoiceExportRow {
+  invoice_number?: unknown;
+  invoice_date?: unknown;
+  customer_name?: unknown;
+  customer_gstin?: unknown;
+  taxable_value?: unknown;
+  cgst?: unknown;
+  sgst?: unknown;
+  igst?: unknown;
+  total_value?: unknown;
+}
+
+interface GstTaxSummarySection {
+  taxable_value?: unknown;
+  cgst?: unknown;
+  sgst?: unknown;
+  igst?: unknown;
+  total_output_tax?: unknown;
+  total_itc?: unknown;
+  cgst_payable?: unknown;
+  sgst_payable?: unknown;
+  igst_payable?: unknown;
+  total_net_payable?: unknown;
+}
+
+interface GstExportData {
+  gstr1?: { b2b_invoices?: GstInvoiceExportRow[]; b2c_invoices?: GstInvoiceExportRow[] };
+  gstr3b?: {
+    output_tax?: GstTaxSummarySection;
+    eligible_itc?: GstTaxSummarySection;
+    net_tax_position?: GstTaxSummarySection;
+  };
+}
+
+interface CashBankBookExportData {
+  account?: { account_name?: unknown; account_type?: unknown };
+  opening_balance?: unknown;
+  closing_balance?: unknown;
+  transactions?: Array<{
+    transaction_date?: unknown;
+    transaction_type?: unknown;
+    reference_type?: unknown;
+    reference_id?: unknown;
+    description?: unknown;
+    amount?: unknown;
+    running_balance?: unknown;
+  }>;
+}
+
+interface SalesRegisterRow {
+  invoice_number?: unknown;
+  invoice_date?: unknown;
+  customer?: { name?: unknown; gstin?: unknown };
+  status?: unknown;
+  taxable_amount?: unknown;
+  cgst_amount?: unknown;
+  sgst_amount?: unknown;
+  igst_amount?: unknown;
+  total_amount?: unknown;
+  balance_due?: unknown;
+}
+
+interface PurchaseRegisterRow {
+  bill_number?: unknown;
+  vendor_bill_number?: unknown;
+  bill_date?: unknown;
+  vendor?: { name?: unknown; gstin?: unknown };
+  status?: unknown;
+  taxable_amount?: unknown;
+  cgst_amount?: unknown;
+  sgst_amount?: unknown;
+  igst_amount?: unknown;
+  total_amount?: unknown;
+  balance_due?: unknown;
+}
+
+function buildPnl(wb: ExcelJS.Workbook, pnl: PnlExportData, startDate: string, endDate: string) {
   const ws = wb.addWorksheet('Profit & Loss');
   ws.columns = [{ width: 12 }, { width: 52 }, { width: 22 }];
 
@@ -177,7 +344,7 @@ function buildPnl(wb: ExcelJS.Workbook, pnl: any, startDate: string, endDate: st
   // Income
   addSectionBar(ws, 'REVENUE / OPERATING INCOME', 3);
   addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
-  for (const acc of (pnl.income?.accounts ?? []) as any[]) {
+  for (const acc of pnl.income?.accounts ?? []) {
     addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
   }
   addDataRow(ws, ['', 'Total Income  (A)', pnl.income?.total_income], [3], {
@@ -189,7 +356,7 @@ function buildPnl(wb: ExcelJS.Workbook, pnl: any, startDate: string, endDate: st
   // Expenses
   addSectionBar(ws, 'OPERATING EXPENSES', 3);
   addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
-  for (const acc of (pnl.expenses?.accounts ?? []) as any[]) {
+  for (const acc of pnl.expenses?.accounts ?? []) {
     addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
   }
   addDataRow(ws, ['', 'Total Expenses  (B)', pnl.expenses?.total_expense], [3], {
@@ -203,7 +370,7 @@ function buildPnl(wb: ExcelJS.Workbook, pnl: any, startDate: string, endDate: st
   addFooter(ws);
 }
 
-function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
+function buildBalanceSheet(wb: ExcelJS.Workbook, bs: BalanceSheetExportData) {
   const ws = wb.addWorksheet('Balance Sheet');
   ws.columns = [{ width: 12 }, { width: 52 }, { width: 22 }];
 
@@ -216,7 +383,7 @@ function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
   // Assets
   addSectionBar(ws, 'I. ASSETS', 3);
   addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
-  for (const acc of (bs.assets?.accounts ?? []) as any[]) {
+  for (const acc of bs.assets?.accounts ?? []) {
     addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
   }
   addDataRow(ws, ['', 'Total Assets', bs.assets?.total_assets], [3], {
@@ -228,7 +395,7 @@ function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
   // Liabilities
   addSectionBar(ws, 'II. LIABILITIES', 3);
   addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
-  for (const acc of (bs.liabilities?.accounts ?? []) as any[]) {
+  for (const acc of bs.liabilities?.accounts ?? []) {
     addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
   }
 
@@ -237,7 +404,7 @@ function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
   // Equity
   addSectionBar(ws, 'III. EQUITY', 3);
   addColHeaders(ws, ['Code', 'Account Name', 'Amount (₹)']);
-  for (const acc of (bs.equity?.accounts ?? []) as any[]) {
+  for (const acc of bs.equity?.accounts ?? []) {
     addDataRow(ws, [acc.code ?? '', acc.name ?? '', acc.amount], [3]);
   }
   addDataRow(ws, ['', 'Current Year Earnings (P&L)', bs.equity?.current_year_earnings], [3], {
@@ -269,7 +436,7 @@ function buildBalanceSheet(wb: ExcelJS.Workbook, bs: any) {
   addFooter(ws);
 }
 
-function buildCashFlow(wb: ExcelJS.Workbook, cf: any, startDate: string, endDate: string) {
+function buildCashFlow(wb: ExcelJS.Workbook, cf: CashFlowExportData, startDate: string, endDate: string) {
   const ws = wb.addWorksheet('Cash Flow');
   ws.columns = [{ width: 65 }, { width: 22 }];
 
@@ -322,9 +489,9 @@ function buildSimpleTable(
   addFooter(ws);
 }
 
-function buildTrialBalance(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildTrialBalance(wb: ExcelJS.Workbook, data: TrialBalanceExportData, filters: ExportFilters) {
   const period = filters.asOfDate ? `As of ${filters.asOfDate}  |  Amounts in INR (₹)` : `As of ${data.as_of_date || 'latest'}  |  Amounts in INR (₹)`;
-  const rows = (data.accounts || []).map((a: any) => [a.code, a.name, a.account_type, num(a.debit), num(a.credit)]);
+  const rows = (data.accounts || []).map((a) => [a.code, a.name, a.account_type, num(a.debit), num(a.credit)]);
   buildSimpleTable(wb, 'Trial Balance', 'Trial Balance', period, ['Code', 'Account Name', 'Type', 'Debit (₹)', 'Credit (₹)'], [12, 40, 18, 18, 18], rows, [4, 5], ['TOTAL', '', '', num(data.total_debit), num(data.total_credit)]);
   const ws = wb.getWorksheet('Trial Balance');
   if (ws) {
@@ -333,10 +500,10 @@ function buildTrialBalance(wb: ExcelJS.Workbook, data: any, filters: any) {
   }
 }
 
-function buildCustomerLedger(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildCustomerLedger(wb: ExcelJS.Workbook, data: CustomerLedgerExportData, filters: ExportFilters) {
   const customer = data.customer || {};
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
-  const rows = (data.ledger || []).map((r: any) => [asDateText(r.date), asText(r.type), asText(r.ref_number), asText(r.description), num(r.debit), num(r.credit), num(r.running_balance), asText(r.status)]);
+  const rows = (data.ledger || []).map((r) => [asDateText(r.date), asText(r.type), asText(r.ref_number), asText(r.description), num(r.debit), num(r.credit), num(r.running_balance), asText(r.status)]);
   buildSimpleTable(wb, 'Customer Ledger', `Customer Ledger - ${asText(customer.name)}`, period, ['Date', 'Type', 'Reference', 'Description', 'Debit (₹)', 'Credit (₹)', 'Running Balance (₹)', 'Status'], [14, 12, 18, 36, 16, 16, 18, 14], rows, [5, 6, 7]);
   const ws = wb.getWorksheet('Customer Ledger');
   if (ws) {
@@ -349,7 +516,7 @@ function buildCustomerLedger(wb: ExcelJS.Workbook, data: any, filters: any) {
   }
 }
 
-function buildAgeing(wb: ExcelJS.Workbook, data: any, title: string, totalKey: string) {
+function buildAgeing(wb: ExcelJS.Workbook, data: AgeingExportData, title: string, totalKey: string) {
   const rows = [
     ['Current', num(data.current)],
     ['1-30 Days', num(data.days1_30)],
@@ -360,9 +527,9 @@ function buildAgeing(wb: ExcelJS.Workbook, data: any, title: string, totalKey: s
   buildSimpleTable(wb, title.slice(0, 31), title, 'As of current API snapshot  |  Amounts in INR (₹)', ['Bucket', 'Amount (₹)'], [30, 22], rows, [2], ['Total', num(data[totalKey])]);
 }
 
-function buildExpenseReport(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildExpenseReport(wb: ExcelJS.Workbook, data: { rows?: ExpenseExportRow[] }, filters: ExportFilters) {
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
-  const rows = (data.rows || []).map((r: any) => [asText(r.expense_number), asDateText(r.expense_date), asText(r.category?.name), asText(r.vendor?.name), asText(r.description), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), asText(r.payment_mode), asText(r.status)]);
+  const rows = (data.rows || []).map((r) => [asText(r.expense_number), asDateText(r.expense_date), asText(r.category?.name), asText(r.vendor?.name), asText(r.description), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), asText(r.payment_mode), asText(r.status)]);
   const totals = [
     'TOTAL', '', '', '', '',
     rows.reduce((s: number, r: unknown[]) => s + num(r[5]), 0),
@@ -375,11 +542,11 @@ function buildExpenseReport(wb: ExcelJS.Workbook, data: any, filters: any) {
   buildSimpleTable(wb, 'Expense Report', 'Expense Report', period, ['Expense No', 'Date', 'Category', 'Vendor', 'Description', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)', 'Mode', 'Status'], [16, 14, 18, 18, 30, 14, 12, 12, 12, 14, 12, 12], rows, [6, 7, 8, 9, 10], totals);
 }
 
-function buildGstReport(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildGstReport(wb: ExcelJS.Workbook, data: GstExportData, filters: ExportFilters) {
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
   const g1 = data.gstr1 || {};
   const g3 = data.gstr3b || {};
-  const invRows = [...(g1.b2b_invoices || []).map((i: any) => ['B2B', ...invoiceGstRow(i)]), ...(g1.b2c_invoices || []).map((i: any) => ['B2C', ...invoiceGstRow(i)])];
+  const invRows = [...(g1.b2b_invoices || []).map((i) => ['B2B', ...invoiceGstRow(i)]), ...(g1.b2c_invoices || []).map((i) => ['B2C', ...invoiceGstRow(i)])];
   buildSimpleTable(wb, 'GST Report', 'GST Report (GSTR-1 / GSTR-3B)', period, ['Type', 'Invoice No', 'Date', 'Customer', 'GSTIN', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)'], [8, 18, 14, 22, 18, 14, 12, 12, 12, 14], invRows, [6, 7, 8, 9, 10]);
   const ws = wb.getWorksheet('GST Report');
   if (ws) {
@@ -392,20 +559,28 @@ function buildGstReport(wb: ExcelJS.Workbook, data: any, filters: any) {
   }
 }
 
-function invoiceGstRow(i: any) {
+function invoiceGstRow(i: GstInvoiceExportRow) {
   return [asText(i.invoice_number), asDateText(i.invoice_date), asText(i.customer_name), asText(i.customer_gstin), num(i.taxable_value), num(i.cgst), num(i.sgst), num(i.igst), num(i.total_value)];
 }
 
-function buildCashBankBook(wb: ExcelJS.Workbook, data: any, filters: any, title: string) {
+function buildCashBankBook(wb: ExcelJS.Workbook, data: CashBankBookExportData, filters: ExportFilters, title: string) {
   const account = data.account || {};
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
-  const rows = (data.transactions || []).map((t: any) => [asDateText(t.transaction_date), asText(t.transaction_type), asText(t.reference_type), asText(t.reference_id), asText(t.description), num(t.amount), num(t.running_balance)]);
+  const rows = (data.transactions || []).map((t) => [asDateText(t.transaction_date), asText(t.transaction_type), asText(t.reference_type), asText(t.reference_id), asText(t.description), num(t.amount), num(t.running_balance)]);
   buildSimpleTable(wb, title.slice(0, 31), `${title} - ${asText(account.account_name)}`, period, ['Date', 'Type', 'Reference Type', 'Reference ID', 'Description', 'Amount (₹)', 'Running Balance (₹)'], [14, 16, 16, 20, 34, 16, 18], rows, [6, 7]);
+  const ws = wb.getWorksheet(title.slice(0, 31));
+  if (ws) {
+    addBlankRow(ws, 7);
+    addSectionBar(ws, 'SUMMARY', 2);
+    addDataRow(ws, ['Account Type', asText(account.account_type), '', '', '', '', ''], []);
+    addDataRow(ws, ['Opening Balance', num(data.opening_balance), '', '', '', '', ''], [2]);
+    addDataRow(ws, ['Closing Balance', num(data.closing_balance), '', '', '', '', ''], [2], { bold: true, bgHex: C.neutralBg, fgHex: C.sectionBg });
+  }
 }
 
-function buildSalesRegister(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildSalesRegister(wb: ExcelJS.Workbook, data: { rows?: SalesRegisterRow[] }, filters: ExportFilters) {
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
-  const rows = (data.rows || []).map((r: any) => [asText(r.invoice_number), asDateText(r.invoice_date), asText(r.customer?.name), asText(r.customer?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
+  const rows = (data.rows || []).map((r) => [asText(r.invoice_number), asDateText(r.invoice_date), asText(r.customer?.name), asText(r.customer?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount), num(r.sgst_amount), num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
   const totals = [
     'TOTAL', '', '', '', '',
     rows.reduce((s: number, r: unknown[]) => s + num(r[5]), 0),
@@ -418,9 +593,9 @@ function buildSalesRegister(wb: ExcelJS.Workbook, data: any, filters: any) {
   buildSimpleTable(wb, 'Sales Register', 'Sales Register', period, ['Invoice No', 'Date', 'Customer', 'GSTIN', 'Status', 'Taxable (₹)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Total (₹)', 'Balance (₹)'], [18, 14, 22, 18, 14, 14, 12, 12, 12, 14, 14], rows, [6,7,8,9,10,11], totals);
 }
 
-function buildPurchaseRegister(wb: ExcelJS.Workbook, data: any, filters: any) {
+function buildPurchaseRegister(wb: ExcelJS.Workbook, data: { rows?: PurchaseRegisterRow[] }, filters: ExportFilters) {
   const period = filters.startDate || filters.endDate ? `For ${filters.startDate || 'Not specified'} to ${filters.endDate || 'Not specified'}  |  Amounts in INR (₹)` : 'All available dates  |  Amounts in INR (₹)';
-  const rows = (data.rows || []).map((r: any) => [asText(r.bill_number), asText(r.vendor_bill_number), asDateText(r.bill_date), asText(r.vendor?.name), asText(r.vendor?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount)+num(r.sgst_amount)+num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
+  const rows = (data.rows || []).map((r) => [asText(r.bill_number), asText(r.vendor_bill_number), asDateText(r.bill_date), asText(r.vendor?.name), asText(r.vendor?.gstin), asText(r.status), num(r.taxable_amount), num(r.cgst_amount)+num(r.sgst_amount)+num(r.igst_amount), num(r.total_amount), num(r.balance_due)]);
   const totals = [
     'TOTAL', '', '', '', '', '',
     rows.reduce((s: number, r: unknown[]) => s + num(r[6]), 0),
@@ -442,7 +617,7 @@ function safe(s: string) {
 // Route handler
 // ---------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
-  let body: { report: string; data: any; filters: Record<string, any> };
+  let body: { report: string; data: Record<string, unknown>; filters: ExportFilters };
 
   try {
     body = (await req.json()) as typeof body;
@@ -479,45 +654,48 @@ export async function POST(req: NextRequest) {
   };
 
   if (report === 'PNL') {
-    buildPnl(wb, data, asText(filters.startDate), asText(filters.endDate));
-    const sd = data.period?.startDate ?? asText(filters.startDate);
-    const ed = data.period?.endDate ?? asText(filters.endDate);
+    const pnl = data as PnlExportData;
+    buildPnl(wb, pnl, asText(filters.startDate), asText(filters.endDate));
+    const sd = pnl.period?.startDate ?? asText(filters.startDate);
+    const ed = pnl.period?.endDate ?? asText(filters.endDate);
     periodSlug = sd && ed ? `${sd}_to_${ed}` : 'all-dates';
   } else if (report === 'BALANCE_SHEET') {
-    buildBalanceSheet(wb, data);
-    periodSlug = data.as_of_date ?? asText(filters.asOfDate) ?? 'latest';
+    const bs = data as BalanceSheetExportData;
+    buildBalanceSheet(wb, bs);
+    periodSlug = bs.as_of_date ?? (asText(filters.asOfDate) || 'latest');
   } else if (report === 'CASH_FLOW') {
-    buildCashFlow(wb, data, asText(filters.startDate), asText(filters.endDate));
+    buildCashFlow(wb, data as CashFlowExportData, asText(filters.startDate), asText(filters.endDate));
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
   } else if (report === 'TRIAL_BALANCE') {
-    buildTrialBalance(wb, data, filters);
-    periodSlug = asText(filters.asOfDate || data.as_of_date || 'latest');
+    const tb = data as TrialBalanceExportData;
+    buildTrialBalance(wb, tb, filters);
+    periodSlug = asText(filters.asOfDate || tb.as_of_date || 'latest');
   } else if (report === 'CUSTOMER_LEDGER') {
-    buildCustomerLedger(wb, data, filters);
+    buildCustomerLedger(wb, data as CustomerLedgerExportData, filters);
     periodSlug = asText(filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today);
   } else if (report === 'RECEIVABLES_AGEING') {
-    buildAgeing(wb, data, 'Receivables Ageing', 'total_outstanding');
+    buildAgeing(wb, data as AgeingExportData, 'Receivables Ageing', 'total_outstanding');
     periodSlug = today;
   } else if (report === 'PAYABLES_AGEING') {
-    buildAgeing(wb, data, 'Payables Ageing', 'total_payable');
+    buildAgeing(wb, data as AgeingExportData, 'Payables Ageing', 'total_payable');
     periodSlug = today;
   } else if (report === 'EXPENSE_REPORT') {
-    buildExpenseReport(wb, data, filters);
+    buildExpenseReport(wb, data as { rows?: ExpenseExportRow[] }, filters);
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
   } else if (report === 'GST_REPORT') {
-    buildGstReport(wb, data, filters);
+    buildGstReport(wb, data as GstExportData, filters);
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
   } else if (report === 'CASH_BOOK') {
-    buildCashBankBook(wb, data, filters, 'Cash Book');
+    buildCashBankBook(wb, data as CashBankBookExportData, filters, 'Cash Book');
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today;
   } else if (report === 'BANK_BOOK') {
-    buildCashBankBook(wb, data, filters, 'Bank Book');
+    buildCashBankBook(wb, data as CashBankBookExportData, filters, 'Bank Book');
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : today;
   } else if (report === 'SALES_REGISTER') {
-    buildSalesRegister(wb, data, filters);
+    buildSalesRegister(wb, data as { rows?: SalesRegisterRow[] }, filters);
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
   } else if (report === 'PURCHASE_REGISTER') {
-    buildPurchaseRegister(wb, data, filters);
+    buildPurchaseRegister(wb, data as { rows?: PurchaseRegisterRow[] }, filters);
     periodSlug = filters.startDate && filters.endDate ? `${filters.startDate}_to_${filters.endDate}` : 'all-dates';
   } else {
     return NextResponse.json({ error: 'Unknown report type.' }, { status: 400 });

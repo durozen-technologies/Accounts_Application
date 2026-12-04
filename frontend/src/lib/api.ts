@@ -1,6 +1,10 @@
 
 import axios, { AxiosHeaders } from 'axios';
 import { useAuthStore } from '../store/auth.store';
+import {
+  isLoginRoutePath,
+  shouldRedirectToSessionExpired,
+} from './auth-errors';
 
 const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL;
 
@@ -74,6 +78,13 @@ async function ensureCsrfToken(): Promise<string> {
 
 // Add CSRF token to unsafe requests
 api.interceptors.request.use(async (config) => {
+  if (
+    typeof window !== 'undefined' &&
+    isLoginRoutePath(window.location.pathname)
+  ) {
+    isHandlingUnauthorized = false;
+  }
+
   const method = (config.method || 'get').toLowerCase();
 
   const unsafeMethods = [
@@ -108,23 +119,17 @@ api.interceptors.response.use(
 
     const status = error.response?.status;
     const requestUrl = error.config?.url || '';
-
-    const excludedUrls = [
-      '/auth/login',
-      '/auth/csrf',
-      '/auth/logout',
-    ];
-
-    const isExcludedRequest = excludedUrls.some((url) =>
-      requestUrl.includes(url),
-    );
+    const pathname =
+      typeof window !== 'undefined' ? window.location.pathname : undefined;
 
     if (
-      status === 401 &&
-      !isExcludedRequest &&
-      typeof window !== 'undefined' &&
-      window.location.pathname !== '/login' &&
-      !isHandlingUnauthorized
+      shouldRedirectToSessionExpired({
+        status,
+        requestUrl,
+        pathname,
+        hasActiveSession: Boolean(useAuthStore.getState().user),
+        isAlreadyHandlingUnauthorized: isHandlingUnauthorized,
+      })
     ) {
       isHandlingUnauthorized = true;
 
@@ -136,5 +141,28 @@ api.interceptors.response.use(
     return Promise.reject(error);
   },
 );
+
+export function getApiErrorMessage(error: unknown, fallback: string): string {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as
+      | { message?: unknown; error?: { message?: unknown } }
+      | undefined;
+    const nestedMessage = data?.error?.message;
+    if (typeof nestedMessage === 'string' && nestedMessage.trim()) {
+      return nestedMessage;
+    }
+    const topMessage = data?.message;
+    if (typeof topMessage === 'string' && topMessage.trim()) {
+      return topMessage;
+    }
+    if (Array.isArray(topMessage) && typeof topMessage[0] === 'string') {
+      return topMessage[0];
+    }
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return fallback;
+}
 
 export default api;

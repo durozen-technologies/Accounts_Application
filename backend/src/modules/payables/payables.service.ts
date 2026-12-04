@@ -16,6 +16,7 @@ import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity'
 import { Vendor } from '../vendors/entities/vendor.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
+import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
 
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
@@ -124,6 +125,29 @@ export class PayablesService {
         throw new BadRequestException(
           'Payment account must have a linked ledger account',
         );
+      }
+
+      const balanceResult = await manager
+        .getRepository(JournalEntryLine)
+        .createQueryBuilder('line')
+        .leftJoin('line.journal_entry', 'entry')
+        .where('line.account_id = :ledgerAccountId', {
+          ledgerAccountId: paymentAccount.ledger_account_id,
+        })
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+        })
+        .select('COALESCE(SUM(line.debit), 0)', 'debit')
+        .addSelect('COALESCE(SUM(line.credit), 0)', 'credit')
+        .getRawOne();
+
+      const postedBalance = this.round(
+        Number(balanceResult?.debit || 0) -
+          Number(balanceResult?.credit || 0),
+      );
+
+      if (postedBalance < amount) {
+        throw new BadRequestException('Insufficient funds');
       }
 
       const vendor = await manager.findOne(Vendor, {
@@ -281,8 +305,9 @@ export class PayablesService {
           Number(item.bill.amount_paid || 0) + item.amount,
         );
 
-        item.bill.balance_due = this.round(
-          Number(item.bill.total_amount) - Number(item.bill.amount_paid),
+        item.bill.balance_due = Math.max(
+          0,
+          this.round(Number(item.bill.balance_due) - item.amount),
         );
 
         item.bill.status =
@@ -360,7 +385,7 @@ export class PayablesService {
       await manager.save(VendorPayment, saved);
 
       paymentAccount.current_balance = this.round(
-        Number(paymentAccount.current_balance) - amount,
+        postedBalance - amount,
       );
 
       await manager.save(CashBankAccount, paymentAccount);
@@ -542,8 +567,9 @@ export class PayablesService {
         Number(bill.amount_paid || 0) + amount,
       );
 
-      bill.balance_due = this.round(
-        Number(bill.total_amount) - Number(bill.amount_paid),
+      bill.balance_due = Math.max(
+        0,
+        this.round(Number(bill.balance_due) - amount),
       );
 
       bill.status =
@@ -748,8 +774,12 @@ export class PayablesService {
           ),
         );
 
-        bill.balance_due = this.round(
-          Number(bill.total_amount) - Number(bill.amount_paid),
+        bill.balance_due = Math.min(
+          this.round(Number(bill.total_amount)),
+          this.round(
+            Number(bill.balance_due || 0) +
+              Number(allocation.allocated_amount),
+          ),
         );
 
         bill.status =

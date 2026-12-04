@@ -11,26 +11,29 @@ import { AccountTransactionType } from '../../shared/enums/account-transaction-t
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
 
 describe('CashBankService journal reversal reporting', () => {
-  it('excludes the reversed original and includes the posted reversal in cash balance', async () => {
+  it('nets original reversed and posted reversal entries to zero in cash balance', async () => {
     const statuses: JournalStatus[] = [];
     const lines = [
-      { debit: 100, credit: 0, journal_entry: { status: JournalStatus.REVERSED } },
-      { debit: 0, credit: 100, journal_entry: { status: JournalStatus.POSTED } },
+      { debit: 500, credit: 0, journal_entry: { status: JournalStatus.REVERSED } },
+      { debit: 0, credit: 500, journal_entry: { status: JournalStatus.POSTED } },
     ];
     const queryBuilder: any = {
       leftJoin: () => queryBuilder,
       where: () => queryBuilder,
       andWhere: (_query: string, params: any) => {
         if (params?.status) statuses.push(params.status);
+        if (Array.isArray(params?.statuses)) statuses.push(...params.statuses);
         return queryBuilder;
       },
       select: () => queryBuilder,
       addSelect: () => queryBuilder,
       getRawOne: async () => {
-        const posted = lines.filter((line) => line.journal_entry.status === JournalStatus.POSTED);
+        const active = lines.filter((line) =>
+          [JournalStatus.POSTED, JournalStatus.REVERSED].includes(line.journal_entry.status),
+        );
         return {
-          debit: posted.reduce((sum, line) => sum + line.debit, 0),
-          credit: posted.reduce((sum, line) => sum + line.credit, 0),
+          debit: active.reduce((sum, line) => sum + line.debit, 0),
+          credit: active.reduce((sum, line) => sum + line.credit, 0),
         };
       },
     };
@@ -43,8 +46,8 @@ describe('CashBankService journal reversal reporting', () => {
 
     const balance = await (service as any).getPostedAssetBalance(manager, 'cash-ledger');
 
-    expect(statuses).toEqual([JournalStatus.POSTED]);
-    expect(balance).toBe(-100);
+    expect(statuses).toEqual([JournalStatus.POSTED, JournalStatus.REVERSED]);
+    expect(balance).toBe(0);
   });
 });
 
@@ -93,6 +96,7 @@ describe('CashBankService historical transfer coverage', () => {
       where: () => queryBuilder,
       andWhere: (_query: string, params: any) => {
         if (params?.status) statuses.push(params.status);
+        if (Array.isArray(params?.statuses)) statuses.push(...params.statuses);
         return queryBuilder;
       },
       select: () => queryBuilder,
@@ -106,7 +110,7 @@ describe('CashBankService historical transfer coverage', () => {
 
     const balance = await (service as any).getPostedAssetBalance(manager, 'cash-ledger');
 
-    expect(statuses).toEqual([JournalStatus.POSTED]);
+    expect(statuses).toEqual([JournalStatus.POSTED, JournalStatus.REVERSED]);
     expect(balance).toBe(100);
   });
 
@@ -219,14 +223,14 @@ describe('CashBankService historical transfer coverage', () => {
 });
 
 describe('CashBankService posted transaction statement', () => {
-  it('returns only transactions linked to POSTED journals', async () => {
+  it('returns transactions linked to POSTED and paired REVERSED journals', async () => {
     const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
     const statuses: any[] = [];
     const rows = [
       { id: 'posted-transaction', journal_status: JournalStatus.POSTED },
       { id: 'reversed-transaction', journal_status: JournalStatus.REVERSED },
     ];
-    let postedOnly = false;
+    let allowedStatuses: JournalStatus[] | null = null;
     const queryBuilder: any = {
       innerJoinAndMapOne: () => queryBuilder,
       innerJoin: () => queryBuilder,
@@ -234,14 +238,18 @@ describe('CashBankService posted transaction statement', () => {
       andWhere: (_query: string, params: any) => {
         if (params?.status) {
           statuses.push(params.status);
-          postedOnly = params.status === JournalStatus.POSTED;
+          allowedStatuses = [params.status];
+        }
+        if (Array.isArray(params?.statuses)) {
+          statuses.push(...params.statuses);
+          allowedStatuses = params.statuses;
         }
         return queryBuilder;
       },
       orderBy: () => queryBuilder,
       addOrderBy: () => queryBuilder,
-      getMany: async () => postedOnly
-        ? rows.filter((row) => row.journal_status === JournalStatus.POSTED)
+      getMany: async () => allowedStatuses
+        ? rows.filter((row) => allowedStatuses!.includes(row.journal_status))
         : rows,
     };
     const accountRepository = {
@@ -260,8 +268,11 @@ describe('CashBankService posted transaction statement', () => {
 
     const result = await service.getTransactions(account.id);
 
-    expect(statuses).toEqual([JournalStatus.POSTED]);
-    expect(result.transactions.map((transaction: any) => transaction.id)).toEqual(['posted-transaction']);
+    expect(statuses).toEqual([JournalStatus.POSTED, JournalStatus.REVERSED]);
+    expect(result.transactions.map((transaction: any) => transaction.id)).toEqual([
+      'posted-transaction',
+      'reversed-transaction',
+    ]);
   });
 
   it('returns journal number and source details from the persisted posted journal', async () => {
@@ -690,5 +701,564 @@ describe('CashBankService transfer idempotency', () => {
       .rejects.toBe(journalError);
     expect(harness.fromAccount.current_balance).toBe(500);
     expect(harness.toAccount.current_balance).toBe(100);
+  });
+
+  it('rejects creating a second Cash/Bank account linked to the same ledger account', async () => {
+    const accountRepo = {
+      findOne: vi.fn(async () => ({ id: 'existing-bank', ledger_account_id: 'ledger-1' })),
+    };
+    const service = new CashBankService(
+      accountRepo as any,
+      {} as any,
+      {} as any,
+      { getAccountById: vi.fn() } as any,
+      {} as any,
+    );
+
+    await expect(
+      service.create({
+        account_name: 'Duplicate Bank',
+        account_type: 'CURRENT_ACCOUNT' as any,
+        ledger_account_id: 'ledger-1',
+      }),
+    ).rejects.toThrow('This ledger account is already linked to another Cash/Bank account');
+  });
+
+  it('allows idempotent retry when existing journal posting_date is date-only string matching timestamp date', async () => {
+    const existingJournal = {
+      id: 'journal-existing',
+      status: JournalStatus.POSTED,
+      source_type: JournalSourceType.TRANSFER,
+      posting_date: '2026-04-01',
+      narration: 'Internal transfer: Cash -> Bank. Retry test',
+      lines: [
+        { account_id: 'to-ledger', debit: 100, credit: 0 },
+        { account_id: 'from-ledger', debit: 0, credit: 100 },
+      ],
+    };
+    const { service } = createTransferHarness(ledgers, existingJournal as any);
+    const result: any = await service.transfer(
+      'from-account',
+      'to-account',
+      100,
+      new Date('2026-04-01T10:30:00.000Z'),
+      'Retry test',
+      'transfer-key',
+      'user-1',
+    );
+    expect(result.journal_entry.id).toBe('journal-existing');
+  });
+
+  it('rounds getBook totals to 2 decimal places', async () => {
+    const service = new CashBankService(
+      { findOne: vi.fn(async () => ({ id: 'acc-1', account_type: 'CURRENT_ACCOUNT', ledger_account_id: 'ledger-1' })) } as any,
+      {} as any,
+      {
+        getLedger: vi.fn(async () => ({
+          brought_forward_balance: 10.1 + 0.2,
+          closing_balance: 30.1 + 0.2,
+          transactions: [
+            { id: '1', debit: 10.1, credit: 0 },
+            { id: '2', debit: 10.2, credit: 0.3 },
+          ],
+        })),
+      } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const book = await service.getBook('acc-1');
+    expect(book.opening_balance).toBe(10.3);
+    expect(book.total_debit).toBe(20.3);
+    expect(book.total_credit).toBe(0.3);
+    expect(book.closing_balance).toBe(30.3);
+  });
+});
+
+describe('CashBankService account management and reversal history', () => {
+  it('edits only account metadata and preserves type and ledger linkage', async () => {
+    const account = {
+      id: 'account-1',
+      account_name: 'Old Bank',
+      account_type: CashBankAccountType.CURRENT_ACCOUNT,
+      ledger_account_id: 'ledger-1',
+      bank_name: 'Old Bank Ltd',
+      account_number: '1111',
+      ifsc_code: 'OLD0001',
+      is_active: true,
+    } as CashBankAccount;
+    const accountRepository = {
+      findOne: vi.fn(async () => account),
+      save: vi.fn(async (value) => value),
+    };
+    const service = new CashBankService(accountRepository as any, {} as any, {} as any, {} as any, {} as any);
+
+    const result = await service.updateAccount(account.id, {
+      account_name: '  New Bank  ',
+      bank_name: ' New Bank Ltd ',
+      account_number: '2222',
+      ifsc_code: 'NEW0001',
+    });
+
+    expect(result).toMatchObject({
+      account_name: 'New Bank',
+      account_type: CashBankAccountType.CURRENT_ACCOUNT,
+      ledger_account_id: 'ledger-1',
+      bank_name: 'New Bank Ltd',
+      account_number: '2222',
+      ifsc_code: 'NEW0001',
+    });
+    expect(accountRepository.save).toHaveBeenCalledWith(account);
+  });
+
+  it('deactivates an account without removing its historical identity', async () => {
+    const account = {
+      id: 'account-1',
+      account_name: 'Petty Cash',
+      account_type: CashBankAccountType.PETTY_CASH,
+      ledger_account_id: 'ledger-1',
+      is_active: true,
+    } as CashBankAccount;
+    const accountRepository = {
+      findOne: vi.fn(async () => account),
+      save: vi.fn(async (value) => value),
+    };
+    const service = new CashBankService(accountRepository as any, {} as any, {} as any, {} as any, {} as any);
+
+    const result = await service.deactivateAccount(account.id);
+
+    expect(result).toMatchObject({ id: account.id, account_name: 'Petty Cash', is_active: false });
+    expect(accountRepository.save).toHaveBeenCalledWith(account);
+  });
+
+  it('adds one posted reversal journal row without duplicating the original history row', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const original = {
+      id: 'posted-transaction',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.PAYMENT,
+      amount: 100,
+      running_balance: 900,
+      reference_id: 'journal-original',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-01'),
+      journal_entry: {
+        entry_number: 'JRN/2026/00001',
+        source_type: JournalSourceType.MANUAL,
+        source_id: 'source-1',
+        status: JournalStatus.REVERSED,
+      },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [original],
+    };
+    const reversal = {
+      id: 'journal-reversal',
+      reversal_of_id: 'journal-original',
+      entry_number: 'REV/2026/00002',
+      posting_date: new Date('2026-04-02'),
+      narration: 'Reversal of JRN/2026/00001: correction',
+      source_type: JournalSourceType.MANUAL,
+      source_id: 'source-1',
+      status: JournalStatus.POSTED,
+      lines: [{ account_id: 'cash-ledger', debit: 100, credit: 0 }],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      {} as any,
+      {} as any,
+      { getRepository: () => ({ find: async () => [reversal] }) } as any,
+    );
+
+    const result = await service.getTransactions(account.id);
+
+    expect(result.transactions).toHaveLength(2);
+    expect(result.transactions.filter((transaction: any) => transaction.id === original.id)).toHaveLength(1);
+    expect(result.transactions[0]).toMatchObject({
+      id: 'reversal-journal-reversal',
+      journal_id: 'journal-reversal',
+      entry_number: 'REV/2026/00002',
+      status: JournalStatus.POSTED,
+      is_reversal: true,
+      amount: 100,
+    });
+  });
+
+  it('recomputes chronological running balances across later transactions and a reversal', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const original = {
+      id: 'day-1-payment',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.PAYMENT,
+      amount: 100,
+      running_balance: 900,
+      reference_id: 'journal-day-1',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-01'),
+      created_at: new Date('2026-04-01T09:00:00Z'),
+      journal_entry: { entry_number: 'JRN/2026/00001', status: JournalStatus.REVERSED },
+    };
+    const dayTwo = {
+      id: 'day-2-receipt',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 50,
+      running_balance: 950,
+      reference_id: 'journal-day-2',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-02'),
+      created_at: new Date('2026-04-02T09:00:00Z'),
+      journal_entry: { entry_number: 'JRN/2026/00002', status: JournalStatus.POSTED },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [dayTwo, original],
+    };
+    const reversal = {
+      id: 'journal-day-3-reversal',
+      reversal_of_id: 'journal-day-1',
+      entry_number: 'REV/2026/00003',
+      posting_date: new Date('2026-04-03'),
+      narration: 'Reversal of JRN/2026/00001: correction',
+      status: JournalStatus.POSTED,
+      lines: [{ account_id: 'cash-ledger', debit: 100, credit: 0 }],
+    };
+    const accountingService = {
+      getLedger: vi.fn(async () => ({
+        brought_forward_balance: 0,
+        closing_balance: 1050,
+        transactions: [
+          { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, debit: 1000, credit: 0, running_balance: 1000 },
+          { journal_entry_id: 'journal-day-1', source_type: JournalSourceType.MANUAL, debit: 0, credit: 100, running_balance: 900 },
+          { journal_entry_id: 'journal-day-2', source_type: JournalSourceType.MANUAL, debit: 50, credit: 0, running_balance: 950 },
+          { journal_entry_id: 'journal-day-3-reversal', source_type: JournalSourceType.MANUAL, debit: 100, credit: 0, running_balance: 1050 },
+        ],
+      })),
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      accountingService as any,
+      {} as any,
+      { getRepository: () => ({ find: async () => [reversal] }) } as any,
+    );
+
+    const result = await service.getTransactions(account.id);
+
+    expect(result.transactions.map((transaction: any) => transaction.id)).toEqual([
+      'reversal-journal-day-3-reversal',
+      'day-2-receipt',
+      'day-1-payment',
+    ]);
+    expect(result.transactions.map((transaction: any) => transaction.running_balance)).toEqual([1050, 950, 900]);
+    expect(result.transactions.filter((transaction: any) => transaction.is_reversal)).toHaveLength(1);
+    expect(result.opening_balance).toBe(1000);
+  });
+
+  it('uses the GL running balance when the returned history starts after earlier activity', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const laterTransaction = {
+      id: 'day-2-receipt',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 50,
+      running_balance: 50,
+      reference_id: 'journal-day-2',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-02'),
+      journal_entry: { entry_number: 'JRN/2026/00002', status: JournalStatus.POSTED },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [laterTransaction],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, debit: 1000, credit: 0, running_balance: 1000 },
+        { journal_entry_id: 'journal-day-1', source_type: JournalSourceType.MANUAL, debit: 0, credit: 100, running_balance: 900 },
+        { journal_entry_id: 'journal-day-2', source_type: JournalSourceType.MANUAL, debit: 50, credit: 0, running_balance: 950 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id, '2026-04-02', '2026-04-02');
+
+    expect(result.transactions).toHaveLength(1);
+    expect(result.transactions[0].running_balance).toBe(950);
+    expect(result.opening_balance).toBe(1000);
+    expect(result.closing_balance).toBe(950);
+  });
+
+  it('returns the controlled opening balance when there are no account transactions', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, debit: 1000, credit: 0, running_balance: 1000 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id);
+
+    expect(result.transactions).toEqual([]);
+    expect(result.opening_balance).toBe(1000);
+  });
+
+  it('does not apply an orphan reversed journal to the final balance', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const reversedTransaction = {
+      id: 'orphan-reversed',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.PAYMENT,
+      amount: 100,
+      running_balance: 900,
+      reference_id: 'journal-orphan',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-01'),
+      journal_entry: { status: JournalStatus.REVERSED },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [reversedTransaction],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, debit: 1000, credit: 0, running_balance: 1000 },
+        { journal_entry_id: 'journal-orphan', source_type: JournalSourceType.MANUAL, debit: 0, credit: 100, running_balance: 900 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id);
+
+    expect(result.transactions).toHaveLength(1);
+    expect(result.transactions[0].status).toBe(JournalStatus.REVERSED);
+    expect(result.transactions[0].running_balance).toBe(1000);
+  });
+
+  it('orders same-day transactions deterministically by creation time', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const earlier = {
+      id: 'same-day-earlier',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 100,
+      reference_id: 'journal-earlier',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-01'),
+      created_at: new Date('2026-04-01T09:00:00Z'),
+      journal_entry: { status: JournalStatus.POSTED },
+    };
+    const later = {
+      id: 'same-day-later',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.PAYMENT,
+      amount: 25,
+      reference_id: 'journal-later',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-01'),
+      created_at: new Date('2026-04-01T10:00:00Z'),
+      journal_entry: { status: JournalStatus.POSTED },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [later, earlier],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-earlier', source_type: JournalSourceType.MANUAL, debit: 100, credit: 0, running_balance: 100 },
+        { journal_entry_id: 'journal-later', source_type: JournalSourceType.MANUAL, debit: 0, credit: 25, running_balance: 75 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id);
+
+    expect(result.transactions.map((transaction: any) => transaction.id)).toEqual([
+      'same-day-later',
+      'same-day-earlier',
+    ]);
+    expect(result.transactions.map((transaction: any) => transaction.running_balance)).toEqual([75, 100]);
+  });
+
+  it('uses GL-only activity for period opening and closing balances', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const accountTransaction = {
+      id: 'account-day-4',
+      account_id: account.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 10,
+      reference_id: 'journal-day-4',
+      reference_type: 'JOURNAL',
+      transaction_date: new Date('2026-04-04'),
+      created_at: new Date('2026-04-04T09:00:00Z'),
+      journal_entry: { status: JournalStatus.POSTED },
+    };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [accountTransaction],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, posting_date: new Date('2026-04-01'), debit: 1000, credit: 0, running_balance: 1000 },
+        { journal_entry_id: 'journal-before-period', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-02'), debit: 50, credit: 0, running_balance: 1050 },
+        { journal_entry_id: 'journal-gl-only-in-period', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-03'), debit: 0, credit: 20, running_balance: 1030 },
+        { journal_entry_id: 'journal-day-4', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-04'), debit: 10, credit: 0, running_balance: 1040 },
+        { journal_entry_id: 'journal-after-period', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-05'), debit: 0, credit: 100, running_balance: 940 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id, '2026-04-03', '2026-04-04');
+
+    expect(result.opening_balance).toBe(1050);
+    expect(result.closing_balance).toBe(1040);
+    expect(result.transactions).toHaveLength(1);
+    expect(result.transactions[0].running_balance).toBe(1040);
+  });
+
+  it('keeps the GL opening balance when the selected period is empty', async () => {
+    const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
+    const queryBuilder: any = {
+      innerJoinAndMapOne: () => queryBuilder,
+      where: () => queryBuilder,
+      andWhere: () => queryBuilder,
+      orderBy: () => queryBuilder,
+      addOrderBy: () => queryBuilder,
+      getMany: async () => [],
+    };
+    const service = new CashBankService(
+      { findOne: async () => account } as any,
+      { createQueryBuilder: () => queryBuilder } as any,
+      { getLedger: async () => ({ transactions: [
+        { journal_entry_id: 'journal-opening', source_type: JournalSourceType.OPENING, posting_date: new Date('2026-04-01'), debit: 1000, credit: 0, running_balance: 1000 },
+        { journal_entry_id: 'journal-before-period', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-02'), debit: 50, credit: 0, running_balance: 1050 },
+        { journal_entry_id: 'journal-after-period', source_type: JournalSourceType.MANUAL, posting_date: new Date('2026-04-05'), debit: 0, credit: 100, running_balance: 950 },
+      ] }) } as any,
+      {} as any,
+      {} as any,
+    );
+
+    const result = await service.getTransactions(account.id, '2026-04-03', '2026-04-04');
+
+    expect(result.transactions).toEqual([]);
+    expect(result.opening_balance).toBe(1050);
+    expect(result.closing_balance).toBe(1050);
+  });
+
+  it('blocks Cash/Bank deactivation with non-zero balance or pending reconciliation and supports reactivation', async () => {
+    let account: any = {
+      id: 'cb-1',
+      account_name: 'HDFC Reserve',
+      ledger_account_id: 'ledger-1',
+      is_active: true,
+    };
+    let postedBalance = { debit: 500, credit: 0 };
+    let importedCount = 0;
+    let unmatchedCount = 0;
+    let ledgerActive = false;
+
+    const jlQb: any = {
+      leftJoin: () => jlQb,
+      where: () => jlQb,
+      andWhere: () => jlQb,
+      select: () => jlQb,
+      addSelect: () => jlQb,
+      getRawOne: async () => postedBalance,
+    };
+    const bslQb: any = {
+      innerJoin: () => bslQb,
+      where: () => bslQb,
+      andWhere: () => bslQb,
+      getCount: async () => unmatchedCount,
+    };
+    const cbRepo = {
+      findOne: vi.fn(async () => account),
+      save: vi.fn(async (entity: any) => entity),
+    };
+    const manager: any = {
+      getRepository: (entity: any) => {
+        if (entity?.name === 'JournalEntryLine') return { createQueryBuilder: () => jlQb };
+        if (entity?.name === 'BankStatement') return { count: vi.fn(async () => importedCount) };
+        if (entity?.name === 'BankStatementLine') return { createQueryBuilder: () => bslQb };
+        return cbRepo;
+      },
+    };
+    const accountingService = {
+      getAccountById: vi.fn(async () => ({ id: 'ledger-1', account_type: 'ASSET', is_active: ledgerActive })),
+    };
+    const service = new CashBankService(
+      cbRepo as any,
+      {} as any,
+      accountingService as any,
+      {} as any,
+      { transaction: vi.fn(async (cb: any) => cb(manager)) } as any,
+    );
+
+    await expect(service.deactivateAccount('cb-1')).rejects.toThrow('non-zero posted balance');
+    postedBalance = { debit: 500, credit: 500 };
+    importedCount = 1;
+    await expect(service.deactivateAccount('cb-1')).rejects.toThrow('pending bank reconciliation statements');
+    importedCount = 0;
+    unmatchedCount = 1;
+    await expect(service.deactivateAccount('cb-1')).rejects.toThrow('unmatched bank statement lines');
+
+    unmatchedCount = 0;
+    const deactivated = await service.deactivateAccount('cb-1');
+    expect(deactivated.is_active).toBe(false);
+
+    await expect(service.reactivateAccount('cb-1')).rejects.toThrow('Linked asset ledger account must be active');
+    ledgerActive = true;
+    const reactivated = await service.reactivateAccount('cb-1');
+    expect(reactivated.is_active).toBe(true);
   });
 });

@@ -87,8 +87,15 @@ export default function SessionActivityMonitor() {
       try {
         await api.post('/auth/activity');
         lastHeartbeatRef.current = Date.now();
-      } catch (error: any) {
-        if (error?.response?.status === 401) {
+      } catch (error: unknown) {
+        const status =
+          typeof error === 'object' &&
+          error !== null &&
+          'response' in error &&
+          typeof (error as { response?: { status?: unknown } }).response?.status === 'number'
+            ? (error as { response: { status: number } }).response.status
+            : undefined;
+        if (status === 401) {
           useAuthStore.getState().setUser(null);
 
           window.location.replace('/login?session=expired');

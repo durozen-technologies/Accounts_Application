@@ -15,9 +15,71 @@ import { BankStatementCsvMapping, CsvColumnSelector } from './dto/bank-statement
 type ParsedRow = { date: Date; description: string; reference: string | null; debit: number; credit: number; balance: number | null };
 type ParsedCsv = { headers: string[]; suggestedMapping: BankStatementCsvMapping; mapping: BankStatementCsvMapping; rows: ParsedRow[] };
 
+function parseCsvDate(value: string | undefined, rowNumber: number): Date {
+  const raw = value?.trim() || '';
+  const dayFirst = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(raw);
+  const yearFirst = /^(\d{4})-(\d{2})-(\d{2})(?:T(.*))?$/.exec(raw);
+
+  if (yearFirst?.[4] !== undefined) {
+    const isoDate = new Date(raw);
+    if (Number.isNaN(isoDate.getTime())) {
+      throw new BadRequestException(`Invalid bank statement row ${rowNumber}: invalid ISO date`);
+    }
+  }
+
+  const year = Number(yearFirst?.[1] || dayFirst?.[3]);
+  const month = Number(yearFirst?.[2] || dayFirst?.[2]);
+  const day = Number(yearFirst?.[3] || dayFirst?.[1]);
+
+  if ((!dayFirst && !yearFirst) || !Number.isInteger(year) || year < 1900 || year > 9999 || !Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(day) || day < 1 || day > 31) {
+    throw new BadRequestException(`Invalid bank statement row ${rowNumber}: date must be DD-MM-YYYY, DD/MM/YYYY, or YYYY-MM-DD`);
+  }
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    throw new BadRequestException(`Invalid bank statement row ${rowNumber}: date is not a valid calendar date`);
+  }
+  return date;
+}
+
+const MAX_MATCH_TOLERANCE_DAYS = 3;
+
 function dateOnly(value: Date | string): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+  }
   const date = new Date(value);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  if (Number.isNaN(date.getTime())) return '';
+  if (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0
+  ) {
+    return date.toISOString().slice(0, 10);
+  }
+  if (
+    date.getHours() === 0 &&
+    date.getMinutes() === 0 &&
+    date.getSeconds() === 0
+  ) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+function shiftDateOnly(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d + days));
+  return utc.toISOString().slice(0, 10);
+}
+
+function dayDifference(a: string, b: string): number {
+  const [ay, am, ad] = a.split('-').map(Number);
+  const [by, bm, bd] = b.split('-').map(Number);
+  const ms = Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd);
+  return Math.round(ms / 86400000);
 }
 
 @Injectable()
@@ -112,10 +174,19 @@ export class BankReconciliationService {
   private parseMappedMoney(value: string | undefined, rowNumber: number, field: string, required: boolean): number {
     if (value === undefined) throw new BadRequestException(`Invalid bank statement row ${rowNumber}: missing ${field}`);
     const cleaned = value.replace(/[₹â‚¹,\s]/g, '');
-    if (!cleaned && !required) return 0;
+    if (!cleaned) {
+      if (!required) return 0;
+      throw new BadRequestException(`Invalid bank statement row ${rowNumber}: missing ${field}`);
+    }
+    if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
+      throw new BadRequestException(`Invalid bank statement row ${rowNumber}: invalid ${field}`);
+    }
+    if (/\.\d{3,}$/.test(cleaned)) {
+      throw new BadRequestException(`Invalid bank statement row ${rowNumber}: ${field} cannot have more than 2 decimal places`);
+    }
     const number = Number(cleaned);
     if (!Number.isFinite(number)) throw new BadRequestException(`Invalid bank statement row ${rowNumber}: invalid ${field}`);
-    return number;
+    return Number(number.toFixed(2));
   }
 
   private parseDirection(value: string | undefined, rowNumber: number): 'DEBIT' | 'CREDIT' {
@@ -135,7 +206,7 @@ export class BankReconciliationService {
         const index = mapping[field] as number | null | undefined;
         return index === null || index === undefined ? undefined : row[index];
       };
-      const date = new Date(cell('date') || '');
+      const date = parseCsvDate(cell('date'), rowNumber);
       const description = cell('description')?.trim();
       let debit = 0;
       let credit = 0;
@@ -187,7 +258,7 @@ export class BankReconciliationService {
     }
     const moneyValue = (value: string) => value ? Number(value.replace(/[₹,\s]/g, '')) : 0;
     return rows.slice(1).map((row, offset) => {
-      const cells = parse(row); const date = new Date(cells[dateIndex]);
+      const cells = parse(row); const date = parseCsvDate(cells[dateIndex], offset + 2);
       const debit = moneyValue(cells[debitIndex]); const credit = moneyValue(cells[creditIndex]);
       const description = cells[descriptionIndex]?.trim();
       const balance = balanceIndex >= 0 && cells[balanceIndex] ? moneyValue(cells[balanceIndex]) : null;
@@ -205,7 +276,7 @@ export class BankReconciliationService {
       suggested_mapping: document.suggestedMapping,
       mapping: document.mapping,
       rows: document.rows.map((row) => ({
-        date: row.date.toISOString().slice(0, 10),
+        date: dateOnly(row.date),
         description: row.description,
         reference: row.reference,
         debit: row.debit,
@@ -221,14 +292,33 @@ export class BankReconciliationService {
     if (account.account_type === CashBankAccountType.CASH || account.account_type === CashBankAccountType.PETTY_CASH) throw new BadRequestException('Bank statements can only be imported for bank accounts');
     if (!Number.isFinite(openingBalance) || !Number.isFinite(closingBalance)) throw new BadRequestException('Statement balances are required');
     const parsed = this.parseCsvDocument(csv, mapping).rows;
-    const expectedClosing = Number((openingBalance + parsed.reduce((sum, row) => sum + row.credit - row.debit, 0)).toFixed(2));
-    if (expectedClosing !== Number(closingBalance.toFixed(2))) {
+    const expectedClosingCents = Math.round(openingBalance * 100) + parsed.reduce((sum, row) => sum + Math.round(row.credit * 100) - Math.round(row.debit * 100), 0);
+    const expectedClosing = Number((expectedClosingCents / 100).toFixed(2));
+    if (expectedClosingCents !== Math.round(closingBalance * 100)) {
       throw new BadRequestException(`Statement balance does not reconcile; expected closing balance is ${expectedClosing.toFixed(2)}`);
     }
+    let minDate = parsed[0].date;
+    let maxDate = parsed[0].date;
+    for (const row of parsed) {
+      if (row.date.getTime() < minDate.getTime()) minDate = row.date;
+      if (row.date.getTime() > maxDate.getTime()) maxDate = row.date;
+    }
+    const seenHashes = new Set<string>();
+    const hashedRows = parsed.map((row) => {
+      const normalizedDate = dateOnly(row.date);
+      const sourceHash = createHash('sha256')
+        .update([bankAccountId, normalizedDate, row.description, row.reference ?? '', row.debit, row.credit, row.balance ?? ''].join('|'))
+        .digest('hex');
+      if (seenHashes.has(sourceHash)) {
+        throw new ConflictException('Duplicate statement line detected within CSV import');
+      }
+      seenHashes.add(sourceHash);
+      return { row, sourceHash };
+    });
     return this.dataSource.transaction(async (manager) => {
-      const statement = manager.create(BankStatement, { bank_account_id: bankAccountId, period_start: parsed[0].date, period_end: parsed[parsed.length - 1].date, opening_balance: openingBalance, closing_balance: closingBalance, imported_by_id: userId, status: BankStatementStatus.IMPORTED });
+      const statement = manager.create(BankStatement, { bank_account_id: bankAccountId, period_start: minDate, period_end: maxDate, opening_balance: Number(openingBalance.toFixed(2)), closing_balance: Number(closingBalance.toFixed(2)), imported_by_id: userId, status: BankStatementStatus.IMPORTED });
       await manager.save(statement);
-      const entities = parsed.map((row) => manager.create(BankStatementLine, { statement_id: statement.id, transaction_date: row.date, description: row.description, reference_number: row.reference, debit: row.debit, credit: row.credit, balance: row.balance, source_hash: createHash('sha256').update([bankAccountId, row.date.toISOString().slice(0, 10), row.description, row.reference ?? '', row.debit, row.credit, row.balance ?? ''].join('|')).digest('hex'), status: BankStatementLineStatus.UNMATCHED }));
+      const entities = hashedRows.map(({ row, sourceHash }) => manager.create(BankStatementLine, { statement_id: statement.id, transaction_date: row.date, description: row.description, reference_number: row.reference, debit: row.debit, credit: row.credit, balance: row.balance, source_hash: sourceHash, status: BankStatementLineStatus.UNMATCHED }));
       try {
         await manager.save(entities);
       } catch (error) {
@@ -249,7 +339,7 @@ export class BankReconciliationService {
 
   async listStatements(bankAccountId: string) { return this.statements.find({ where: { bank_account_id: bankAccountId }, relations: ['lines'], order: { period_end: 'DESC' } }); }
 
-  async match(lineId: string, journalLineId: string) {
+  async match(lineId: string, journalLineId: string, allowDateTolerance = false) {
     return this.dataSource.transaction(async (manager) => {
       const lineRepo = manager.getRepository(BankStatementLine);
       const line = await lineRepo.createQueryBuilder('line').setLock('pessimistic_write').where('line.id = :id', { id: lineId }).getOne();
@@ -269,10 +359,28 @@ export class BankReconciliationService {
         .getOne();
       if (!statement) throw new NotFoundException('Bank statement not found');
       if (statement.status === BankStatementStatus.RECONCILED) throw new ConflictException('Reconciled bank statements cannot be modified');
+      if (statement.bank_account.is_active === false) throw new BadRequestException('Bank account is inactive');
       if (journalLine.account_id !== statement.bank_account.ledger_account_id) throw new BadRequestException('Journal line does not belong to this bank account');
-      const sameDirectionAmount = line.debit > 0 ? Number(journalLine.credit) : Number(journalLine.debit);
-      const statementAmount = line.debit > 0 ? Number(line.debit) : Number(line.credit);
-      if (dateOnly(line.transaction_date) !== dateOnly(journalLine.journal_entry!.posting_date) || sameDirectionAmount !== statementAmount) throw new BadRequestException('Date, amount, or direction does not match');
+      const statementDebit = Math.round(Number(line.debit) * 100);
+      const statementCredit = Math.round(Number(line.credit) * 100);
+      const isWithdrawal = statementDebit > 0;
+      const sameDirectionCents = isWithdrawal ? Math.round(Number(journalLine.credit) * 100) : Math.round(Number(journalLine.debit) * 100);
+      const oppositeDirectionCents = isWithdrawal ? Math.round(Number(journalLine.debit) * 100) : Math.round(Number(journalLine.credit) * 100);
+      const statementCents = isWithdrawal ? statementDebit : statementCredit;
+      if (oppositeDirectionCents !== 0 || sameDirectionCents !== statementCents) {
+        throw new BadRequestException('Amount or debit/credit direction does not match');
+      }
+      const lineDate = dateOnly(line.transaction_date);
+      const journalDate = dateOnly(journalLine.journal_entry!.posting_date);
+      const dateDiffDays = lineDate && journalDate ? Math.abs(dayDifference(lineDate, journalDate)) : Number.POSITIVE_INFINITY;
+      const allowedDays = allowDateTolerance ? MAX_MATCH_TOLERANCE_DAYS : 0;
+      if (dateDiffDays > allowedDays) {
+        throw new BadRequestException(
+          allowDateTolerance
+            ? `Posting date must be within ±${MAX_MATCH_TOLERANCE_DAYS} days of the statement date`
+            : 'Transaction date does not match statement line date',
+        );
+      }
       const duplicate = await lineRepo.findOne({ where: { matched_journal_line_id: journalLineId } });
       if (duplicate) throw new ConflictException('Journal line is already matched to another statement line');
       line.status = BankStatementLineStatus.MATCHED; line.matched_journal_line_id = journalLineId; line.matched_at = new Date();
@@ -288,23 +396,53 @@ export class BankReconciliationService {
     });
   }
 
-  async candidates(lineId: string) {
+  async candidates(lineId: string, toleranceDays = 0) {
+    if (!Number.isInteger(toleranceDays) || toleranceDays < 0 || toleranceDays > MAX_MATCH_TOLERANCE_DAYS) {
+      throw new BadRequestException(`Tolerance days must be an integer between 0 and ${MAX_MATCH_TOLERANCE_DAYS}`);
+    }
     const line = await this.lines.findOne({ where: { id: lineId }, relations: ['statement', 'statement.bank_account'] });
     if (!line) throw new NotFoundException('Statement line not found');
+    if (line.statement?.status === BankStatementStatus.RECONCILED) {
+      throw new ConflictException('Reconciled bank statements cannot be modified');
+    }
+    if (line.statement?.bank_account?.is_active === false) {
+      throw new BadRequestException('Bank account is inactive');
+    }
     if (line.status === BankStatementLineStatus.MATCHED) return [];
-    const amount = line.debit > 0 ? Number(line.debit) : Number(line.credit);
+    const rawDebit = Number(line.debit);
+    const rawCredit = Number(line.credit);
+    const amount = Number((rawDebit > 0 ? rawDebit : rawCredit).toFixed(2));
+    const statementDate = line.transaction_date ? dateOnly(line.transaction_date) : '';
     const qb = this.dataSource.getRepository(JournalEntryLine).createQueryBuilder('line')
       .leftJoinAndSelect('line.journal_entry', 'entry')
       .innerJoin(BankStatementLine, 'statement_line', 'statement_line.id = :statementLineId', { statementLineId: lineId })
       .innerJoin(BankStatement, 'statement', 'statement.id = statement_line.statement_id')
       .innerJoin(CashBankAccount, 'bank_account', 'bank_account.id = statement.bank_account_id')
       .where('line.account_id = bank_account.ledger_account_id')
-      .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
-      .andWhere('entry.posting_date = statement_line.transaction_date')
-      .andWhere(line.debit > 0 ? 'line.credit = :amount' : 'line.debit = :amount', { amount })
+      .andWhere('entry.status = :status', { status: JournalStatus.POSTED });
+    if (toleranceDays === 0) {
+      qb.andWhere('entry.posting_date = statement_line.transaction_date');
+    } else {
+      if (!statementDate) {
+        throw new BadRequestException('Statement line date is missing');
+      }
+      qb.andWhere('entry.posting_date >= :minDate', { minDate: shiftDateOnly(statementDate, -toleranceDays) })
+        .andWhere('entry.posting_date <= :maxDate', { maxDate: shiftDateOnly(statementDate, toleranceDays) });
+    }
+    qb.andWhere(rawDebit > 0 ? 'line.credit = :amount' : 'line.debit = :amount', { amount })
       .andWhere('NOT EXISTS (SELECT 1 FROM bank_statement_lines used WHERE used.matched_journal_line_id = line.id)')
       .orderBy('entry.entry_number', 'ASC');
-    return qb.getMany();
+    const results = await qb.getMany();
+    return results
+      .map((candidate) => {
+        const entryDate = candidate.journal_entry?.posting_date ? dateOnly(candidate.journal_entry.posting_date) : '';
+        const diff = statementDate && entryDate ? dayDifference(entryDate, statementDate) : 0;
+        return Object.assign(candidate, {
+          date_diff_days: diff,
+          match_type: diff === 0 ? 'EXACT' : 'TOLERANCE',
+        });
+      })
+      .sort((a, b) => Math.abs(a.date_diff_days) - Math.abs(b.date_diff_days));
   }
 
   async unmatch(lineId: string) {
@@ -347,7 +485,9 @@ export class BankReconciliationService {
       if (!Number.isFinite(openingBalance) || !Number.isFinite(closingBalance)) {
         throw new BadRequestException('Statement opening and closing balances must be finite numbers');
       }
-      if (new Date(statement.period_start) > new Date(statement.period_end)) {
+      const periodStart = dateOnly(statement.period_start);
+      const periodEnd = dateOnly(statement.period_end);
+      if (!periodStart || !periodEnd || periodStart > periodEnd) {
         throw new BadRequestException('Statement period is invalid');
       }
 
@@ -357,11 +497,11 @@ export class BankReconciliationService {
       for (const line of statementLines) {
         const debit = Number(line.debit);
         const credit = Number(line.credit);
-        const date = new Date(line.transaction_date);
+        const lineDate = dateOnly(line.transaction_date);
         if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0 || (debit > 0 && credit > 0)) {
           throw new BadRequestException(`Statement line ${line.id} has an invalid debit/credit amount`);
         }
-        if (Number.isNaN(date.getTime()) || date < new Date(statement.period_start) || date > new Date(statement.period_end)) {
+        if (!lineDate || lineDate < periodStart || lineDate > periodEnd) {
           throw new BadRequestException(`Statement line ${line.id} is outside the statement period`);
         }
       }
@@ -371,6 +511,9 @@ export class BankReconciliationService {
         relations: ['ledger_account'],
       });
       if (!account) throw new NotFoundException('Cash/Bank account not found');
+      if (account.is_active === false) {
+        throw new BadRequestException('Cash/Bank account is inactive');
+      }
       if (!account.ledger_account || account.ledger_account.account_type !== AccountType.ASSET) {
         throw new BadRequestException('Cash/Bank account must be linked to an asset ledger account');
       }
@@ -384,8 +527,8 @@ export class BankReconciliationService {
 
       const ledger = await this.accountingService.getLedger(
         account.ledger_account_id,
-        dateOnly(statement.period_start),
-        dateOnly(statement.period_end),
+        periodStart,
+        periodEnd,
       );
       const ledgerLineIds = ledger.transactions.map((transaction) => transaction.id);
       const postedJournalLineIds = new Set<string>();
@@ -394,7 +537,9 @@ export class BankReconciliationService {
           .createQueryBuilder('line')
           .leftJoin('line.journal_entry', 'entry')
           .where('line.id IN (:...ids)', { ids: ledgerLineIds })
-          .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
+          .andWhere('entry.status IN (:...statuses)', {
+            statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+          })
           .select('line.id', 'id')
           .getRawMany();
         postedLines.forEach((row: { id: string }) => postedJournalLineIds.add(row.id));
@@ -404,9 +549,28 @@ export class BankReconciliationService {
           .map((line) => line.matched_journal_line_id)
           .filter((id): id is string => Boolean(id)),
       );
-      const unmatchedStatementNet = statementLines
-        .filter((line) => line.status !== BankStatementLineStatus.MATCHED)
-        .reduce((sum, line) => sum + Number(line.credit) - Number(line.debit), 0);
+      const unmatchedStatementLines = statementLines.filter(
+        (line) => line.status !== BankStatementLineStatus.MATCHED,
+      );
+      const unmatchedStatementNet = Number(
+        unmatchedStatementLines
+          .reduce((sum, line) => sum + Number(line.credit) - Number(line.debit), 0)
+          .toFixed(2),
+      );
+      if (unmatchedStatementLines.length > 0) {
+        throw new BadRequestException(
+          `Cannot complete reconciliation: ${unmatchedStatementLines.length} bank statement row(s) remain unmatched (net ${unmatchedStatementNet.toFixed(2)})`,
+        );
+      }
+
+      const bookOpeningBalance = Number(Number(ledger.brought_forward_balance || 0).toFixed(2));
+      const openingDifference = Number((bookOpeningBalance - openingBalance).toFixed(2));
+      if (openingDifference !== 0) {
+        throw new BadRequestException(
+          `Statement opening balance (${openingBalance.toFixed(2)}) does not match book opening balance (${bookOpeningBalance.toFixed(2)}); difference is ${openingDifference.toFixed(2)}`,
+        );
+      }
+
       const outstandingBookTransactions = ledger.transactions
         .filter((transaction) => postedJournalLineIds.has(transaction.id))
         .filter((transaction) => !matchedJournalLineIds.has(transaction.id));
@@ -414,8 +578,7 @@ export class BankReconciliationService {
         (sum, transaction) => sum + Number(transaction.debit) - Number(transaction.credit),
         0,
       );
-      const openingDifference = Number((Number(ledger.brought_forward_balance || 0) - openingBalance).toFixed(2));
-      const adjustedStatementBalance = Number((closingBalance - unmatchedStatementNet + outstandingBookNet + openingDifference).toFixed(2));
+      const adjustedStatementBalance = Number((closingBalance + outstandingBookNet).toFixed(2));
       const bookClosingBalance = Number(Number(ledger.closing_balance || 0).toFixed(2));
       const difference = Number((bookClosingBalance - adjustedStatementBalance).toFixed(2));
       if (difference !== 0) {

@@ -1,7 +1,14 @@
-import { Injectable, BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { TaxRate } from './entities/tax-rate.entity';
+import { TaxType } from '../../shared/enums/tax-type.enum';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 
@@ -13,6 +20,8 @@ import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { VendorBillItcClassification } from './entities/vendor-bill-itc-classification.entity';
 import { ItcStatus } from './entities/itc-status.enum';
+import { FinancialYear } from '../company/entities/financial-year.entity';
+import { AuditService } from '../audit/audit.service';
 
 @Injectable()
 export class GstService {
@@ -33,10 +42,76 @@ export class GstService {
     private readonly accountRepository: Repository<ChartOfAccounts>,
     @InjectRepository(VendorBillItcClassification)
     private readonly itcRepository: Repository<VendorBillItcClassification>,
+    @Optional()
+    @InjectRepository(FinancialYear)
+    private readonly financialYearRepository?: Repository<FinancialYear>,
+    @Optional()
+    private readonly auditService?: AuditService,
   ) {}
 
   private round(value: number): number {
     return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  private allocateBillCess(
+    cess: number,
+    items: Array<{
+      cess_amount?: number | string | null;
+      eligible_itc?: boolean;
+    }>,
+  ): { eligible: number; ineligible: number } | null {
+    const roundedCess = this.round(cess);
+    if (!Number.isFinite(cess) || roundedCess < 0) {
+      return null;
+    }
+
+    if (items.length === 0) {
+      return roundedCess === 0 ? { eligible: 0, ineligible: 0 } : null;
+    }
+
+    const itemCess = items.map((item) => {
+      if (
+        item.cess_amount === null ||
+        item.cess_amount === undefined ||
+        (typeof item.cess_amount === 'string' && !item.cess_amount.trim())
+      ) {
+        return null;
+      }
+
+      const value = Number(item.cess_amount);
+      return Number.isFinite(value) && value >= 0
+        ? this.round(value)
+        : null;
+    });
+
+    if (itemCess.some((value) => value === null)) {
+      return null;
+    }
+
+    const itemCessTotal = this.round(
+      itemCess.reduce((total, value) => total + (value || 0), 0),
+    );
+
+    if (itemCessTotal !== roundedCess) {
+      return null;
+    }
+
+    if (roundedCess === 0) {
+      return { eligible: 0, ineligible: 0 };
+    }
+
+    const eligible = this.round(
+      items.reduce(
+        (total, item, index) =>
+          total + (item.eligible_itc === false ? 0 : itemCess[index] || 0),
+        0,
+      ),
+    );
+
+    return {
+      eligible,
+      ineligible: this.round(roundedCess - eligible),
+    };
   }
 
   async getTaxRates(): Promise<TaxRate[]> {
@@ -45,48 +120,255 @@ export class GstService {
     });
   }
 
-  async createTaxRate(data: Partial<TaxRate>): Promise<TaxRate> {
-    if (!data.tax_type || !data.effective_from || data.rate === undefined || data.rate === null) {
-      throw new BadRequestException('Tax type, rate, and effective-from date are required');
-    }
-    const effectiveFrom = new Date(data.effective_from);
-    const effectiveTo = data.effective_to ? new Date(data.effective_to) : null;
+  private assertTaxRateDatesAndBounds(
+    rateValue: number,
+    effectiveFrom: Date,
+    effectiveTo: Date | null,
+  ) {
     if (Number.isNaN(effectiveFrom.getTime()) || (effectiveTo && Number.isNaN(effectiveTo.getTime()))) {
       throw new BadRequestException('Invalid tax-rate effective dates');
     }
     if (effectiveTo && effectiveTo < effectiveFrom) {
       throw new BadRequestException('Effective-to date cannot precede effective-from date');
     }
-    if (!Number.isFinite(Number(data.rate)) || Number(data.rate) < 0) {
-      throw new BadRequestException('Tax rate must be a non-negative number');
+    if (!Number.isFinite(rateValue) || rateValue < 0 || rateValue > 100) {
+      throw new BadRequestException('Tax rate must be between 0 and 100');
     }
+  }
+
+  private async ensureNoOverlappingTaxRate(params: {
+    excludeId?: string;
+    taxType: TaxType;
+    taxName: string;
+    rateValue: number;
+    hsnSac: string | null;
+    effectiveFrom: Date;
+    effectiveTo: Date | null;
+  }) {
     const existing = await this.taxRateRepository.find({
-      where: { tax_type: data.tax_type, is_active: true },
+      where: { tax_type: params.taxType, is_active: true },
     });
-    const sameScope = existing.filter((rate) => !data.hsn_sac || !rate.hsn_sac || rate.hsn_sac === data.hsn_sac);
+    const normalizedName = params.taxName.trim().toLowerCase();
+    const newStart = this.toDateOnly(params.effectiveFrom);
+    const newEnd = params.effectiveTo ? this.toDateOnly(params.effectiveTo) : '9999-12-31';
+
+    const sameScope = existing.filter((rate) => {
+      if (params.excludeId && rate.id === params.excludeId) return false;
+      const existingHsn = rate.hsn_sac?.trim() || null;
+      if (existingHsn !== params.hsnSac) return false;
+      return (
+        Number(rate.rate) === params.rateValue ||
+        (rate.tax_name?.trim().toLowerCase() || '') === normalizedName
+      );
+    });
+
     const overlaps = sameScope.some((rate) => {
-      const existingFrom = new Date(rate.effective_from);
-      const existingTo = rate.effective_to ? new Date(rate.effective_to) : null;
-      return existingFrom <= (effectiveTo || new Date('9999-12-31')) &&
-        (!existingTo || existingTo >= effectiveFrom);
+      const existingFrom = this.toDateOnly(rate.effective_from);
+      const existingTo = rate.effective_to ? this.toDateOnly(rate.effective_to) : '9999-12-31';
+      return existingFrom <= newEnd && existingTo >= newStart;
     });
     if (overlaps) throw new ConflictException('An active tax rate already covers this effective period');
-    const rate = this.taxRateRepository.create(data);
+  }
+
+  async createTaxRate(data: Partial<TaxRate>): Promise<TaxRate> {
+    if (!data.tax_type || !data.effective_from || data.rate === undefined || data.rate === null) {
+      throw new BadRequestException('Tax type, rate, and effective-from date are required');
+    }
+    const taxName = data.tax_name?.trim();
+    if (!taxName) {
+      throw new BadRequestException('Tax name is required');
+    }
+    const rateValue = Number(data.rate);
+    const effectiveFrom = new Date(data.effective_from);
+    const effectiveTo = data.effective_to ? new Date(data.effective_to) : null;
+    this.assertTaxRateDatesAndBounds(rateValue, effectiveFrom, effectiveTo);
+
+    const normalizedHsn = data.hsn_sac?.trim() || null;
+    if (data.is_active !== false) {
+      await this.ensureNoOverlappingTaxRate({
+        taxType: data.tax_type,
+        taxName,
+        rateValue,
+        hsnSac: normalizedHsn,
+        effectiveFrom,
+        effectiveTo,
+      });
+    }
+
+    const rate = this.taxRateRepository.create({
+      ...data,
+      tax_name: taxName,
+      rate: rateValue,
+      hsn_sac: normalizedHsn as any,
+      effective_from: effectiveFrom,
+      effective_to: effectiveTo as any,
+    });
     return this.taxRateRepository.save(rate);
   }
 
-  async getEffectiveTaxRate(taxType: any, date: string, hsnSac?: string) {
-    const when = new Date(date);
-    if (Number.isNaN(when.getTime())) throw new BadRequestException('Invalid effective date');
+  async updateTaxRate(id: string, data: Partial<TaxRate>): Promise<TaxRate> {
+    const existing = await this.taxRateRepository.findOne({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Tax rate not found');
+    }
+    const nextName = data.tax_name !== undefined ? data.tax_name.trim() : existing.tax_name;
+    if (!nextName) {
+      throw new BadRequestException('Tax name cannot be empty');
+    }
+    const nextRate = data.rate !== undefined ? Number(data.rate) : Number(existing.rate);
+    const nextFrom = data.effective_from !== undefined ? new Date(data.effective_from) : new Date(existing.effective_from);
+    const nextTo = data.effective_to !== undefined
+      ? (data.effective_to ? new Date(data.effective_to) : null)
+      : (existing.effective_to ? new Date(existing.effective_to) : null);
+    const nextHsn = data.hsn_sac !== undefined ? (data.hsn_sac?.trim() || null) : (existing.hsn_sac?.trim() || null);
+    const nextActive = data.is_active !== undefined ? Boolean(data.is_active) : existing.is_active;
+
+    this.assertTaxRateDatesAndBounds(nextRate, nextFrom, nextTo);
+    if (nextActive) {
+      await this.ensureNoOverlappingTaxRate({
+        excludeId: id,
+        taxType: existing.tax_type,
+        taxName: nextName,
+        rateValue: nextRate,
+        hsnSac: nextHsn,
+        effectiveFrom: nextFrom,
+        effectiveTo: nextTo,
+      });
+    }
+
+    existing.tax_name = nextName;
+    existing.rate = nextRate;
+    existing.hsn_sac = nextHsn as any;
+    existing.effective_from = nextFrom;
+    existing.effective_to = nextTo as any;
+    existing.is_active = nextActive;
+    return this.taxRateRepository.save(existing);
+  }
+
+  private async resolveReportDateRange(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ): Promise<{ startDate?: string; endDate?: string }> {
+    const cleanStart = startDate?.trim() || undefined;
+    const cleanEnd = endDate?.trim() || undefined;
+    if (cleanStart && cleanEnd && cleanStart > cleanEnd) {
+      throw new BadRequestException('Start date cannot be later than end date');
+    }
+    if (!financialYearId || !this.financialYearRepository) {
+      return { startDate: cleanStart, endDate: cleanEnd };
+    }
+    const fy = await this.financialYearRepository.findOne({ where: { id: financialYearId } });
+    if (!fy) {
+      throw new NotFoundException('Financial year not found');
+    }
+    const fyStart = this.toDateOnly(fy.start_date);
+    const fyEnd = this.toDateOnly(fy.end_date);
+    return {
+      startDate: cleanStart && cleanStart > fyStart ? cleanStart : fyStart,
+      endDate: cleanEnd && cleanEnd < fyEnd ? cleanEnd : fyEnd,
+    };
+  }
+
+  private toDateOnly(value: Date | string): string {
+    if (value instanceof Date) {
+      const year = value.getFullYear();
+      const month = String(value.getMonth() + 1).padStart(2, '0');
+      const day = String(value.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    }
+    return String(value).slice(0, 10);
+  }
+
+  async getEffectiveTaxRate(
+    taxType: any,
+    date: string,
+    hsnSac?: string,
+    rate?: number,
+    taxName?: string,
+  ) {
+    if (!taxType || !Object.values(TaxType).includes(taxType as TaxType)) {
+      throw new BadRequestException(
+        `Invalid tax type. Allowed values: ${Object.values(TaxType).join(', ')}`,
+      );
+    }
+
+    if (!date || Number.isNaN(new Date(date).getTime())) {
+      throw new BadRequestException('Invalid effective date');
+    }
+
+    if (rate !== undefined && (!Number.isFinite(rate) || rate < 0)) {
+      throw new BadRequestException('Tax rate filter must be a non-negative number');
+    }
+
+    const targetDate = String(date).slice(0, 10);
+    const normalizedHsn = hsnSac?.trim() || undefined;
+    const normalizedTaxName = taxName?.trim().toLowerCase() || undefined;
+
     const rates = await this.taxRateRepository.find({
       where: { tax_type: taxType, is_active: true },
       order: { effective_from: 'DESC' },
     });
-    return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac)) || null;
+
+    const candidates = rates
+      .filter((item) => {
+        const from = this.toDateOnly(item.effective_from);
+        const to = item.effective_to ? this.toDateOnly(item.effective_to) : null;
+        if (from > targetDate || (to && to < targetDate)) {
+          return false;
+        }
+        if (normalizedHsn && item.hsn_sac && item.hsn_sac !== normalizedHsn) {
+          return false;
+        }
+        if (!normalizedHsn && item.hsn_sac) {
+          return false;
+        }
+        if (rate !== undefined && Math.abs(Number(item.rate) - rate) > 0.001) {
+          return false;
+        }
+        if (
+          normalizedTaxName &&
+          (item.tax_name || '').trim().toLowerCase() !== normalizedTaxName
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aExactHsn = normalizedHsn && a.hsn_sac === normalizedHsn ? 1 : 0;
+        const bExactHsn = normalizedHsn && b.hsn_sac === normalizedHsn ? 1 : 0;
+        if (aExactHsn !== bExactHsn) return bExactHsn - aExactHsn;
+        const aFrom = this.toDateOnly(a.effective_from);
+        const bFrom = this.toDateOnly(b.effective_from);
+        if (aFrom !== bFrom) return bFrom.localeCompare(aFrom);
+        const rateDiff = Number(a.rate) - Number(b.rate);
+        if (rateDiff !== 0) return rateDiff;
+        return (a.tax_name || '').localeCompare(b.tax_name || '');
+      });
+
+    if (candidates.length === 0) {
+      throw new NotFoundException(
+        'No active tax rate found for the specified criteria',
+      );
+    }
+
+    return candidates[0];
   }
 
   // GSTR-1 SALES REGISTER REPORT
-  async getGstr1Report(startDate?: string, endDate?: string) {
+  async getGstr1Report(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    const resolvedRange = await this.resolveReportDateRange(
+      startDate,
+      endDate,
+      financialYearId,
+    );
+    const effectiveStartDate = resolvedRange.startDate;
+    const effectiveEndDate = resolvedRange.endDate;
+
     const query = this.invoiceRepository
       .createQueryBuilder('inv')
       .leftJoinAndSelect('inv.customer', 'customer')
@@ -98,15 +380,15 @@ export class GstService {
         cancelled: InvoiceStatus.CANCELLED,
       });
 
-    if (startDate) {
+    if (effectiveStartDate) {
       query.andWhere('inv.invoice_date >= :startDate', {
-        startDate,
+        startDate: effectiveStartDate,
       });
     }
 
-    if (endDate) {
+    if (effectiveEndDate) {
       query.andWhere('inv.invoice_date <= :endDate', {
-        endDate,
+        endDate: effectiveEndDate,
       });
     }
 
@@ -169,8 +451,8 @@ export class GstService {
 
     const creditNoteQuery = this.creditNoteRepository.createQueryBuilder('cn')
       .where('cn.status != :cancelled', { cancelled: 'CANCELLED' });
-    if (startDate) creditNoteQuery.andWhere('cn.credit_note_date >= :startDate', { startDate });
-    if (endDate) creditNoteQuery.andWhere('cn.credit_note_date <= :endDate', { endDate });
+    if (effectiveStartDate) creditNoteQuery.andWhere('cn.credit_note_date >= :startDate', { startDate: effectiveStartDate });
+    if (effectiveEndDate) creditNoteQuery.andWhere('cn.credit_note_date <= :endDate', { endDate: effectiveEndDate });
     const creditNotes = await creditNoteQuery.getMany();
     const creditNoteTotals = creditNotes.reduce((totals, note) => ({
       taxable: totals.taxable + Number(note.taxable_amount || 0),
@@ -237,10 +519,22 @@ export class GstService {
 
   // GSTR-3B SUMMARY REPORT
   // Output Tax vs Eligible Input Tax Credit
-  async getGstr3bReport(startDate?: string, endDate?: string) {
-    const gstr1 = await this.getGstr1Report(
+  async getGstr3bReport(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    const resolvedRange = await this.resolveReportDateRange(
       startDate,
       endDate,
+      financialYearId,
+    );
+    const effectiveStartDate = resolvedRange.startDate;
+    const effectiveEndDate = resolvedRange.endDate;
+
+    const gstr1 = await this.getGstr1Report(
+      effectiveStartDate,
+      effectiveEndDate,
     );
 
     // Only posted / partially paid / paid vendor bills
@@ -255,15 +549,15 @@ export class GstService {
         ],
       });
 
-    if (startDate) {
+    if (effectiveStartDate) {
       billQuery.andWhere('bill.bill_date >= :startDate', {
-        startDate,
+        startDate: effectiveStartDate,
       });
     }
 
-    if (endDate) {
+    if (effectiveEndDate) {
       billQuery.andWhere('bill.bill_date <= :endDate', {
-        endDate,
+        endDate: effectiveEndDate,
       });
     }
 
@@ -282,6 +576,11 @@ export class GstService {
     let ineligibleCgst = 0;
     let ineligibleSgst = 0;
     let ineligibleIgst = 0;
+    let unreviewedTaxable = 0;
+    let unreviewedCgst = 0;
+    let unreviewedSgst = 0;
+    let unreviewedIgst = 0;
+    let unreviewedCess = 0;
     let blockedTaxable = 0;
     let blockedCgst = 0;
     let blockedSgst = 0;
@@ -332,10 +631,12 @@ export class GstService {
             itmSgst += Number(item.sgst_amount) || 0;
             itmIgst += Number(item.igst_amount) || 0;
           }
-          if (billHasEligibleItem) {
-            itmCess += cess;
+          const cessAllocation = this.allocateBillCess(cess, b.items);
+          if (cessAllocation) {
+            if (billHasEligibleItem) itmCess += cessAllocation.eligible;
+            ineligibleCess += cessAllocation.ineligible;
           } else {
-            ineligibleCess += cess;
+            unreviewedCess += cess;
           }
         } else {
           eligibleItemCount += 1;
@@ -343,7 +644,12 @@ export class GstService {
           itmCgst += cgst;
           itmSgst += sgst;
           itmIgst += igst;
-          itmCess += cess;
+          const cessAllocation = this.allocateBillCess(cess, []);
+          if (cessAllocation) {
+            itmCess += cessAllocation.eligible;
+          } else {
+            unreviewedCess += cess;
+          }
         }
       } else if (status === ItcStatus.INELIGIBLE) {
         ineligibleItemCount += Array.isArray(b.items) && b.items.length > 0 ? b.items.length : 1;
@@ -352,12 +658,18 @@ export class GstService {
         ineligibleSgst += sgst;
         ineligibleIgst += igst;
         ineligibleCess += cess;
-      } else {
+      } else if (status === ItcStatus.BLOCKED) {
         blockedTaxable += taxable;
         blockedCgst += cgst;
         blockedSgst += sgst;
         blockedIgst += igst;
         blockedCess += cess;
+      } else {
+        unreviewedTaxable += taxable;
+        unreviewedCgst += cgst;
+        unreviewedSgst += sgst;
+        unreviewedIgst += igst;
+        unreviewedCess += cess;
       }
     }
 
@@ -379,6 +691,10 @@ export class GstService {
     const cgstPayable = netCgst > 0 ? netCgst : 0;
     const sgstPayable = netSgst > 0 ? netSgst : 0;
     const igstPayable = netIgst > 0 ? netIgst : 0;
+    const hasExcludedItc = Boolean(
+      unreviewedTaxable || unreviewedCgst || unreviewedSgst || unreviewedIgst || unreviewedCess ||
+      blockedTaxable || blockedCgst || blockedSgst || blockedIgst || blockedCess,
+    );
 
     return {
       output_tax: {
@@ -409,6 +725,14 @@ export class GstService {
         total_itc: this.round(ineligibleCgst + ineligibleSgst + ineligibleIgst + ineligibleCess),
       },
       unreviewed_itc: {
+        taxable_value: this.round(unreviewedTaxable),
+        cgst: this.round(unreviewedCgst),
+        sgst: this.round(unreviewedSgst),
+        igst: this.round(unreviewedIgst),
+        cess: this.round(unreviewedCess),
+        total_itc: this.round(unreviewedCgst + unreviewedSgst + unreviewedIgst + unreviewedCess),
+      },
+      blocked_itc: {
         taxable_value: this.round(blockedTaxable),
         cgst: this.round(blockedCgst),
         sgst: this.round(blockedSgst),
@@ -416,10 +740,9 @@ export class GstService {
         cess: this.round(blockedCess),
         total_itc: this.round(blockedCgst + blockedSgst + blockedIgst + blockedCess),
       },
-      itc_warning:
-        blockedTaxable || blockedCgst || blockedSgst || blockedIgst || blockedCess
-          ? 'Unreviewed and blocked vendor bills are excluded from eligible ITC until accountant review.'
-          : undefined,
+      itc_warning: hasExcludedItc
+        ? 'Unreviewed and blocked vendor bills are excluded from eligible ITC until accountant review.'
+        : undefined,
       purchase_reverse_charge_liability: {
         invoice_count: rcmPurchaseCount,
         cgst: this.round(rcmPurchaseCgst),
@@ -448,20 +771,57 @@ export class GstService {
     };
   }
 
-  async classifyVendorBill(vendorBillId: string, status: ItcStatus, userId: string, notes?: string) {
+  async classifyVendorBill(
+    vendorBillId: string,
+    status: ItcStatus,
+    userId: string,
+    notes?: string,
+    ipAddress?: string,
+  ) {
     if (!Object.values(ItcStatus).includes(status) || status === ItcStatus.UNREVIEWED) {
       throw new BadRequestException('A reviewed vendor bill must be ELIGIBLE, INELIGIBLE, or BLOCKED');
     }
     const bill = await this.billRepository.findOne({ where: { id: vendorBillId } });
     if (!bill) throw new BadRequestException('Vendor bill not found');
-    let classification = await this.itcRepository.findOne({ where: { vendor_bill_id: vendorBillId } });
-    classification = classification || this.itcRepository.create({ vendor_bill_id: vendorBillId });
-    classification.status = status; classification.reviewed_by_id = userId; classification.reviewed_at = new Date(); classification.notes = notes || null;
-    return this.itcRepository.save(classification);
+    const existing = await this.itcRepository.findOne({ where: { vendor_bill_id: vendorBillId } });
+    const previousStatus = existing?.status || ItcStatus.UNREVIEWED;
+    const classification = existing || this.itcRepository.create({ vendor_bill_id: vendorBillId });
+    classification.status = status;
+    classification.reviewed_by_id = userId;
+    classification.reviewed_at = new Date();
+    classification.notes = notes || null;
+    const saved = await this.itcRepository.save(classification);
+    if (this.auditService) {
+      await this.auditService.log({
+        user_id: userId || null,
+        action: 'CLASSIFY_ITC',
+        entity_type: 'VENDOR_BILL',
+        entity_id: vendorBillId,
+        old_values: { status: previousStatus },
+        new_values: { status, notes: classification.notes },
+        ip_address: ipAddress || null,
+      });
+    }
+    return saved;
   }
 
-  async getGstSummary(startDate?: string, endDate?: string) {
-    const [gstr1, gstr3b] = await Promise.all([this.getGstr1Report(startDate, endDate), this.getGstr3bReport(startDate, endDate)]);
+  async getGstSummary(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    const resolvedRange = await this.resolveReportDateRange(
+      startDate,
+      endDate,
+      financialYearId,
+    );
+    const effectiveStartDate = resolvedRange.startDate;
+    const effectiveEndDate = resolvedRange.endDate;
+
+    const [gstr1, gstr3b] = await Promise.all([
+      this.getGstr1Report(effectiveStartDate, effectiveEndDate),
+      this.getGstr3bReport(effectiveStartDate, effectiveEndDate),
+    ]);
     const accountCodes = ['1200', '1201', '1202', '2100', '2101', '2102'];
     const accounts = await this.accountRepository.find({ where: accountCodes.map((code) => ({ code })) });
     const ledger = await Promise.all(accounts.map(async (account) => {
@@ -469,12 +829,24 @@ export class GstService {
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accountId', { accountId: account.id })
         .andWhere('entry.status IN (:...statuses)', { statuses: [JournalStatus.POSTED, JournalStatus.REVERSED] });
-      if (startDate) query.andWhere('entry.posting_date >= :startDate', { startDate });
-      if (endDate) query.andWhere('entry.posting_date <= :endDate', { endDate });
+      if (effectiveStartDate) query.andWhere('entry.posting_date >= :startDate', { startDate: effectiveStartDate });
+      if (effectiveEndDate) query.andWhere('entry.posting_date <= :endDate', { endDate: effectiveEndDate });
+      if (financialYearId) query.andWhere('entry.financial_year_id = :financialYearId', { financialYearId });
       const totals = await query.select('COALESCE(SUM(line.debit), 0)', 'debit').addSelect('COALESCE(SUM(line.credit), 0)', 'credit').getRawOne();
-      return { code: account.code, name: account.name, debit: Number(totals.debit), credit: Number(totals.credit) };
+      return {
+        code: account.code,
+        name: account.name,
+        debit: this.round(Number(totals.debit) || 0),
+        credit: this.round(Number(totals.credit) || 0),
+      };
     }));
-    const ledgerTotals = ledger.reduce((totals, row) => ({ debit: totals.debit + row.debit, credit: totals.credit + row.credit }), { debit: 0, credit: 0 });
+    const ledgerTotals = ledger.reduce(
+      (totals, row) => ({
+        debit: this.round(totals.debit + row.debit),
+        credit: this.round(totals.credit + row.credit),
+      }),
+      { debit: 0, credit: 0 },
+    );
     const ledgerByCode = new Map(ledger.map((row) => [row.code, row]));
     const liabilityBalance = (code: string) => {
       const row = ledgerByCode.get(code);

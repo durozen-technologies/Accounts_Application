@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import axios from 'axios';
 
 import { Bell } from 'lucide-react';
 
@@ -15,8 +16,12 @@ import { useAuthStore } from '../../store/auth.store';
 
 import NotificationDropdown from './NotificationDropdown';
 
-function getNotificationData(response: any) {
-  return response.data?.data ?? response.data;
+function getNotificationData<T = { unread_count?: number }>(response: { data?: { data?: T } | T }): T | undefined {
+  const outer = response.data;
+  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
+    return outer.data;
+  }
+  return outer as T | undefined;
 }
 
 export default function NotificationBell() {
@@ -44,6 +49,16 @@ export default function NotificationBell() {
         Math.max(0, Number(result?.unread_count) || 0),
       );
     } catch (error) {
+      // The API interceptor handles expired sessions and redirects to login.
+      // Do not report that expected 401 as a notification network failure.
+      if (
+        axios.isAxiosError(error) &&
+        error.response?.status === 401
+      ) {
+        setUnreadCount(0);
+        return;
+      }
+
       console.error(
         'Unable to load unread notification count:',
         error,
@@ -55,19 +70,30 @@ export default function NotificationBell() {
   useEffect(() => {
     if (isLoading) return;
 
+    let active = true;
     if (!user) {
-      setUnreadCount(0);
-      setIsOpen(false);
-      return;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setUnreadCount(0);
+        setIsOpen(false);
+      });
+      return () => {
+        active = false;
+      };
     }
 
-    void loadUnreadCount();
+    void Promise.resolve().then(() => {
+      if (active) void loadUnreadCount();
+    });
 
     const interval = window.setInterval(() => {
       void loadUnreadCount();
     }, 30000);
 
-    return () => window.clearInterval(interval);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [user, isLoading, loadUnreadCount]);
 
   // Close dropdown when clicking outside or pressing Escape

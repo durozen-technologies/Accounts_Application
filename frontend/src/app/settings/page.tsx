@@ -5,8 +5,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
-import api from '../../lib/api';
-import { useAuthStore } from '../../store/auth.store';
+import api, { getApiErrorMessage } from '../../lib/api';
+import { useAuthStore, type User } from '../../store/auth.store';
 import { useFinancialYearStore } from '../../store/financial-year.store';
 
 import {
@@ -172,7 +172,7 @@ export default function SettingsPage() {
     (state) => state.fetchFinancialYears,
   );
 
-  const [resolvedUser, setResolvedUser] = useState<any>(null);
+  const [resolvedUser, setResolvedUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(!user?.role);
 
   const currentUser = user?.role ? user : resolvedUser;
@@ -296,12 +296,15 @@ export default function SettingsPage() {
 
   // Authentication
   useEffect(() => {
-    if (user?.role) {
-      setAuthLoading(false);
-      return;
-    }
-
     let mounted = true;
+    if (user?.role) {
+      void Promise.resolve().then(() => {
+        if (mounted) setAuthLoading(false);
+      });
+      return () => {
+        mounted = false;
+      };
+    }
 
     api.get('/auth/me')
       .then((res) => {
@@ -342,7 +345,15 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    if (currentUser) loadCompanySettings();
+    if (!currentUser) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadCompanySettings();
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.role]);
 
   // Load financial years
@@ -356,13 +367,11 @@ export default function SettingsPage() {
       const data = response.data?.data ?? response.data;
 
       setFinancialYears(Array.isArray(data) ? data : []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'financialYearError',
         setFinancialYearError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to load financial years.',
+        getApiErrorMessage(err, 'Unable to load financial years.'),
         3000,
       );
     } finally {
@@ -371,7 +380,15 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    if (isCEO) loadFinancialYears();
+    if (!isCEO) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadFinancialYears();
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCEO]);
 
   // Load Accountant
@@ -407,7 +424,15 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    if (isCEO) loadAccountant();
+    if (!isCEO) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadAccountant();
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCEO]);
 
   const handleReversalPagePermissionChange = async (
@@ -469,13 +494,11 @@ export default function SettingsPage() {
         `${pageLabel} reversal permission ${newPermission ? 'enabled' : 'disabled'} successfully.`,
         5000,
       );
-    } catch (error: any) {
+    } catch (error: unknown) {
       showTimedMessage(
         'reversalPageError',
         setReversalPageError,
-        error.response?.data?.error?.message ||
-          error.response?.data?.message ||
-          'Unable to update page reversal permission.',
+        getApiErrorMessage(error, 'Unable to update page reversal permission.'),
         4000,
       );
     } finally {
@@ -636,13 +659,11 @@ export default function SettingsPage() {
       });
 
       await loadFinancialYears();
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'financialYearError',
         setFinancialYearError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to save financial year.',
+        getApiErrorMessage(err, 'Unable to save financial year.'),
         3000,
       );
     } finally {
@@ -680,13 +701,11 @@ export default function SettingsPage() {
         `Financial Year ${fy.name} closed successfully.`,
         5000,
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'financialYearError',
         setFinancialYearError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to close Financial Year.',
+        getApiErrorMessage(err, 'Unable to close Financial Year.'),
         5000,
       );
     } finally {
@@ -705,12 +724,8 @@ export default function SettingsPage() {
     try {
       await api.put('/company/settings', settings);
       alert('Company settings updated successfully!');
-    } catch (err: any) {
-      alert(
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Failed to update settings.',
-      );
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to update settings.'));
     } finally {
       setSaving(false);
     }
@@ -784,7 +799,7 @@ export default function SettingsPage() {
       window.setTimeout(() => {
         router.replace('/login');
       }, 5000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'passwordError',
         (value) => {
@@ -793,9 +808,7 @@ export default function SettingsPage() {
             currentPassword: value,
           }));
         },
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to change password.',
+        getApiErrorMessage(err, 'Unable to change password.'),
         3000,
       );
     } finally {
@@ -851,13 +864,11 @@ export default function SettingsPage() {
         'Accountant password updated successfully!',
         5000,
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'resetError',
         setResetPasswordError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to update Accountant password.',
+        getApiErrorMessage(err, 'Unable to update Accountant password.'),
         3000,
       );
     } finally {
@@ -888,13 +899,11 @@ export default function SettingsPage() {
         `${accountant.name}'s account has been deactivated successfully.`,
         5000,
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'accountError',
         setAccountError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to deactivate Accountant account.',
+        getApiErrorMessage(err, 'Unable to deactivate Accountant account.'),
         3000,
       );
     } finally {
@@ -925,13 +934,11 @@ export default function SettingsPage() {
         `${accountant.name}'s account has been reactivated successfully.`,
         5000,
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       showTimedMessage(
         'accountError',
         setAccountError,
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Unable to reactivate Accountant account.',
+        getApiErrorMessage(err, 'Unable to reactivate Accountant account.'),
         3000,
       );
     } finally {

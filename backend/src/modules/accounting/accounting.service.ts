@@ -152,19 +152,232 @@ export class AccountingService {
         account,
       );
 
-      await this.auditService.log(
-        {
-          user_id: userId || null,
-          action: 'CREATE',
-          entity_type: 'CHART_OF_ACCOUNT',
-          entity_id: savedAccount.id,
-          new_values: savedAccount,
-          ip_address: ipAddress || null,
-        },
-        manager,
-      );
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'CREATE',
+            entity_type: 'CHART_OF_ACCOUNT',
+            entity_id: savedAccount.id,
+            new_values: savedAccount,
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
 
       return savedAccount;
+    });
+  }
+
+  async updateAccount(
+    id: string,
+    data: { name?: string; parent_id?: string | null; code?: string; account_type?: any },
+    userId?: string,
+    ipAddress?: string,
+  ): Promise<ChartOfAccounts> {
+    return this.dataSource.transaction(async (manager) => {
+      const repo = manager.getRepository(ChartOfAccounts);
+      const account = await repo.findOne({ where: { id } });
+      if (!account) {
+        throw new NotFoundException('Account not found');
+      }
+
+      if (
+        (data.code !== undefined && data.code !== account.code) ||
+        (data.account_type !== undefined && data.account_type !== account.account_type)
+      ) {
+        throw new BadRequestException('Account code and account type are immutable');
+      }
+
+      const oldValues = {
+        name: account.name,
+        parent_id: account.parent_id,
+        is_active: account.is_active,
+      };
+
+      if (data.name !== undefined) {
+        const trimmedName = data.name.trim();
+        if (!trimmedName) {
+          throw new BadRequestException('Account name is required');
+        }
+        account.name = trimmedName;
+      }
+
+      if (data.parent_id !== undefined) {
+        if (data.parent_id === id) {
+          throw new BadRequestException('An account cannot be its own parent');
+        }
+        if (data.parent_id === null) {
+          account.parent_id = null;
+        } else {
+          const visited = new Set<string>([id]);
+          let cursorId: string | null = data.parent_id;
+          let immediateParent: ChartOfAccounts | null = null;
+          while (cursorId) {
+            if (visited.has(cursorId)) {
+              throw new BadRequestException('Circular parent account hierarchy is not allowed');
+            }
+            visited.add(cursorId);
+            const candidate = await repo.findOne({ where: { id: cursorId } });
+            if (!candidate) {
+              throw new NotFoundException('Parent account not found');
+            }
+            if (!immediateParent) {
+              immediateParent = candidate;
+            }
+            cursorId = candidate.parent_id;
+          }
+          if (immediateParent && !immediateParent.is_active) {
+            throw new BadRequestException('Parent account must be active');
+          }
+          account.parent_id = data.parent_id;
+        }
+      }
+
+      const updated = await repo.save(account);
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'UPDATE',
+            entity_type: 'CHART_OF_ACCOUNT',
+            entity_id: updated.id,
+            old_values: oldValues,
+            new_values: {
+              name: updated.name,
+              parent_id: updated.parent_id,
+              is_active: updated.is_active,
+            },
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
+      return updated;
+    });
+  }
+
+  async deactivateAccount(
+    id: string,
+    userId?: string,
+    ipAddress?: string,
+  ): Promise<ChartOfAccounts> {
+    return this.dataSource.transaction(async (manager) => {
+      const repo = manager.getRepository(ChartOfAccounts);
+      const account = await repo.findOne({ where: { id } });
+      if (!account) {
+        throw new NotFoundException('Account not found');
+      }
+      if (account.is_system_account) {
+        throw new BadRequestException('System control accounts cannot be deactivated');
+      }
+      if (!account.is_active) {
+        throw new BadRequestException('Account is already inactive');
+      }
+
+      const activeChildren = await repo.count({
+        where: { parent_id: id, is_active: true },
+      });
+      if (activeChildren > 0) {
+        throw new BadRequestException(
+          'Deactivate active sub-accounts before deactivating this parent account',
+        );
+      }
+
+      if (typeof manager.query === 'function') {
+        const linkedCashBank = await manager
+          .query(
+            'SELECT COUNT(*)::int AS count FROM cash_bank_accounts WHERE ledger_account_id = $1 AND is_active = true',
+            [id],
+          )
+          .catch(() => []);
+        if (Number(linkedCashBank?.[0]?.count || 0) > 0) {
+          throw new BadRequestException(
+            'Deactivate the linked Cash/Bank account before deactivating this ledger account',
+          );
+        }
+      }
+
+      if (typeof manager.getRepository(JournalEntryLine)?.createQueryBuilder === 'function') {
+        const totals = await manager
+          .getRepository(JournalEntryLine)
+          .createQueryBuilder('line')
+          .leftJoin('line.journal_entry', 'entry')
+          .where('line.account_id = :accountId', { accountId: id })
+          .andWhere('entry.status IN (:...statuses)', {
+            statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+          })
+          .select('COALESCE(SUM(line.debit), 0)', 'debit')
+          .addSelect('COALESCE(SUM(line.credit), 0)', 'credit')
+          .getRawOne();
+        const debitCents = Math.round((Number(totals?.debit) || 0) * 100);
+        const creditCents = Math.round((Number(totals?.credit) || 0) * 100);
+        if (debitCents !== creditCents) {
+          throw new BadRequestException(
+            'Cannot deactivate an account with a non-zero posted balance',
+          );
+        }
+      }
+
+      account.is_active = false;
+      const saved = await repo.save(account);
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'DEACTIVATE',
+            entity_type: 'CHART_OF_ACCOUNT',
+            entity_id: saved.id,
+            old_values: { is_active: true },
+            new_values: { is_active: false },
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
+      return saved;
+    });
+  }
+
+  async reactivateAccount(
+    id: string,
+    userId?: string,
+    ipAddress?: string,
+  ): Promise<ChartOfAccounts> {
+    return this.dataSource.transaction(async (manager) => {
+      const repo = manager.getRepository(ChartOfAccounts);
+      const account = await repo.findOne({ where: { id } });
+      if (!account) {
+        throw new NotFoundException('Account not found');
+      }
+      if (account.is_active) {
+        throw new BadRequestException('Account is already active');
+      }
+      if (account.parent_id) {
+        const parent = await repo.findOne({ where: { id: account.parent_id } });
+        if (!parent || !parent.is_active) {
+          throw new BadRequestException('Reactivate the parent account before reactivating this account');
+        }
+      }
+
+      account.is_active = true;
+      const saved = await repo.save(account);
+      if (this.auditService) {
+        await this.auditService.log(
+          {
+            user_id: userId || null,
+            action: 'REACTIVATE',
+            entity_type: 'CHART_OF_ACCOUNT',
+            entity_id: saved.id,
+            old_values: { is_active: false },
+            new_values: { is_active: true },
+            ip_address: ipAddress || null,
+          },
+          manager,
+        );
+      }
+      return saved;
     });
   }
 
@@ -172,6 +385,12 @@ export class AccountingService {
     dto: Omit<PostJournalDto, 'source_type'>,
     auditContext?: { ip_address?: string | null },
   ) {
+    if (!dto.financial_year_id) {
+      throw new BadRequestException(
+        'Financial year is required for opening balance',
+      );
+    }
+
     return this.dataSource.transaction(async (manager) => {
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-opening-balance'))",
@@ -180,6 +399,7 @@ export class AccountingService {
         where: {
           source_type: JournalSourceType.OPENING,
           financial_year_id: dto.financial_year_id,
+          status: JournalStatus.POSTED,
         },
       });
       if (existing) {
@@ -228,20 +448,31 @@ export class AccountingService {
         );
       }
 
-      if (debit > 0 && credit > 0) {
+      const debitCents = Math.round(debit * 100);
+      const creditCents = Math.round(credit * 100);
+      if (
+        Math.abs(debit * 100 - debitCents) > 1e-6 ||
+        Math.abs(credit * 100 - creditCents) > 1e-6
+      ) {
+        throw new BadRequestException(
+          'Amounts cannot have more than 2 decimal places',
+        );
+      }
+
+      if (debitCents > 0 && creditCents > 0) {
         throw new BadRequestException(
           'A journal line cannot contain both debit and credit',
         );
       }
 
-      if (debit === 0 && credit === 0) {
+      if (debitCents === 0 && creditCents === 0) {
         throw new BadRequestException(
           'Line must have either debit or credit greater than zero',
         );
       }
 
-      totalDebitCents += Math.round(debit * 100);
-      totalCreditCents += Math.round(credit * 100);
+      totalDebitCents += debitCents;
+      totalCreditCents += creditCents;
     }
 
     const diff = Math.abs(totalDebitCents - totalCreditCents);
@@ -335,8 +566,8 @@ export class AccountingService {
         manager.create(JournalEntryLine, {
           journal_entry_id: savedEntry.id,
           account_id: line.account_id,
-          debit: line.debit || 0,
-          credit: line.credit || 0,
+          debit: this.normalizeAmount(line.debit || 0),
+          credit: this.normalizeAmount(line.credit || 0),
         }),
       );
 
@@ -652,7 +883,9 @@ export class AccountingService {
       .createQueryBuilder('line')
       .leftJoinAndSelect('line.journal_entry', 'entry')
       .where('line.account_id = :accountId', { accountId })
-      .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
+      .andWhere('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      })
       .orderBy('entry.posting_date', 'ASC')
       .addOrderBy('entry.created_at', 'ASC')
       .addOrderBy('entry.id', 'ASC');
@@ -687,7 +920,9 @@ export class AccountingService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accountId', { accountId })
-        .andWhere('entry.status = :status', { status: JournalStatus.POSTED })
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+        })
         .andWhere('entry.posting_date < :startDate', { startDate });
 
       if (financialYearId) {
@@ -702,20 +937,22 @@ export class AccountingService {
         .getRawOne();
       const debit = Number(before?.debit) || 0;
       const credit = Number(before?.credit) || 0;
-      broughtForward = ['ASSET', 'EXPENSE'].includes(account.account_type)
-        ? debit - credit
-        : credit - debit;
+      broughtForward = this.normalizeAmount(
+        ['ASSET', 'EXPENSE'].includes(account.account_type)
+          ? debit - credit
+          : credit - debit,
+      );
       runningBalance = broughtForward;
     }
 
     const items = lines.map((line) => {
-      const debit = Number(line.debit);
-      const credit = Number(line.credit);
+      const debit = this.normalizeAmount(line.debit);
+      const credit = this.normalizeAmount(line.credit);
 
       if (['ASSET', 'EXPENSE'].includes(account.account_type)) {
-        runningBalance += debit - credit;
+        runningBalance = this.normalizeAmount(runningBalance + debit - credit);
       } else {
-        runningBalance += credit - debit;
+        runningBalance = this.normalizeAmount(runningBalance + credit - debit);
       }
 
       return {
@@ -733,8 +970,8 @@ export class AccountingService {
 
     const ledgerResult = {
       account,
-      closing_balance: runningBalance,
-      brought_forward_balance: broughtForward,
+      closing_balance: this.normalizeAmount(runningBalance),
+      brought_forward_balance: this.normalizeAmount(broughtForward),
       transactions: items,
     };
 
@@ -793,8 +1030,8 @@ export class AccountingService {
         .where('line.account_id = :accountId', {
           accountId: account.id,
         })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (asOfDate) {
@@ -819,11 +1056,8 @@ export class AccountingService {
         )
         .getRawOne();
 
-      const sumDebit =
-        Number(sums?.total_debit) || 0;
-
-      const sumCredit =
-        Number(sums?.total_credit) || 0;
+      const sumDebit = this.normalizeAmount(Number(sums?.total_debit) || 0);
+      const sumCredit = this.normalizeAmount(Number(sums?.total_credit) || 0);
 
       let netDebit = 0;
       let netCredit = 0;
@@ -833,26 +1067,26 @@ export class AccountingService {
           account.account_type,
         )
       ) {
-        const net = sumDebit - sumCredit;
+        const net = this.normalizeAmount(sumDebit - sumCredit);
 
         if (net >= 0) {
           netDebit = net;
         } else {
-          netCredit = Math.abs(net);
+          netCredit = this.normalizeAmount(Math.abs(net));
         }
       } else {
-        const net = sumCredit - sumDebit;
+        const net = this.normalizeAmount(sumCredit - sumDebit);
 
         if (net >= 0) {
           netCredit = net;
         } else {
-          netDebit = Math.abs(net);
+          netDebit = this.normalizeAmount(Math.abs(net));
         }
       }
 
       if (sumDebit > 0 || sumCredit > 0) {
-        totalDebit += netDebit;
-        totalCredit += netCredit;
+        totalDebit = this.normalizeAmount(totalDebit + netDebit);
+        totalCredit = this.normalizeAmount(totalCredit + netCredit);
 
         result.push({
           code: account.code,
@@ -871,7 +1105,7 @@ export class AccountingService {
       total_debit: totalDebit,
       total_credit: totalCredit,
       is_balanced:
-        Math.abs(totalDebit - totalCredit) < 0.01,
+        Math.round(totalDebit * 100) === Math.round(totalCredit * 100),
       accounts: result,
     };
   }

@@ -64,7 +64,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       );
     }
 
-    const user = await this.usersService.findById(payload.sub);
+    const user = await this.usersService.findByIdForAuthentication(payload.sub);
 
     if (!user || user.status !== UserStatus.ACTIVE) {
       throw new UnauthorizedException(

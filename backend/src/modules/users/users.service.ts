@@ -139,6 +139,27 @@ export class UsersService {
     });
   }
 
+  // Authentication must remain available while an optional feature migration
+  // is being deployed. Keep this projection limited to columns required by
+  // authentication so it does not select newly introduced user columns.
+  async findByIdForAuthentication(id: string): Promise<User | null> {
+    return this.userRepository.findOne({
+      where: { id },
+      select: [
+        'id',
+        'name',
+        'email',
+        'password_hash',
+        'role',
+        'status',
+        'last_login_at',
+        'token_version',
+        'created_at',
+        'updated_at',
+      ],
+    });
+  }
+
   // ==========================================
   // FIND USER BY EMAIL
   // ==========================================
@@ -146,6 +167,26 @@ export class UsersService {
   async findByEmail(email: string): Promise<User | null> {
     return this.userRepository.findOne({
       where: { email },
+    });
+  }
+
+  async findByEmailForAuthentication(
+    email: string,
+  ): Promise<User | null> {
+    return this.userRepository.findOne({
+      where: { email },
+      select: [
+        'id',
+        'name',
+        'email',
+        'password_hash',
+        'role',
+        'status',
+        'last_login_at',
+        'token_version',
+        'created_at',
+        'updated_at',
+      ],
     });
   }
 

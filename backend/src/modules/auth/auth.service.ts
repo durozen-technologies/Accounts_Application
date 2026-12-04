@@ -218,7 +218,7 @@ export class AuthService {
   ): Promise<AuthenticatedUser | null> {
     const normalizedEmail = email.trim().toLowerCase();
 
-    const user = await this.usersService.findByEmail(
+    const user = await this.usersService.findByEmailForAuthentication(
       normalizedEmail,
     );
 
@@ -281,7 +281,7 @@ export class AuthService {
     user: AuthenticatedUser,
     ipAddress?: string,
   ) {
-    const fullUser = await this.usersService.findById(
+    const fullUser = await this.usersService.findByIdForAuthentication(
       user.id,
     );
 
@@ -339,7 +339,7 @@ export class AuthService {
     user: { id: string; sid: string },
     ipAddress?: string,
   ) {
-    const fullUser = await this.usersService.findById(
+    const fullUser = await this.usersService.findByIdForAuthentication(
       user.id,
     );
 
@@ -414,7 +414,7 @@ export class AuthService {
       return;
     }
 
-    const user = await this.usersService.findById(userId);
+    const user = await this.usersService.findByIdForAuthentication(userId);
 
     if (!user || user.role !== Role.ACCOUNTANT) {
       return;
@@ -454,7 +454,7 @@ export class AuthService {
     newPassword: string,
     ipAddress?: string,
   ): Promise<void> {
-    const user = await this.usersService.findById(userId);
+    const user = await this.usersService.findByIdForAuthentication(userId);
 
     if (!user) {
       throw new UnauthorizedException(

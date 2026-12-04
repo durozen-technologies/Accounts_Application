@@ -432,13 +432,13 @@ export default function AuditPage() {
     'all',
   ];
 
-  const module: AuditModule = validModules.includes(
+  const activeModule: AuditModule = validModules.includes(
     requestedModule as AuditModule,
   )
     ? (requestedModule as AuditModule)
     : 'all';
 
-  const currentModuleLabel = moduleLabels[module];
+  const currentModuleLabel = moduleLabels[activeModule];
 
   const { user, isLoading: authLoading, checkAuth } = useAuthStore();
 
@@ -463,7 +463,7 @@ export default function AuditPage() {
   const isAuthorized =
     user?.role === 'CEO' || user?.role === 'ACCOUNTANT';
 
-  const allowedEntityTypes = moduleEntityTypes[module];
+  const allowedEntityTypes = moduleEntityTypes[activeModule];
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -472,19 +472,26 @@ export default function AuditPage() {
   }, [authLoading, user, checkAuth]);
 
   useEffect(() => {
-    setAction('');
-    setEntityType('');
-    setUserId('');
-    setStartDate('');
-    setEndDate('');
-    setSearch('');
-    setSelectedRecord(null);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setAction('');
+      setEntityType('');
+      setUserId('');
+      setStartDate('');
+      setEndDate('');
+      setSearch('');
+      setSelectedRecord(null);
 
-    setPagination((previous) => ({
-      ...previous,
-      page: 1,
-    }));
-  }, [module]);
+      setPagination((previous) => ({
+        ...previous,
+        page: 1,
+      }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeModule]);
 
   useEffect(() => {
     const fetchUsers = async () => {
@@ -505,16 +512,24 @@ export default function AuditPage() {
               ? payload.users
               : [];
 
-        const formattedUsers: UserOption[] = userList
+        interface RawAuditUser {
+          id?: string;
+          name?: string;
+          full_name?: string;
+          email?: string;
+          role?: string;
+        }
+
+        const formattedUsers: UserOption[] = (userList as RawAuditUser[])
           .filter(
-            (item: any) =>
+            (item) =>
               item?.id &&
               ['CEO', 'ADMIN', 'ACCOUNTANT'].includes(
                 String(item.role || '').toUpperCase(),
               ),
           )
-          .map((item: any) => ({
-            id: item.id,
+          .map((item) => ({
+            id: item.id as string,
             name:
               item.name ||
               item.full_name ||
@@ -547,7 +562,7 @@ export default function AuditPage() {
         const params: Record<string, string | number> = {
           page,
           limit: pagination.limit,
-          module,
+          module: activeModule,
         };
 
         if (action) {
@@ -556,7 +571,7 @@ export default function AuditPage() {
 
         if (entityType) {
           if (
-            module !== 'all' &&
+            activeModule !== 'all' &&
             !allowedEntityTypes.includes(entityType)
           ) {
             setEntityType('');
@@ -604,8 +619,8 @@ export default function AuditPage() {
       startDate,
       endDate,
       pagination.limit,
-      user?.role,
-      module,
+      user,
+      activeModule,
       allowedEntityTypes,
     ],
   );
@@ -615,7 +630,13 @@ export default function AuditPage() {
       return;
     }
 
-    void fetchAuditLogs(1);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void fetchAuditLogs(1);
+    });
+    return () => {
+      active = false;
+    };
   }, [authLoading, user, isAuthorized, fetchAuditLogs]);
 
   const filteredRecords = useMemo(() => {
@@ -762,7 +783,7 @@ export default function AuditPage() {
               </div>
 
               <p className="mt-1 text-xs text-[#758195]">
-                {module === 'all'
+                {activeModule === 'all'
                   ? user.role === 'CEO'
                     ? 'Review all user activities and system events.'
                     : 'Review your own activities and system events.'
@@ -894,11 +915,11 @@ export default function AuditPage() {
 
                   {actionGroups
                     .filter((group) => {
-                      if (module === 'all') {
+                      if (activeModule === 'all') {
                         return true;
                       }
 
-                      if (module === 'accounting') {
+                      if (activeModule === 'accounting') {
                         return (
                           group.label ===
                           'Accounting Engine & General Ledger'
@@ -906,15 +927,15 @@ export default function AuditPage() {
                       }
 
                       return group.actions.some((item) =>
-                        moduleActions[module].includes(item),
+                        moduleActions[activeModule].includes(item),
                       );
                     })
                     .map((group) => (
                       <optgroup key={group.label} label={group.label}>
                         {group.actions
                           .filter((item) =>
-                            module === 'all' ||
-                            moduleActions[module].includes(item),
+                            activeModule === 'all' ||
+                            moduleActions[activeModule].includes(item),
                           )
                           .map((item) => (
                             <option
@@ -941,7 +962,7 @@ export default function AuditPage() {
                 >
                   <option value="">All Entities</option>
 
-                  {(module === 'all'
+                  {(activeModule === 'all'
                     ? entityTypes
                     : allowedEntityTypes
                   ).map((item) => (

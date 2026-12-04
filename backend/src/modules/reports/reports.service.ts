@@ -60,8 +60,8 @@ export class ReportsService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accId', { accId: acc.id })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (startDate) {
@@ -96,8 +96,8 @@ export class ReportsService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accId', { accId: acc.id })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (startDate) {
@@ -168,8 +168,8 @@ export class ReportsService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accId', { accId: acc.id })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (asOfDate) {
@@ -200,8 +200,8 @@ export class ReportsService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accId', { accId: acc.id })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (asOfDate) {
@@ -232,8 +232,8 @@ export class ReportsService {
         .createQueryBuilder('line')
         .leftJoin('line.journal_entry', 'entry')
         .where('line.account_id = :accId', { accId: acc.id })
-        .andWhere('entry.status = :status', {
-          status: JournalStatus.POSTED,
+        .andWhere('entry.status IN (:...statuses)', {
+          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
         });
 
       if (asOfDate) {
@@ -297,29 +297,142 @@ export class ReportsService {
     };
   }
 
-  // Cash Flow Statement
+  private isCashEquivalentAccount(acc: ChartOfAccounts): boolean {
+    if (acc.account_type !== 'ASSET') return false;
+    const code = String(acc.code || '').trim();
+    if (/^10\d{2}/.test(code)) return true;
+    return /\b(cash|bank|upi|petty)\b/i.test(acc.name || '');
+  }
+
+  private isNonCurrentAssetAccount(acc: ChartOfAccounts): boolean {
+    if (acc.account_type !== 'ASSET' || this.isCashEquivalentAccount(acc)) {
+      return false;
+    }
+    const code = String(acc.code || '').trim();
+    if (/^(11|12|13|14)\d*/.test(code)) return false;
+    if (/^(15|16|17|18|19)\d*/.test(code)) return true;
+    return /\b(fixed|asset|equipment|furniture|machinery|computer|laptop|vehicle|property|building)\b/i.test(
+      acc.name || '',
+    );
+  }
+
+  // Cash Flow Statement derived from posted Cash/Bank journal movements
   async getCashFlow(startDate?: string, endDate?: string) {
     // Internal calculation only. The controller logs Cash Flow once.
     const pnl = await this.getProfitLoss(startDate, endDate);
 
+    const allAccounts = await this.coaRepository.find({
+      order: { code: 'ASC' },
+    });
+    const cashAccountIds = new Set(
+      allAccounts
+        .filter((acc) => this.isCashEquivalentAccount(acc))
+        .map((acc) => acc.id),
+    );
+    const nonCurrentAssetIds = new Set(
+      allAccounts
+        .filter((acc) => this.isNonCurrentAssetAccount(acc))
+        .map((acc) => acc.id),
+    );
+    const equityIds = new Set(
+      allAccounts
+        .filter((acc) => acc.account_type === ('EQUITY' as any))
+        .map((acc) => acc.id),
+    );
+
+    const q = this.lineRepository
+      .createQueryBuilder('line')
+      .leftJoinAndSelect('line.journal_entry', 'entry')
+      .where('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      });
+
+    if (startDate) {
+      q.andWhere('entry.posting_date >= :startDate', { startDate });
+    }
+
+    if (endDate) {
+      q.andWhere('entry.posting_date <= :endDate', { endDate });
+    }
+
+    const lines = await q.getMany();
+
+    const byJournal = new Map<
+      string,
+      {
+        cashDelta: number;
+        contraLines: Array<{ accountId: string; amount: number }>;
+      }
+    >();
+
+    for (const line of lines) {
+      const entryId = line.journal_entry?.id || line.journal_entry_id;
+      if (!entryId) continue;
+      if (!byJournal.has(entryId)) {
+        byJournal.set(entryId, { cashDelta: 0, contraLines: [] });
+      }
+      const group = byJournal.get(entryId)!;
+      const netDebit = (Number(line.debit) || 0) - (Number(line.credit) || 0);
+      if (cashAccountIds.has(line.account_id)) {
+        group.cashDelta += netDebit;
+      } else if (Math.abs(netDebit) > 0.0001) {
+        group.contraLines.push({ accountId: line.account_id, amount: netDebit });
+      }
+    }
+
+    let netOperating = 0;
+    let netInvesting = 0;
+    let capitalExpenditure = 0;
+    let netFinancing = 0;
+    let equityIntroduced = 0;
+
+    for (const group of byJournal.values()) {
+      if (Math.abs(group.cashDelta) < 0.005) {
+        continue;
+      }
+
+      const hasEquity = group.contraLines.some((c) => equityIds.has(c.accountId));
+      const hasInvesting = group.contraLines.some((c) =>
+        nonCurrentAssetIds.has(c.accountId),
+      );
+
+      if (hasEquity && !hasInvesting) {
+        netFinancing += group.cashDelta;
+        if (group.cashDelta > 0) equityIntroduced += group.cashDelta;
+      } else if (hasInvesting && !hasEquity) {
+        netInvesting += group.cashDelta;
+        if (group.cashDelta < 0) capitalExpenditure += Math.abs(group.cashDelta);
+      } else {
+        netOperating += group.cashDelta;
+      }
+    }
+
+    const roundedOperating = Number(netOperating.toFixed(2));
+    const roundedInvesting = Number(netInvesting.toFixed(2));
+    const roundedFinancing = Number(netFinancing.toFixed(2));
+    const netChangeInCash = Number(
+      (roundedOperating + roundedInvesting + roundedFinancing).toFixed(2),
+    );
+    const adjustments = Number((roundedOperating - pnl.net_profit).toFixed(2));
+
     return {
       operating_activities: {
         net_profit: pnl.net_profit,
-        adjustments: 0,
-        net_cash_from_operations: pnl.net_profit,
+        adjustments,
+        net_cash_from_operations: roundedOperating,
       },
 
       investing_activities: {
-        capital_expenditure: 0,
-        net_cash_from_investing: 0,
+        capital_expenditure: Number(capitalExpenditure.toFixed(2)),
+        net_cash_from_investing: roundedInvesting,
       },
 
       financing_activities: {
-        equity_introduced: 0,
-        net_cash_from_financing: 0,
+        equity_introduced: Number(equityIntroduced.toFixed(2)),
+        net_cash_from_financing: roundedFinancing,
       },
 
-      net_change_in_cash: pnl.net_profit,
+      net_change_in_cash: netChangeInCash,
     };
   }
 }
