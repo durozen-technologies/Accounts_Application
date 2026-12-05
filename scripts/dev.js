@@ -92,9 +92,16 @@ function stopServices(signal) {
 }
 
 for (const service of services) {
+  const childEnv = { ...rootEnv, ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" };
+  if (service.name === "Frontend") {
+    childEnv.PORT = rootEnv.FRONTEND_PORT || "3000";
+  } else if (service.name === "Backend") {
+    childEnv.PORT = rootEnv.BACKEND_PORT || rootEnv.PORT || "4000";
+  }
+
   const child = spawn(npmCommand, service.args, {
     cwd: service.cwd,
-    env: { ...rootEnv, ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+    env: childEnv,
     stdio: ["inherit", "pipe", "pipe"],
     shell: process.platform === "win32",
   });
