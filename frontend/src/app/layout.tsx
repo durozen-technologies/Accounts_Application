@@ -12,6 +12,10 @@ export const metadata: Metadata = {
     'Enterprise Double-Entry Bookkeeping & Indian GST Financial Control System for Durozen Technologies Pvt. Ltd.',
 };
 
+// AuthGuard intentionally withholds protected route children while checking
+// authentication, so Next.js cannot instant-validate segments under this layout.
+export const instant = false;
+
 export default function RootLayout({
   children,
 }: {
