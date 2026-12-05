@@ -56,6 +56,30 @@ export class PayablesService {
     return Math.round((value + Number.EPSILON) * 100) / 100;
   }
 
+  private dateOnly(value: Date | string): string {
+    if (value instanceof Date) return value.toISOString().slice(0, 10);
+    return String(value).slice(0, 10);
+  }
+
+  private validateActiveFinancialYearDate(
+    date: Date,
+    fy: { start_date: Date | string; end_date: Date | string; name: string },
+  ) {
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestException('Invalid payment date');
+    }
+
+    const dateValue = this.dateOnly(date);
+    const start = this.dateOnly(fy.start_date);
+    const end = this.dateOnly(fy.end_date);
+
+    if (dateValue < start || dateValue > end) {
+      throw new BadRequestException(
+        `Payment date must be within active financial year ${fy.name} (${start} to ${end})`,
+      );
+    }
+  }
+
   private advanceApplicationKey(allocationId: string): string {
     return `vendor-advance-application:${allocationId}`;
   }
@@ -94,6 +118,11 @@ export class PayablesService {
     if (!fy) {
       throw new BadRequestException('No active financial year found');
     }
+
+    const paymentDate = dto.payment_date
+      ? new Date(dto.payment_date)
+      : new Date();
+    this.validateActiveFinancialYearDate(paymentDate, fy);
 
     let paymentCreated = false;
 
@@ -240,28 +269,24 @@ export class PayablesService {
         );
       }
 
-      let paymentNumber = dto.payment_number?.trim();
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`accounts_software_vendor_payment_sequence:${fy.id}`],
+      );
 
-      if (!paymentNumber) {
-        await manager.query(
-          `SELECT pg_advisory_xact_lock(hashtext($1))`,
-          [`accounts_software_vendor_payment_sequence:${fy.id}`],
-        );
+      const sequenceResult = await manager
+        .getRepository(VendorPayment)
+        .createQueryBuilder('payment')
+        .select(
+          `COALESCE(MAX(CAST(SUBSTRING(payment.payment_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+          'sequence',
+        )
+        .where('payment.financial_year_id = :fyId', { fyId: fy.id })
+        .andWhere(`payment.payment_number ~ '[0-9]+$'`)
+        .getRawOne();
 
-        const sequenceResult = await manager
-          .getRepository(VendorPayment)
-          .createQueryBuilder('payment')
-          .select(
-            `COALESCE(MAX(CAST(SUBSTRING(payment.payment_number FROM '[0-9]+$') AS INTEGER)), 0)`,
-            'sequence',
-          )
-          .where('payment.financial_year_id = :fyId', { fyId: fy.id })
-          .andWhere(`payment.payment_number ~ '[0-9]+$'`)
-          .getRawOne();
-
-        const sequence = Number(sequenceResult?.sequence || 0) + 1;
-        paymentNumber = `VPAY/${fy.name}/${String(sequence).padStart(5, '0')}`;
-      }
+      const sequence = Number(sequenceResult?.sequence || 0) + 1;
+      const paymentNumber = `VPAY/${fy.name}/${String(sequence).padStart(5, '0')}`;
 
       const duplicate = await manager.findOne(VendorPayment, {
         where: { payment_number: paymentNumber },
@@ -276,9 +301,7 @@ export class PayablesService {
       const payment = manager.create(VendorPayment, {
         vendor_id: dto.vendor_id,
         payment_number: paymentNumber,
-        payment_date: dto.payment_date
-          ? new Date(dto.payment_date)
-          : new Date(),
+        payment_date: paymentDate,
         amount,
         payment_mode: paymentMode as VendorPayment['payment_mode'],
         paying_account_id: paymentAccount.id,

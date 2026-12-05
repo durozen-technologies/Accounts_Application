@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  OnModuleInit,
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
@@ -41,7 +42,7 @@ interface JournalLineInput {
 }
 
 @Injectable()
-export class FinancialYearsService {
+export class FinancialYearsService implements OnModuleInit {
   constructor(
     @InjectRepository(FinancialYear)
     private readonly fyRepository: Repository<FinancialYear>,
@@ -50,6 +51,75 @@ export class FinancialYearsService {
 
     private readonly auditService: AuditService,
   ) {}
+
+  // AUTOMATICALLY CREATE THE CURRENT FINANCIAL YEAR WHEN NONE EXISTS
+  async onModuleInit(): Promise<void> {
+    const createdYear = await this.dataSource.transaction(
+      async (manager) => {
+        // Prevent multiple backend instances from creating the initial year concurrently.
+        await manager.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`,
+          ['durozen_financial_year_bootstrap'],
+        );
+
+        const repository = manager.getRepository(FinancialYear);
+
+        // Never overwrite or modify existing financial-year records.
+        const existingCount = await repository.count();
+
+        if (existingCount > 0) {
+          return null;
+        }
+
+        // Determine today's date in Indian Standard Time.
+        const dateParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+        }).formatToParts(new Date());
+
+        const year = Number(
+          dateParts.find((part) => part.type === 'year')?.value,
+        );
+        const month = Number(
+          dateParts.find((part) => part.type === 'month')?.value,
+        );
+
+        // Indian financial year: 1 April to 31 March.
+        const startYear = month >= 4 ? year : year - 1;
+        const endYear = startYear + 1;
+
+        const name = `${startYear}-${String(endYear).slice(-2)}`;
+        const startDate = `${startYear}-04-01`;
+        const endDate = `${endYear}-03-31`;
+
+        const financialYear = repository.create({
+          name,
+          start_date: startDate as any,
+          end_date: endDate as any,
+          status: FinancialYearStatus.ACTIVE,
+        });
+
+        return repository.save(financialYear);
+      },
+    );
+
+    if (createdYear) {
+      await this.auditService.log({
+        user_id: null,
+        action: 'FINANCIAL_YEAR_AUTO_CREATED',
+        entity_type: 'FINANCIAL_YEAR',
+        entity_id: createdYear.id,
+        old_values: null,
+        new_values: this.safeSnapshot(createdYear),
+        ip_address: null,
+      });
+
+      console.log(
+        `Initial financial year created: ${createdYear.name} (ACTIVE)`,
+      );
+    }
+  }
 
   // SAFE SNAPSHOT FOR AUDIT
   private safeSnapshot(data: any) {
@@ -621,11 +691,17 @@ export class FinancialYearsService {
 
     await this.checkOverlap(data.start_date, data.end_date);
 
+    // Automatically activate the first financial year.
+    const existingYears = await this.fyRepository.count();
+
     const financialYear = this.fyRepository.create({
       name,
       start_date: data.start_date as any,
       end_date: data.end_date as any,
-      status: FinancialYearStatus.CLOSED,
+      status:
+        existingYears === 0
+          ? FinancialYearStatus.ACTIVE
+          : FinancialYearStatus.CLOSED,
     });
 
     const saved = await this.fyRepository.save(financialYear);
@@ -1259,3 +1335,5 @@ export class FinancialYearsService {
     };
   }
 }
+
+

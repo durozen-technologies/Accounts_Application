@@ -95,7 +95,7 @@ export class InvoicesController {
   ) {
     const invoice = await this.invoicesService.cancelInvoice(
       id,
-      reason || 'Cancelled by user',
+      reason,
       user.id,
     );
     await this.notificationsService.notifyOtherRoleSafely(user.id, {
@@ -105,7 +105,10 @@ export class InvoicesController {
         ? `Sales Invoice ${invoice.invoice_number} has been cancelled.`
         : `Sales Invoice ${invoice.id} has been cancelled.`,
     });
-    return invoice;
+    return {
+      ...invoice,
+      message: `Sales Invoice ${invoice.invoice_number} cancelled successfully.`,
+    };
   }
 
   @Get(':id/payments')

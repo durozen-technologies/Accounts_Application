@@ -6,6 +6,7 @@ import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity'
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
+import { FinancialYear } from '../company/entities/financial-year.entity';
 import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
 import { GstModule } from '../gst/gst.module';
@@ -21,6 +22,7 @@ import { PayablesModule } from '../payables/payables.module';
       JournalEntry,
       JournalEntryLine,
       ChartOfAccounts,
+      FinancialYear,
     ]),
     GstModule,
     ReceivablesModule,

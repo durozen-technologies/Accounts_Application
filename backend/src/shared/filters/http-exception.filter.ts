@@ -17,6 +17,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
     let message = 'Internal server error';
     let code = 'INTERNAL_SERVER_ERROR';
     let details: any[] = [];
+    let retryAfter: number | undefined;
+    let retryAfterMs: number | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -28,6 +30,18 @@ export class HttpExceptionFilter implements ExceptionFilter {
         const resp = exceptionResponse as any;
         message = resp.message || exception.message;
         code = resp.error || HttpStatus[status] || 'ERROR';
+        if (
+          Number.isSafeInteger(resp.retryAfter) &&
+          resp.retryAfter > 0
+        ) {
+          retryAfter = resp.retryAfter;
+        }
+        if (
+          Number.isSafeInteger(resp.retryAfterMs) &&
+          resp.retryAfterMs > 0
+        ) {
+          retryAfterMs = resp.retryAfterMs;
+        }
         if (Array.isArray(resp.message)) {
           details = resp.message;
           message = 'Validation failed';
@@ -37,6 +51,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
       message = exception.message;
     }
 
+    if (retryAfter !== undefined) {
+      response.setHeader('Retry-After', String(retryAfter));
+    }
+
     response.status(status).json({
       success: false,
       error: {
@@ -44,6 +62,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
         message,
         details,
       },
+      ...(retryAfter === undefined ? {} : { retryAfter }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
     });
   }
 }

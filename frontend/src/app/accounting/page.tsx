@@ -53,17 +53,6 @@ interface TrialBalanceData {
   total_credit: number;
 }
 
-interface LedgerTransaction {
-  id: string;
-  posting_date: string;
-  entry_number: string;
-  source_type: string;
-  narration?: string | null;
-  debit: number;
-  credit: number;
-  running_balance: number;
-}
-
 interface LedgerData {
   brought_forward_balance?: number;
   closing_balance: number;
@@ -95,7 +84,6 @@ interface ActiveFinancialYearRecord {
   start_date: string;
   end_date: string;
 }
-
 export default function AccountingPage() {
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
@@ -243,7 +231,7 @@ export default function AccountingPage() {
       });
 
       const responseData = res.data?.data;
-      const journalItems = Array.isArray(responseData)
+      const journalItems: JournalRecord[] = Array.isArray(responseData)
         ? responseData
         : responseData?.items || [];
       const totalCount = Array.isArray(responseData)
@@ -320,11 +308,11 @@ export default function AccountingPage() {
   const handleReverseJournal = async (id: string) => {
     const reason = prompt('Reason for reversing this journal:');
 
-    if (!reason) return;
+    if (!reason?.trim()) return;
 
     try {
       await api.post(`/journals/${id}/reverse`, {
-        reason,
+        reason: reason.trim(),
       });
 
       alert(
@@ -573,6 +561,7 @@ export default function AccountingPage() {
           eyebrow="DOUBLE-ENTRY BOOKKEEPING"
           title="Accounting Engine & General Ledger"
           subtitle="Single source of truth double-entry bookkeeping engine & Chart of Accounts"
+          auditTab={activeTab}
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
@@ -609,7 +598,7 @@ export default function AccountingPage() {
           </div>
 
           {/* Tab Navigation */}
-          <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2">
+          <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2 overflow-x-auto">
             {(
               [
                 { id: 'TRIAL_BALANCE', label: 'Trial Balance', icon: Scale },
@@ -625,8 +614,9 @@ export default function AccountingPage() {
               return (
                 <button
                   key={tab.id}
+                  type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
                     isActive
                       ? 'bg-[#173e48] text-white shadow-xs'
                       : 'text-[#758195] hover:text-[#17223a] hover:bg-[#edf6f4]'
@@ -1054,6 +1044,7 @@ export default function AccountingPage() {
                             <td className="py-3.5 px-4 text-center">
                               {j.status === 'POSTED' && !j.reversal_of_id && (
                                 <button
+                                  type="button"
                                   onClick={() =>
                                     handleReverseJournal(j.id)
                                   }

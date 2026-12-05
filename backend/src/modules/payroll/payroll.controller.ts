@@ -1,16 +1,17 @@
 import { Controller, Get, Post, Param, Body, UseGuards } from '@nestjs/common';
 import { PayrollService } from './payroll.service';
-import { NotificationsService } from '../notifications/notifications.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
+import { Role } from '../../shared/enums/role.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.CEO, Role.ACCOUNTANT)
 @Controller('payroll')
 export class PayrollController {
   constructor(
     private readonly payrollService: PayrollService,
-    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Get()
@@ -22,19 +23,13 @@ export class PayrollController {
   async calculate(
     @Body('month') month: number,
     @Body('year') year: number,
-    @CurrentUser() user: any,
+    @CurrentUser() user: { id: string },
   ) {
-    const payroll = await this.payrollService.calculatePayroll(
+    return this.payrollService.calculatePayroll(
       Number(month),
       Number(year),
       user.id,
     );
-    await this.notificationsService.notifyOtherRoleSafely(user.id, {
-      type: 'PAYROLL_PROCESSED',
-      deduplicate: true,
-      message: `Payroll run ${payroll.id} has been processed successfully.`,
-    });
-    return payroll;
   }
 
   @Get(':id')
@@ -42,15 +37,14 @@ export class PayrollController {
     return this.payrollService.findById(id);
   }
 
+  @Post(':id/approve')
+  approvePayroll(@Param('id') id: string, @CurrentUser() user: { id: string }) {
+    return this.payrollService.approvePayroll(id, user.id);
+  }
+
   @Post(':id/post')
-  async postPayroll(@Param('id') id: string, @CurrentUser() user: any) {
-    const payroll = await this.payrollService.postPayroll(id, user.id);
-    await this.notificationsService.notifyOtherRoleSafely(user.id, {
-      type: 'PAYROLL_POSTED',
-      deduplicate: true,
-      message: `Payroll run ${payroll.id} has been posted successfully.`,
-    });
-    return payroll;
+  postPayroll(@Param('id') id: string, @CurrentUser() user: { id: string }) {
+    return this.payrollService.postPayroll(id, user.id);
   }
 
   @Post(':id/payments')
@@ -58,20 +52,14 @@ export class PayrollController {
     @Body('item_id') itemId: string,
     @Body('bank_account_id') bankAccountId: string,
     @Body('payment_mode') paymentMode: any,
-    @CurrentUser() user: any,
+    @CurrentUser() user: { id: string },
   ) {
-    const payment = await this.payrollService.recordSalaryPayment(
+    return this.payrollService.recordSalaryPayment(
       itemId,
       bankAccountId,
       paymentMode,
       user.id,
     );
-    await this.notificationsService.notifyOtherRoleSafely(user.id, {
-      type: 'SALARY_PAYMENT_RECORDED',
-      deduplicate: true,
-      message: `Salary payment ${payment.id} has been recorded successfully.`,
-    });
-    return payment;
   }
 
   @Get(':id/payslips')

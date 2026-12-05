@@ -22,11 +22,11 @@ export class UpdateExpenseDto {
 
   @IsOptional()
   @IsUUID()
-  vendor_id?: string;
+  vendor_id?: string | null;
 
   @IsOptional()
   @IsUUID()
-  employee_id?: string;
+  employee_id?: string | null;
 
   @IsOptional()
   @IsString()
@@ -63,7 +63,7 @@ export class UpdateExpenseDto {
 
   @IsOptional()
   @IsUUID()
-  payment_account_id?: string;
+  payment_account_id?: string | null;
 
   @IsOptional()
   @IsEnum(PaymentMode)
@@ -89,15 +89,15 @@ export class UpdateExpenseDto {
 
   @IsOptional()
   @IsEnum(RecurringFrequency)
-  recurring_frequency?: RecurringFrequency;
+  recurring_frequency?: RecurringFrequency | null;
 
   @IsOptional()
   @IsDateString()
-  next_recurring_date?: string;
+  next_recurring_date?: string | null;
 
   @IsOptional()
   @IsDateString()
-  recurring_end_date?: string;
+  recurring_end_date?: string | null;
 
   @IsOptional()
   @IsUUID()

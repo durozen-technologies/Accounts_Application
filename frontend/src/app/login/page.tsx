@@ -26,10 +26,12 @@ function LoginForm() {
   const [error, setError] = useState('');
   const [throttleError, setThrottleError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+  const [lockRemaining, setLockRemaining] = useState(0);
 
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasSubmittedLoginRef = useRef(false);
+  const lockTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // The global session monitor intentionally skips /login. Check the existing
   // session here so authenticated users do not remain on the login screen.
@@ -71,13 +73,56 @@ function LoginForm() {
     };
   }, [searchParams]);
 
+  // Cleanup timers
   useEffect(() => {
     return () => {
       if (errorTimer.current) clearTimeout(errorTimer.current);
       if (successTimer.current) clearTimeout(successTimer.current);
+      if (lockTimer.current) clearInterval(lockTimer.current);
     };
   }, []);
 
+  // Start 60-second lock countdown
+  const startLockCountdown = (seconds = 60) => {
+    if (lockTimer.current) {
+      clearInterval(lockTimer.current);
+      lockTimer.current = null;
+    }
+
+    if (errorTimer.current) {
+      clearTimeout(errorTimer.current);
+      errorTimer.current = null;
+    }
+
+    setLockRemaining(seconds);
+    setThrottleError(
+      `Too many failed login attempts. Try again in ${seconds} seconds.`,
+    );
+
+    lockTimer.current = setInterval(() => {
+      setLockRemaining((previous) => {
+        const remaining = previous - 1;
+
+        if (remaining <= 0) {
+          if (lockTimer.current) {
+            clearInterval(lockTimer.current);
+            lockTimer.current = null;
+          }
+
+          setThrottleError('');
+          return 0;
+        }
+
+        setThrottleError(
+          `Too many failed login attempts. Try again in ${remaining} seconds.`,
+        );
+
+        return remaining;
+      });
+    }, 1000);
+  };
+
+  // Display temporary throttle error
   const showThrottleError = (message: string) => {
     setThrottleError(message);
 
@@ -87,9 +132,11 @@ function LoginForm() {
 
     errorTimer.current = setTimeout(() => {
       setThrottleError('');
+      errorTimer.current = null;
     }, 3000);
   };
 
+  // Successful login
   const showSuccess = () => {
     setSuccessMessage('Login successful.');
 
@@ -116,10 +163,15 @@ function LoginForm() {
     setError(mapped.message);
   };
 
+  // Handle login submission
   const handleSubmit = async (
     e: React.FormEvent<HTMLFormElement>,
   ) => {
     e.preventDefault();
+
+    if (loading || lockRemaining > 0) {
+      return;
+    }
 
     hasSubmittedLoginRef.current = true;
 
@@ -134,8 +186,15 @@ function LoginForm() {
     setThrottleError('');
     setSuccessMessage('');
 
-    if (errorTimer.current) clearTimeout(errorTimer.current);
-    if (successTimer.current) clearTimeout(successTimer.current);
+    if (errorTimer.current) {
+      clearTimeout(errorTimer.current);
+      errorTimer.current = null;
+    }
+
+    if (successTimer.current) {
+      clearTimeout(successTimer.current);
+      successTimer.current = null;
+    }
 
     const trimmedEmail = email.trim();
 
@@ -165,7 +224,7 @@ function LoginForm() {
         });
       }
     } catch (err: unknown) {
-      const error = err as {
+      const apiError = err as {
         code?: string;
         response?: {
           status?: number;
@@ -174,29 +233,44 @@ function LoginForm() {
             error?: {
               message?: string | string[];
             };
+            retryAfter?: number;
+          };
+          headers?: {
+            'retry-after'?: string;
           };
         };
         message?: string;
       };
 
-      const status = error?.response?.status;
+      const status = apiError?.response?.status;
 
       const backendMessage =
-        error?.response?.data?.error?.message ||
-        error?.response?.data?.message ||
-        error?.message ||
+        apiError?.response?.data?.error?.message ||
+        apiError?.response?.data?.message ||
+        apiError?.message ||
         'Login failed';
 
       const message = Array.isArray(backendMessage)
         ? backendMessage.join(' ')
         : backendMessage;
 
-      handleLoginError({
-        message,
-        status,
-        code: error?.code,
-        isNetworkError: !error?.response && status === undefined,
-      });
+      if (status === 429) {
+        const retryAfter =
+          Number(apiError.response?.headers?.['retry-after']) ||
+          Number(apiError.response?.data?.retryAfter) ||
+          60;
+
+        startLockCountdown(
+          Math.min(60, Math.max(1, Math.ceil(retryAfter))),
+        );
+      } else {
+        handleLoginError({
+          message,
+          status,
+          code: apiError?.code,
+          isNetworkError: !apiError?.response && status === undefined,
+        });
+      }
     } finally {
       setLoading(false);
     }
@@ -279,9 +353,10 @@ function LoginForm() {
                 required
                 autoComplete="username"
                 value={email}
+                disabled={lockRemaining > 0}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="Enter your email"
-                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
+                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78] disabled:opacity-60"
               />
             </div>
           </div>
@@ -304,9 +379,10 @@ function LoginForm() {
                 required
                 autoComplete="current-password"
                 value={password}
+                disabled={lockRemaining > 0}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter your password"
-                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78]"
+                className="w-full h-8 pl-9 pr-3 bg-white border border-[#d5e0dd] rounded-lg text-xs text-[#203a3f] font-medium focus:outline-none focus:ring-2 focus:ring-[#287c78] disabled:opacity-60"
               />
             </div>
           </div>
@@ -314,17 +390,21 @@ function LoginForm() {
           {/* Submit */}
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || lockRemaining > 0}
             className="w-full h-8 px-4 bg-[#287c78] hover:bg-[#206562] disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 mt-2"
           >
-            {loading ? 'Authenticating...' : 'Sign In to Accounts'}
+            {loading
+              ? 'Authenticating...'
+              : lockRemaining > 0
+                ? `Try again in ${lockRemaining}s`
+                : 'Sign In to Accounts'}
 
-            {!loading && (
+            {!loading && lockRemaining <= 0 && (
               <ArrowRight className="h-3.5 w-3.5" />
             )}
           </button>
 
-          {/* Reserved Throttle Message Space */}
+          {/* Throttle Message */}
           <div
             className="h-8 flex items-center justify-center"
             aria-live="polite"

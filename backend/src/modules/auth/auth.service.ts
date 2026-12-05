@@ -20,6 +20,9 @@ import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 import { UserSession } from './entities/user-session.entity';
+import {
+  AuthLoginLockService,
+} from './auth-login-lock.service';
 
 type AuthenticatedUser = Pick<
   User,
@@ -34,6 +37,7 @@ export class AuthService {
     private readonly auditService: AuditService,
     private readonly configService: ConfigService,
     private readonly notificationsService: NotificationsService,
+    private readonly loginLockService: AuthLoginLockService,
 
     @InjectRepository(UserSession)
     private readonly sessionRepository: Repository<UserSession>,
@@ -78,6 +82,7 @@ export class AuthService {
   private generateAccessToken(
     user: User,
     sessionId: string,
+    sessionExpiresAt: Date,
   ): string {
     const payload = {
       sub: user.id,
@@ -89,7 +94,10 @@ export class AuthService {
     };
 
     return this.jwtService.sign(payload, {
-      expiresIn: this.getSessionMaxAgeSeconds(),
+      expiresIn: Math.max(
+        1,
+        Math.ceil((sessionExpiresAt.getTime() - Date.now()) / 1000),
+      ),
     });
   }
 
@@ -187,26 +195,6 @@ export class AuthService {
   // FAILED LOGIN AUDIT LOG
   // ==========================================
 
-  private async logFailedLogin(
-    email: string,
-    reason: string,
-    ipAddress?: string,
-    userId?: string,
-  ): Promise<void> {
-    await this.auditService.log({
-      user_id: userId ?? null,
-      action: 'LOGIN_FAILED',
-      entity_type: 'AUTH',
-      entity_id: userId ?? null,
-      ip_address: ipAddress ?? null,
-      new_values: {
-        email,
-        reason,
-        message: 'Login attempt failed',
-      },
-    });
-  }
-
   // ==========================================
   // VALIDATE USER
   // ==========================================
@@ -214,7 +202,7 @@ export class AuthService {
   async validateUser(
     email: string,
     password: string,
-    ipAddress?: string,
+    ipAddress: string,
   ): Promise<AuthenticatedUser | null> {
     const normalizedEmail = email.trim().toLowerCase();
 
@@ -223,11 +211,15 @@ export class AuthService {
     );
 
     if (!user) {
-      await this.logFailedLogin(
+      const status = await this.loginLockService.recordFailedLogin(
+        ipAddress,
         normalizedEmail,
         'UNKNOWN_EMAIL',
-        ipAddress,
       );
+
+      if (status.locked) {
+        throw this.loginLockService.createLockedException(status);
+      }
 
       throw new UnauthorizedException(
         'Invalid email or password',
@@ -240,12 +232,16 @@ export class AuthService {
     );
 
     if (!isPasswordValid) {
-      await this.logFailedLogin(
+      const status = await this.loginLockService.recordFailedLogin(
+        ipAddress,
         normalizedEmail,
         'INVALID_PASSWORD',
-        ipAddress,
         user.id,
       );
+
+      if (status.locked) {
+        throw this.loginLockService.createLockedException(status);
+      }
 
       throw new UnauthorizedException(
         'Invalid email or password',
@@ -253,12 +249,16 @@ export class AuthService {
     }
 
     if (user.status === UserStatus.INACTIVE) {
-      await this.logFailedLogin(
+      const status = await this.loginLockService.recordFailedLogin(
+        ipAddress,
         normalizedEmail,
         'ACCOUNT_DEACTIVATED',
-        ipAddress,
         user.id,
       );
+
+      if (status.locked) {
+        throw this.loginLockService.createLockedException(status);
+      }
 
       throw new UnauthorizedException(
         'Your account is deactivated. Please contact the administrator.',
@@ -279,7 +279,7 @@ export class AuthService {
 
   async login(
     user: AuthenticatedUser,
-    ipAddress?: string,
+    ipAddress: string,
   ) {
     const fullUser = await this.usersService.findByIdForAuthentication(
       user.id,
@@ -297,27 +297,33 @@ export class AuthService {
       );
     }
 
-    await this.usersService.updateLastLogin(fullUser.id);
-
     const session = await this.createSession(fullUser.id);
+
+    try {
+      await this.loginLockService.recordSuccessfulLogin(
+        fullUser,
+        ipAddress,
+        session.id,
+      );
+    } catch (error) {
+      await this.sessionRepository.update(
+        {
+          id: session.id,
+          user_id: fullUser.id,
+          revoked_at: IsNull(),
+        },
+        { revoked_at: new Date() },
+      );
+      throw error;
+    }
+
+    await this.usersService.updateLastLogin(fullUser.id);
 
     const accessToken = this.generateAccessToken(
       fullUser,
       session.id,
+      session.expires_at,
     );
-
-    await this.auditService.log({
-      user_id: fullUser.id,
-      action: 'LOGIN',
-      entity_type: 'AUTH',
-      entity_id: fullUser.id,
-      ip_address: ipAddress,
-      new_values: {
-        email: fullUser.email,
-        session_id: session.id,
-        message: 'User logged in successfully',
-      },
-    });
 
     // Notify CEO only when an Accountant logs in
     await this.notifyCeoAboutAccountantActivity(
@@ -328,6 +334,7 @@ export class AuthService {
     return {
       access_token: accessToken,
       user: this.getSafeUser(fullUser),
+      session_expires_at: session.expires_at,
     };
   }
 
@@ -371,6 +378,7 @@ export class AuthService {
     const accessToken = this.generateAccessToken(
       fullUser,
       session.id,
+      session.expires_at,
     );
 
     await this.auditService.log({
@@ -387,6 +395,7 @@ export class AuthService {
     return {
       access_token: accessToken,
       user: this.getSafeUser(fullUser),
+      session_expires_at: session.expires_at,
     };
   }
 

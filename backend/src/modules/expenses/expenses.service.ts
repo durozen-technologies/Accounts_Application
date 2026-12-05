@@ -36,6 +36,7 @@ import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { CreateExpenseCategoryDto } from './dto/create-expense-category.dto';
 import { CreateExpensePaymentDto } from './dto/create-expense-payment.dto';
+import { generateDraftNumber } from '../../shared/utils/draft-number.util';
 
 @Injectable()
 export class ExpensesService {
@@ -102,6 +103,31 @@ export class ExpensesService {
       error?.code === '23505' &&
       error?.constraint === 'UQ_expense_payments_idempotency_key'
     );
+  }
+
+  private dateOnly(value: Date | string): string {
+    if (value instanceof Date) return value.toISOString().slice(0, 10);
+    return String(value).slice(0, 10);
+  }
+
+  private validateActiveFinancialYearDate(
+    date: Date,
+    label: string,
+    fy: { start_date: Date | string; end_date: Date | string; name: string },
+  ) {
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestException(`Invalid ${label}`);
+    }
+
+    const dateValue = this.dateOnly(date);
+    const start = this.dateOnly(fy.start_date);
+    const end = this.dateOnly(fy.end_date);
+
+    if (dateValue < start || dateValue > end) {
+      throw new BadRequestException(
+        `${label} must be within active financial year ${fy.name} (${start} to ${end})`,
+      );
+    }
   }
 
   /**
@@ -576,6 +602,7 @@ export class ExpensesService {
     if (Number.isNaN(expenseDate.getTime())) {
       throw new BadRequestException('Invalid expense date');
     }
+    this.validateActiveFinancialYearDate(expenseDate, 'Expense date', fy);
 
     const savedExpense = await this.dataSource.transaction(async (manager) => {
       const supplierBillNumber = dto.bill_number?.trim();
@@ -682,9 +709,14 @@ export class ExpensesService {
       const sequence = Number(sequenceResult?.sequence || 0) + 1;
       const expenseNumber =
         `EXP/${fy.name}/${String(sequence).padStart(4, '0')}`;
+      const draftNumber =
+        status === ExpenseStatus.DRAFT
+          ? await generateDraftNumber(manager)
+          : null;
 
       const expense = manager.create(Expense, {
         expense_number: expenseNumber,
+        draft_number: draftNumber,
         category_id: category.id,
         vendor_id: dto.vendor_id || null,
         employee_id: dto.employee_id || null,
@@ -951,6 +983,11 @@ export class ExpensesService {
         if (Number.isNaN(date.getTime())) {
           throw new BadRequestException('Invalid expense date');
         }
+        const fy = await this.companyService.getActiveFinancialYear();
+        if (!fy) {
+          throw new BadRequestException('No active financial year found');
+        }
+        this.validateActiveFinancialYearDate(date, 'Expense date', fy);
         expense.expense_date = date;
       }
 
@@ -1010,23 +1047,31 @@ export class ExpensesService {
       }
 
       if (dto.next_recurring_date !== undefined) {
-        const date = new Date(dto.next_recurring_date);
-        if (Number.isNaN(date.getTime())) {
-          throw new BadRequestException(
-            'Invalid next recurring date',
-          );
+        if (dto.next_recurring_date === null) {
+          expense.next_recurring_date = null;
+        } else {
+          const date = new Date(dto.next_recurring_date);
+          if (Number.isNaN(date.getTime())) {
+            throw new BadRequestException(
+              'Invalid next recurring date',
+            );
+          }
+          expense.next_recurring_date = date;
         }
-        expense.next_recurring_date = date;
       }
 
       if (dto.recurring_end_date !== undefined) {
-        const date = new Date(dto.recurring_end_date);
-        if (Number.isNaN(date.getTime())) {
-          throw new BadRequestException(
-            'Invalid recurring end date',
-          );
+        if (dto.recurring_end_date === null) {
+          expense.recurring_end_date = null;
+        } else {
+          const date = new Date(dto.recurring_end_date);
+          if (Number.isNaN(date.getTime())) {
+            throw new BadRequestException(
+              'Invalid recurring end date',
+            );
+          }
+          expense.recurring_end_date = date;
         }
-        expense.recurring_end_date = date;
       }
 
       if (dto.is_fixed_asset !== undefined) {
@@ -1399,6 +1444,12 @@ export class ExpensesService {
     if (Number.isNaN(paymentDate.getTime())) {
       throw new BadRequestException('Invalid payment date');
     }
+
+    const fy = await this.companyService.getActiveFinancialYear();
+    if (!fy) {
+      throw new BadRequestException('No active financial year found');
+    }
+    this.validateActiveFinancialYearDate(paymentDate, 'Payment date', fy);
 
     try {
       return await this.dataSource.transaction(async (manager) => {

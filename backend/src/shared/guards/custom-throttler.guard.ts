@@ -15,7 +15,7 @@ export class CustomThrottlerGuard extends ThrottlerGuard {
     context: ExecutionContext,
   ): Promise<void> {
     throw new ThrottlerException(
-      'Too many login attempts. Please wait 60 seconds after trying again.',
+      'Too many login attempts. Please try again shortly.',
     );
   }
 }

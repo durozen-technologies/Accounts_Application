@@ -6,7 +6,7 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "format": "prettier --write \"src/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
@@ -23,7 +23,8 @@
     "migration:show:test": "typeorm-ts-node-commonjs migration:show -d src/database/data-source.ts",
     "migration:run:test": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
     "migration:revert:test": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
-    "migration:run:deployment": "ts-node -r dotenv/config src/scripts/run-deployment-migrations.ts"
+    "migration:run:deployment": "ts-node -r dotenv/config src/scripts/run-deployment-migrations.ts",
+    "test:e2e": "set \"APP_TEST_MODE=e2e\" && set \"DB_NAME=Account_db_employee_test\" && vitest run --config vitest.config.e2e.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.10",
@@ -67,6 +68,7 @@
     "prettier": "^3.5.2",
     "source-map-support": "^0.5.21",
     "ts-node": "^10.9.2",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "5.1.2"
   }
 }

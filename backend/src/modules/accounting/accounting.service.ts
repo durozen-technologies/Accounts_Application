@@ -131,7 +131,7 @@ export class AccountingService {
 
   async createAccount(
     data: Partial<ChartOfAccounts>,
-    userId?: string,
+    userId: string,
     ipAddress?: string,
   ): Promise<ChartOfAccounts> {
     const existing = await this.coaRepository.findOne({
@@ -156,10 +156,15 @@ export class AccountingService {
         await this.auditService.log(
           {
             user_id: userId || null,
-            action: 'CREATE',
-            entity_type: 'CHART_OF_ACCOUNT',
+            action: 'ACCOUNT_CREATED',
+            entity_type: 'ACCOUNT',
             entity_id: savedAccount.id,
-            new_values: savedAccount,
+            new_values: {
+              code: savedAccount.code,
+              name: savedAccount.name,
+              account_type: savedAccount.account_type,
+            },
+            old_values: null,
             ip_address: ipAddress || null,
           },
           manager,
@@ -590,10 +595,18 @@ export class AccountingService {
         await this.auditService.log(
           {
             user_id: dto.created_by_id || null,
-            action: 'POST',
+            action: 'JOURNAL_POSTED',
             entity_type: 'JOURNAL_ENTRY',
             entity_id: result.id,
-            new_values: result,
+            old_values: null,
+            new_values: {
+              entry_number: result.entry_number,
+              narration: result.narration,
+              source_type: result.source_type,
+              status: result.status,
+              financial_year_id: result.financial_year_id,
+              line_count: dto.lines.length,
+            },
             ip_address: auditContext?.ip_address || null,
           },
           manager,
@@ -603,11 +616,10 @@ export class AccountingService {
       return result;
     };
 
-    if (transactionManager) {
-      return execute(transactionManager);
-    }
-
     try {
+      if (transactionManager) {
+        return await execute(transactionManager);
+      }
       return await this.dataSource.transaction(execute);
     } catch (error: any) {
       if (error?.code !== '23505' || !dto.idempotency_key) {
@@ -756,7 +768,6 @@ export class AccountingService {
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-journal-number'))",
       );
-      const count = await manager.count(JournalEntry);
       const reversalNumber = `REV/${reversalDate.slice(0, 4)}/${String(count + 1).padStart(5, '0')}`;
 
       const reversalEntry = manager.create(JournalEntry, {

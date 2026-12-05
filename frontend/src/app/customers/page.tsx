@@ -361,7 +361,7 @@ export default function CustomersPage() {
   const [profileError, setProfileError] = useState('');
   const [profileTab, setProfileTab] = useState<ProfileTab>('OVERVIEW');
   const [receivablesPage, setReceivablesPage] = useState(1);
-  const [receivablesPageSize, setReceivablesPageSize] = useState(10);
+  const receivablesPageSize = 10;
 
   // Ledger Date & Financial Year Filters
   const [ledgerStartDate, setLedgerStartDate] = useState('');
@@ -1031,6 +1031,9 @@ export default function CustomersPage() {
   const activeCustomers = customers.filter(
     (c) => String(c.status || 'ACTIVE').toUpperCase() === 'ACTIVE',
   ).length;
+  const inactiveCustomers = customers.filter(
+    (c) => String(c.status || 'ACTIVE').toUpperCase() === 'INACTIVE',
+  ).length;
 
   const totalInvoicedAll = customers.reduce(
     (sum, c) => sum + Number(c.total_invoiced || 0),
@@ -1112,7 +1115,7 @@ export default function CustomersPage() {
 
         <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto w-full">
           {/* SUMMARY CARDS */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
             <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs">
               <div className="flex justify-between items-center">
                 <span className="text-xs text-[#8993a5] font-semibold">Total Customers</span>
@@ -1129,6 +1132,15 @@ export default function CustomersPage() {
               </div>
               <div className="text-2xl font-bold text-[#1b9e76] mt-2">{activeCustomers}</div>
               <div className="text-[11px] text-[#8993a5] mt-1">Operating customer records</div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-xs text-[#8993a5] font-semibold">Inactive Customers</span>
+                <AlertCircle className="h-4 w-4 text-[#d75a67]" />
+              </div>
+              <div className="text-2xl font-bold text-[#d75a67] mt-2">{inactiveCustomers}</div>
+              <div className="text-[11px] text-[#8993a5] mt-1">Inactive customer records</div>
             </div>
 
             <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs">
@@ -2004,21 +2016,6 @@ export default function CustomersPage() {
 
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="flex items-center gap-2 text-[#758195]">
-                          <label htmlFor="receivables-page-size">Rows per page:</label>
-                          <select
-                            id="receivables-page-size"
-                            value={receivablesPageSize}
-                            onChange={(e) => {
-                              setReceivablesPageSize(Number(e.target.value));
-                              setReceivablesPage(1);
-                            }}
-                            className="rounded border border-[#e8edf3] bg-white px-2 py-1 text-xs font-semibold text-[#17223a]"
-                          >
-                            <option value={4}>4</option>
-                            <option value={10}>10</option>
-                            <option value={20}>20</option>
-                            <option value={30}>30</option>
-                          </select>
                           <span>
                             Showing {ageingInvoices.length === 0 ? 0 : (receivablesPage - 1) * receivablesPageSize + 1}
                             {'–'}

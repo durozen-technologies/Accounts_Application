@@ -138,6 +138,7 @@ type FinancialYearOption = {
   name: string;
   start_date: string | Date;
   end_date: string | Date;
+  status?: string;
 };
 
 const ALL_REPORT_TABS: ReportTab[] = [
@@ -600,6 +601,8 @@ export default function ReportsPage() {
   const [cashBankAccounts, setCashBankAccounts] = useState<CashBankOption[]>([]);
   const [referenceError, setReferenceError] = useState<string | null>(null);
   const activeRequests = useRef(new Set<ReportTab>());
+  const pnlRequestSequence = useRef(0);
+  const initialPnlLoadStarted = useRef(false);
   const [excelExporting, setExcelExporting] = useState(false);
   const [pdfExporting, setPdfExporting] = useState(false);
 
@@ -614,8 +617,11 @@ export default function ReportsPage() {
         setErrors((current) => ({ ...current, [report]: null }));
         return;
       }
-      if (activeRequests.current.has(report)) return;
-      activeRequests.current.add(report);
+      const requestId = report === 'PNL' ? ++pnlRequestSequence.current : null;
+      if (report !== 'PNL') {
+        if (activeRequests.current.has(report)) return;
+        activeRequests.current.add(report);
+      }
       setLoading((current) => ({ ...current, [report]: true }));
       setErrors((current) => ({ ...current, [report]: null }));
 
@@ -728,13 +734,24 @@ export default function ReportsPage() {
           data = { rows };
         }
 
-        setReports((current) => ({ ...current, [report]: data }));
+        if (report !== 'PNL' || requestId === pnlRequestSequence.current) {
+          setReports((current) => ({ ...current, [report]: data }));
+        }
       } catch (error) {
         console.error(error);
-        setErrors((current) => ({ ...current, [report]: reportErrorMessages[report] }));
+        if (report !== 'PNL' || requestId === pnlRequestSequence.current) {
+          setErrors((current) => ({
+            ...current,
+            [report]: reportErrorMessages[report],
+          }));
+        }
       } finally {
-        activeRequests.current.delete(report);
-        setLoading((current) => ({ ...current, [report]: false }));
+        if (report !== 'PNL') {
+          activeRequests.current.delete(report);
+          setLoading((current) => ({ ...current, [report]: false }));
+        } else if (requestId === pnlRequestSequence.current) {
+          setLoading((current) => ({ ...current, [report]: false }));
+        }
       }
     },
     [],
@@ -754,6 +771,44 @@ export default function ReportsPage() {
       active = false;
     };
   }, [loadReport]);
+
+  useEffect(() => {
+    if (financialYearsLoading || initialPnlLoadStarted.current) return;
+
+    const activeFinancialYear = financialYears.find(
+      (financialYear) => financialYear.status === 'ACTIVE',
+    );
+    if (!activeFinancialYear) {
+      setLoading((current) => ({ ...current, PNL: false }));
+      setFilterErrors((current) => ({
+        ...current,
+        PNL: 'No active financial year is available. Select a financial year or enter custom dates.',
+      }));
+      return;
+    }
+
+    const startDate = toDateInputValue(activeFinancialYear.start_date);
+    const endDate = toDateInputValue(activeFinancialYear.end_date);
+    if (!isValidDate(startDate) || !isValidDate(endDate) || startDate > endDate) {
+      setLoading((current) => ({ ...current, PNL: false }));
+      setFilterErrors((current) => ({
+        ...current,
+        PNL: 'The active financial year has invalid dates. Select another year or enter custom dates.',
+      }));
+      return;
+    }
+
+    const filters = {
+      ...createEmptyReportFilters(),
+      financialYearId: activeFinancialYear.id,
+      startDate,
+      endDate,
+    };
+    setDraftFilters((current) => ({ ...current, PNL: filters }));
+    setAppliedFilters((current) => ({ ...current, PNL: filters }));
+    initialPnlLoadStarted.current = true;
+    void loadReport('PNL', filters);
+  }, [financialYears, financialYearsLoading, loadReport]);
 
   useEffect(() => {
     const report = activeReport;
@@ -1625,8 +1680,8 @@ export default function ReportsPage() {
                 )}
                 {(activeReport !== 'RECEIVABLES_AGEING' && activeReport !== 'PAYABLES_AGEING') && (
                   <div className="flex items-center gap-2">
-                    <button type="button" onClick={applyReportFilters} disabled={loading[activeReport]} className="rounded-lg bg-[#173e48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-50">Apply</button>
-                    <button type="button" onClick={clearReportFilters} disabled={loading[activeReport]} className="rounded-lg border border-[#e8edf3] px-3.5 py-2 text-xs font-semibold text-[#758195] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-50">Clear</button>
+                    <button type="button" onClick={applyReportFilters} disabled={loading[activeReport] && activeReport !== 'PNL'} className="rounded-lg bg-[#173e48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-50">Apply</button>
+                    <button type="button" onClick={clearReportFilters} disabled={loading[activeReport] && activeReport !== 'PNL'} className="rounded-lg border border-[#e8edf3] px-3.5 py-2 text-xs font-semibold text-[#758195] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-50">Clear</button>
                   </div>
                 )}
               </div>

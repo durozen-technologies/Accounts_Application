@@ -16,6 +16,7 @@ import { Request } from 'express';
 import {
   AuditService,
   AuditModule,
+  AccountingAuditTab,
 } from './audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -112,6 +113,43 @@ export class AuditController {
     return normalized as AuditModule;
   }
 
+  private parseAccountingTab(
+    value: string | undefined,
+    module: AuditModule,
+  ): AccountingAuditTab | undefined {
+    if (value === undefined || value === '') {
+      return undefined;
+    }
+
+    if (module !== 'accounting') {
+      throw new BadRequestException(
+        'The tab filter is only supported for the accounting module',
+      );
+    }
+
+    const normalized = value.trim().toUpperCase();
+
+    const allowedTabs: AccountingAuditTab[] = [
+      'TRIAL_BALANCE',
+      'LEDGER',
+      'JOURNALS',
+      'COA',
+      'AUDIT',
+    ];
+
+    if (
+      !allowedTabs.includes(
+        normalized as AccountingAuditTab,
+      )
+    ) {
+      throw new BadRequestException(
+        'Invalid accounting tab. Allowed values: TRIAL_BALANCE, LEDGER, JOURNALS, COA, AUDIT',
+      );
+    }
+
+    return normalized as AccountingAuditTab;
+  }
+
   // GET /api/v1/audit
   //
   // CEO:
@@ -120,19 +158,12 @@ export class AuditController {
   // Accountant:
   // - Can only see their own activities.
   //
-  // Module:
-  // - customers
-  // - vendors
-  // - expenses
-  // - invoices
-  // - employees
-  // - payroll
-  // - reports
-  // - accounting
-  // - journals
-  // - chart_of_accounts
-  // - general_ledger
-  // - all
+  // Accounting tabs:
+  // - TRIAL_BALANCE
+  // - LEDGER
+  // - JOURNALS
+  // - COA
+  // - AUDIT
 
   @Get()
   @Roles(Role.CEO, Role.ACCOUNTANT)
@@ -146,6 +177,7 @@ export class AuditController {
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('module') module?: string,
+    @Query('tab') tab?: string,
   ) {
     const role = req.user?.['role'] as Role;
 
@@ -162,6 +194,11 @@ export class AuditController {
     }
 
     const parsedModule = this.parseModule(module);
+
+    const parsedTab = this.parseAccountingTab(
+      tab,
+      parsedModule,
+    );
 
     const parsedPage = this.parsePositiveInteger(
       page,
@@ -198,7 +235,8 @@ export class AuditController {
 
     if (parsedEndDate) {
       endDateExclusive = new Date(
-        parsedEndDate.getTime() + 24 * 60 * 60 * 1000,
+        parsedEndDate.getTime() +
+          24 * 60 * 60 * 1000,
       );
     }
 
@@ -208,7 +246,10 @@ export class AuditController {
       );
     }
 
-    if (entityType !== undefined && !entityType.trim()) {
+    if (
+      entityType !== undefined &&
+      !entityType.trim()
+    ) {
       throw new BadRequestException(
         'Entity type cannot be empty',
       );
@@ -220,6 +261,7 @@ export class AuditController {
       );
     }
 
+    // Never trust an Accountant-supplied userId.
     const effectiveUserId =
       role === Role.ACCOUNTANT
         ? authenticatedUserId
@@ -229,6 +271,7 @@ export class AuditController {
       action: action?.trim().toUpperCase(),
       entityType: entityType?.trim().toUpperCase(),
       module: parsedModule,
+      tab: parsedTab,
       userId: effectiveUserId,
       startDate: parsedStartDate,
       endDateExclusive,
@@ -244,7 +287,8 @@ export class AuditController {
   async findByEntity(
     @Req() req: Request,
     @Param('entityType') entityType: string,
-    @Param('entityId', ParseUUIDPipe) entityId: string,
+    @Param('entityId', ParseUUIDPipe)
+    entityId: string,
   ) {
     const role = req.user?.['role'] as Role;
 

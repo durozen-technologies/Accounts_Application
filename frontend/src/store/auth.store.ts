@@ -24,6 +24,8 @@ interface AuthState {
     status?: number;
     code?: string;
     isNetworkError?: boolean;
+    retryAfter?: number;
+    retryAfterMs?: number;
   }>;
 
   logout: () => Promise<void>;
@@ -87,24 +89,48 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       let status: number | undefined;
       let code: string | undefined;
       let isNetworkError = false;
+      let retryAfter: number | undefined;
+      let retryAfterMs: number | undefined;
 
       if (axios.isAxiosError(error)) {
         status = error.response?.status;
         code = error.code;
+        const responseMessage =
+          error.response?.data?.error?.message ||
+          error.response?.data?.message;
+
         if (!error.response) {
           isNetworkError = true;
-          message = 'Unable to reach authentication server. Please verify the backend service is running.';
+          message =
+            'Unable to reach the authentication server. Please verify the backend service is running.';
         } else if (error.response.status >= 500) {
           message = 'Authentication service error. Please try again shortly.';
-        } else {
-          message =
-            error.response?.data?.error?.message ||
-            error.response?.data?.message ||
-            message;
+        } else if (Array.isArray(responseMessage)) {
+          message = responseMessage.join(', ');
+        } else if (typeof responseMessage === 'string') {
+          message = responseMessage;
         }
+        const headerRetryAfter = Number(
+          error.response?.headers?.['retry-after'],
+        );
+        retryAfter =
+          Number(error.response?.data?.retryAfter) ||
+          (Number.isFinite(headerRetryAfter)
+            ? headerRetryAfter
+            : undefined);
+        retryAfterMs = Number(
+          error.response?.data?.retryAfterMs,
+        );
       } else if (error instanceof Error) {
         message = error.message;
       }
+
+      const validRetryAfterMs =
+        typeof retryAfterMs === 'number' &&
+        Number.isFinite(retryAfterMs) &&
+        retryAfterMs > 0
+          ? retryAfterMs
+          : undefined;
 
       return {
         success: false,
@@ -112,6 +138,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         status,
         code,
         isNetworkError,
+        retryAfter,
+        retryAfterMs: validRetryAfterMs,
       };
     }
   },

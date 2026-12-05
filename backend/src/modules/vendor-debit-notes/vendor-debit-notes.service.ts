@@ -31,6 +31,34 @@ export class VendorDebitNotesService {
 
   async create(dto: CreateVendorDebitNoteDto, userId: string) {
     return this.dataSource.transaction(async (manager) => {
+      const financialYear = await manager.findOne(FinancialYear, {
+        where: { status: FinancialYearStatus.ACTIVE },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!financialYear) {
+        throw new BadRequestException('No active financial year found');
+      }
+
+      const noteDate = new Date(dto.note_date);
+      if (Number.isNaN(noteDate.getTime())) {
+        throw new BadRequestException('Invalid debit note date');
+      }
+
+      const dateOnly = (value: Date | string) =>
+        value instanceof Date
+          ? value.toISOString().slice(0, 10)
+          : String(value).slice(0, 10);
+      const noteDateValue = dateOnly(noteDate);
+      const fyStart = dateOnly(financialYear.start_date);
+      const fyEnd = dateOnly(financialYear.end_date);
+
+      if (noteDateValue < fyStart || noteDateValue > fyEnd) {
+        throw new BadRequestException(
+          `Debit note date must be within active financial year ${financialYear.name} (${fyStart} to ${fyEnd})`,
+        );
+      }
+
       const bill = await manager.findOne(VendorBill, {
         where: { id: dto.bill_id },
         lock: { mode: 'pessimistic_write' },
@@ -67,31 +95,6 @@ export class VendorDebitNotesService {
 
       const ratio = amount / billTotal;
 
-      const noteDate = new Date(dto.note_date);
-
-      if (Number.isNaN(noteDate.getTime())) {
-        throw new BadRequestException('A valid debit note date is required');
-      }
-
-      const financialYear = await manager.findOne(FinancialYear, {
-        where: { status: FinancialYearStatus.ACTIVE },
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      if (!financialYear) {
-        throw new BadRequestException('No active financial year found');
-      }
-
-      const noteDateOnly = noteDate.toISOString().slice(0, 10);
-      const startDate = String(financialYear.start_date).slice(0, 10);
-      const endDate = String(financialYear.end_date).slice(0, 10);
-
-      if (noteDateOnly < startDate || noteDateOnly > endDate) {
-        throw new BadRequestException(
-          `Debit note date must fall within active financial year ${financialYear.name}`,
-        );
-      }
-
       const taxableAmount = Number(
         (Number(bill.taxable_amount) * ratio).toFixed(2),
       );
@@ -108,11 +111,27 @@ export class VendorDebitNotesService {
         (Number(bill.igst_amount) * ratio).toFixed(2),
       );
 
-      const year = noteDate.getFullYear();
-      const count = await manager.count(VendorDebitNote);
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`accounts_software_vendor_debit_note_sequence:${financialYear.id}`],
+      );
+
+      const sequenceResult = await manager
+        .getRepository(VendorDebitNote)
+        .createQueryBuilder('note')
+        .select(
+          `COALESCE(MAX(CAST(SUBSTRING(note.note_number FROM '[0-9]+$') AS INTEGER)), 0)`,
+          'sequence',
+        )
+        .where('note.financial_year_id = :fyId', { fyId: financialYear.id })
+        .andWhere(`note.note_number ~ '[0-9]+$'`)
+        .getRawOne();
+
+      const sequence = Number(sequenceResult?.sequence || 0) + 1;
+      const noteNumber = `VDN/${financialYear.name}/${String(sequence).padStart(5, '0')}`;
 
       const note = manager.create(VendorDebitNote, {
-        note_number: `VDN/${year}/${String(count + 1).padStart(5, '0')}`,
+        note_number: noteNumber,
         vendor_id: bill.vendor_id,
         bill_id: bill.id,
         note_date: noteDate,

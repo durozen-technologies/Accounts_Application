@@ -56,7 +56,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
       },
     ]),
 
-    // PostgreSQL database connection
+   // PostgreSQL database connection
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -73,6 +73,35 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
         retryDelay: 3000,
       }),
     }),
+
+
+    ///neoon 
+
+
+// TypeOrmModule.forRootAsync({
+//   imports: [ConfigModule],
+//   inject: [ConfigService],
+//   useFactory: (configService: ConfigService) => ({
+//     type: 'postgres' as const,
+//     host: configService.get<string>('DB_HOST', 'localhost'),
+//     port: Number(configService.get<string>('DB_PORT', '5432')),
+//     username: configService.get<string>('DB_USER', 'postgres'),
+//     password: configService.get<string>('DB_PASSWORD', ''),
+//     database: configService.get<string>('DB_NAME', 'Account_db'),
+
+//     ssl:
+//       configService.get<string>('DB_SSL', 'false') === 'true'
+//         ? { rejectUnauthorized: true }
+//         : false,
+
+//     autoLoadEntities: true,
+//     synchronize: false,
+//     retryAttempts: 5,
+//     retryDelay: 3000,
+//   }),
+// }),
+
+
 
     // Application modules
     UsersModule,

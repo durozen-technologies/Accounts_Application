@@ -87,13 +87,13 @@ async function runTests() {
   // Mock audit logging so this verification script does not create test audit rows.
   const mockAuditService = { log: async () => undefined };
 
- const accountingService = new AccountingService(
-  dataSource.getRepository(ChartOfAccounts),
-  dataSource.getRepository(JournalEntry),
-  dataSource.getRepository(JournalEntryLine),
-  dataSource,
-  mockAuditService as any,
-);
+  const accountingService = new AccountingService(
+    dataSource.getRepository(ChartOfAccounts),
+    dataSource.getRepository(JournalEntry),
+    dataSource.getRepository(JournalEntryLine),
+    dataSource,
+    mockAuditService as any,
+  );
 
  const companyService = new CompanyService(
   dataSource.getRepository(CompanySettings),

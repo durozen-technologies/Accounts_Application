@@ -9,6 +9,32 @@ import { ResponseInterceptor } from './shared/interceptors/response.interceptor'
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  const trustProxySetting = process.env.TRUST_PROXY?.trim();
+  if (!trustProxySetting || trustProxySetting.toLowerCase() === 'false') {
+    app.getHttpAdapter().getInstance().set('trust proxy', false);
+  } else {
+    const trustedProxies = trustProxySetting
+      .split(',')
+      .map((proxy) => proxy.trim());
+
+    if (
+      trustedProxies.length === 0 ||
+      trustedProxies.some((proxy) => !proxy) ||
+      trustedProxies.some(
+        (proxy) => proxy.toLowerCase() === 'true',
+      )
+    ) {
+      throw new Error(
+        'TRUST_PROXY must be false or a comma-separated list of trusted proxy IPs/CIDRs.',
+      );
+    }
+
+    app
+      .getHttpAdapter()
+      .getInstance()
+      .set('trust proxy', trustedProxies);
+  }
+
   const backendUrl = process.env.BACKEND_URL;
   const frontendUrl = process.env.FRONTEND_URL;
 

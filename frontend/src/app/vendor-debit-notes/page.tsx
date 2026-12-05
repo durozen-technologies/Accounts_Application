@@ -7,6 +7,7 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { useFinancialYearStore } from '../../store/financial-year.store';
 import {
   PlusCircle,
   FileText,
@@ -92,6 +93,12 @@ function getTodayDate(): string {
 }
 
 export default function VendorDebitNotesPage() {
+  const activeFinancialYear = useFinancialYearStore(
+    (state) => state.activeFinancialYear,
+  );
+  const fetchFinancialYears = useFinancialYearStore(
+    (state) => state.fetchFinancialYears,
+  );
   const [notes, setNotes] = useState<VendorDebitNote[]>([]);
   const [bills, setBills] = useState<VendorBill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -158,10 +165,11 @@ export default function VendorDebitNotesPage() {
     } finally {
       setLoading(false);
     }
-  }, [fetchData]);
+  }, [fetchData, fetchFinancialYears]);
 
   // Initial data loading.
   useEffect(() => {
+    void fetchFinancialYears();
     let cancelled = false;
 
     fetchData()
@@ -202,8 +210,15 @@ export default function VendorDebitNotesPage() {
   const selectedBill = bills.find((bill) => bill.id === billId);
 
   const resetForm = () => {
+    const today = getTodayDate();
+    const defaultDate =
+      activeFinancialYear &&
+      today >= activeFinancialYear.start_date &&
+      today <= activeFinancialYear.end_date
+        ? today
+        : activeFinancialYear?.start_date || today;
     setBillId(bills[0]?.id || '');
-    setNoteDate(getTodayDate());
+    setNoteDate(defaultDate);
     setReason('');
     setAmount('');
     setFormError('');
@@ -227,6 +242,17 @@ export default function VendorDebitNotesPage() {
 
     if (!noteDate) {
       setFormError('Please select the note date.');
+      return;
+    }
+
+    if (
+      activeFinancialYear &&
+      (noteDate < activeFinancialYear.start_date ||
+        noteDate > activeFinancialYear.end_date)
+    ) {
+      setFormError(
+        `Debit note date must be within active financial year ${activeFinancialYear.name}`,
+      );
       return;
     }
 
@@ -484,6 +510,11 @@ export default function VendorDebitNotesPage() {
                   <p className="text-[11px] text-[#8993a5] mt-1">
                     Select a posted bill and enter the debit amount
                   </p>
+                  {activeFinancialYear && (
+                    <p className="text-[11px] font-semibold text-[#758195] mt-1">
+                      Active FY: {activeFinancialYear.name}
+                    </p>
+                  )}
                 </div>
                 <button
                   onClick={() => setShowModal(false)}
@@ -525,6 +556,8 @@ export default function VendorDebitNotesPage() {
                   <input
                     type="date"
                     required
+                    min={activeFinancialYear?.start_date}
+                    max={activeFinancialYear?.end_date}
                     value={noteDate}
                     onChange={(e) => setNoteDate(e.target.value)}
                     className={inputClass}

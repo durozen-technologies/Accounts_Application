@@ -11,6 +11,7 @@ import {
 import { TypeOrmModule } from '@nestjs/typeorm';
 
 import { AuthService } from './auth.service';
+import { AuthLoginLockService } from './auth-login-lock.service';
 import { AuthController } from './auth.controller';
 
 import { UsersModule } from '../users/users.module';
@@ -19,6 +20,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 
 import { LocalStrategy } from './strategies/local.strategy';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import { LoginLockGuard } from './guards/login-lock.guard';
 
 import { UserSession } from './entities/user-session.entity';
 
@@ -77,6 +79,8 @@ import { UserSession } from './entities/user-session.entity';
 
   providers: [
     AuthService,
+    AuthLoginLockService,
+    LoginLockGuard,
     LocalStrategy,
     JwtStrategy,
   ],

@@ -21,6 +21,7 @@ export default new DataSource({
   password: process.env.TEST_DB_PASSWORD,
   database,
   entities: [__dirname + '/../modules/**/*.entity{.ts,.js}'],
-  migrations: [__dirname + '/migrations/*{.ts,.js}'],
+  migrations: [__dirname + '/migrations/[0-9]*{.ts,.js}'],
+  migrationsTableName: 'typeorm_migrations',
   synchronize: false,
 });
