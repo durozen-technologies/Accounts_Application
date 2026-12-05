@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
@@ -779,23 +779,35 @@ export default function ReportsPage() {
       (financialYear) => financialYear.status === 'ACTIVE',
     );
     if (!activeFinancialYear) {
-      setLoading((current) => ({ ...current, PNL: false }));
-      setFilterErrors((current) => ({
-        ...current,
-        PNL: 'No active financial year is available. Select a financial year or enter custom dates.',
-      }));
-      return;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setLoading((current) => ({ ...current, PNL: false }));
+        setFilterErrors((current) => ({
+          ...current,
+          PNL: 'No active financial year is available. Select a financial year or enter custom dates.',
+        }));
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const startDate = toDateInputValue(activeFinancialYear.start_date);
     const endDate = toDateInputValue(activeFinancialYear.end_date);
     if (!isValidDate(startDate) || !isValidDate(endDate) || startDate > endDate) {
-      setLoading((current) => ({ ...current, PNL: false }));
-      setFilterErrors((current) => ({
-        ...current,
-        PNL: 'The active financial year has invalid dates. Select another year or enter custom dates.',
-      }));
-      return;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setLoading((current) => ({ ...current, PNL: false }));
+        setFilterErrors((current) => ({
+          ...current,
+          PNL: 'The active financial year has invalid dates. Select another year or enter custom dates.',
+        }));
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const filters = {
@@ -804,10 +816,17 @@ export default function ReportsPage() {
       startDate,
       endDate,
     };
-    setDraftFilters((current) => ({ ...current, PNL: filters }));
-    setAppliedFilters((current) => ({ ...current, PNL: filters }));
     initialPnlLoadStarted.current = true;
-    void loadReport('PNL', filters);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setDraftFilters((current) => ({ ...current, PNL: filters }));
+      setAppliedFilters((current) => ({ ...current, PNL: filters }));
+      void loadReport('PNL', filters);
+    });
+    return () => {
+      active = false;
+    };
   }, [financialYears, financialYearsLoading, loadReport]);
 
   useEffect(() => {

@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 
 import api from '../../lib/api';
+import { formatDate } from '../../lib/format';
 import { useAuthStore } from '../../store/auth.store';
 import Header from '../../components/Header';
 import Sidebar from '../../components/Sidebar';

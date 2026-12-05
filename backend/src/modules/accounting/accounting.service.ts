@@ -768,6 +768,7 @@ export class AccountingService {
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-journal-number'))",
       );
+      const count = await manager.count(JournalEntry);
       const reversalNumber = `REV/${reversalDate.slice(0, 4)}/${String(count + 1).padStart(5, '0')}`;
 
       const reversalEntry = manager.create(JournalEntry, {

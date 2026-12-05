@@ -53,6 +53,17 @@ interface TrialBalanceData {
   total_credit: number;
 }
 
+interface LedgerTransaction {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  debit: number;
+  credit: number;
+  running_balance: number;
+}
+
 interface LedgerData {
   brought_forward_balance?: number;
   closing_balance: number;

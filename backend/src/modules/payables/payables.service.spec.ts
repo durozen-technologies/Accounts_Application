@@ -26,6 +26,8 @@ function createService(overrides: any = {}) {
     getActiveFinancialYear: vi.fn().mockResolvedValue({
       id: 'fy-1',
       name: '2025-26',
+      start_date: '2025-04-01',
+      end_date: '2027-03-31',
     }),
   };
   const accountingService = {
@@ -171,7 +173,7 @@ describe('PayablesService payment validation', () => {
       vendorRepo as any,
       accountRepo as any,
       dataSource as any,
-      { getActiveFinancialYear: vi.fn().mockResolvedValue({ id: 'fy-1', name: '2026-27' }) } as any,
+      { getActiveFinancialYear: vi.fn().mockResolvedValue({ id: 'fy-1', name: '2026-27', start_date: '2026-04-01', end_date: '2027-03-31' }) } as any,
       {
         getAccountByCode: vi.fn().mockResolvedValue({ id: 'ap-1' }),
         postJournalEntry: vi.fn().mockResolvedValue({ id: 'j-1' }),
@@ -287,7 +289,7 @@ describe('PayablesService payment validation', () => {
       {} as any,
       {} as any,
       { transaction: vi.fn(async (callback: any) => callback(manager)) } as any,
-      { getActiveFinancialYear: vi.fn().mockResolvedValue({ id: 'fy-1', name: '2026-27' }) } as any,
+      { getActiveFinancialYear: vi.fn().mockResolvedValue({ id: 'fy-1', name: '2026-27', start_date: '2026-04-01', end_date: '2027-03-31' }) } as any,
       {
         getAccountByCode: vi.fn().mockResolvedValue({ id: 'ap-1' }),
         postJournalEntry: vi.fn().mockRejectedValue(new Error('journal failure')),

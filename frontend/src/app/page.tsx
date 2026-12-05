@@ -296,6 +296,21 @@ const commitmentStatusLabels: Record<VendorPaymentCommitmentStatus, string> = {
   UPCOMING: 'Upcoming',
 };
 
+interface RecentJournalLine {
+  debit?: number | string;
+  credit?: number | string;
+}
+
+interface RecentJournalTx {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  status: string;
+  lines?: RecentJournalLine[];
+}
+
 function isTrendItem(item: unknown): item is IncomeExpenseTrendItem {
   if (typeof item !== 'object' || item === null) return false;
   const r = item as Record<string, unknown>;
@@ -367,7 +382,7 @@ export default function DashboardPage() {
     trend: 0,
   });
   const [summary, setSummary] = useState<DashboardSummary>(initialSummary);
-  const [recentTx, setRecentTx] = useState<any[]>([]);
+  const [recentTx, setRecentTx] = useState<RecentJournalTx[]>([]);
   const [recAgeing, setRecAgeing] =
     useState<ReceivablesAgeingSummary | null>(null);
   const [payAgeing, setPayAgeing] =
@@ -801,7 +816,7 @@ export default function DashboardPage() {
       barColor: '#1b9e76',
       loading: loading.receivables,
       error: errors.receivables,
-      retry: loadReceivablesAgeing,
+      sectionKey: 'receivables' as const,
     },
     {
       title: 'Vendor Payables Ageing',
@@ -812,7 +827,7 @@ export default function DashboardPage() {
       barColor: '#d75a67',
       loading: loading.payables,
       error: errors.payables,
-      retry: loadPayablesAgeing,
+      sectionKey: 'payables' as const,
     },
   ];
 
@@ -1352,7 +1367,7 @@ export default function DashboardPage() {
               barColor,
               loading: isSectionLoading,
               error,
-              retry,
+              sectionKey,
             }) => {
               const chartData = values
                 ? ageingBuckets.map(({ key, label }) => ({
@@ -1389,7 +1404,11 @@ export default function DashboardPage() {
                       <p role="alert">{error}</p>
                       <button
                         type="button"
-                        onClick={() => void retry()}
+                        onClick={() =>
+                          void (sectionKey === 'receivables'
+                            ? loadReceivablesAgeing()
+                            : loadPayablesAgeing())
+                        }
                         disabled={isSectionLoading}
                         className="self-start rounded-md border border-[#d75a67]/30 px-3 py-1.5 font-semibold hover:bg-white/60 disabled:opacity-60 sm:self-auto"
                       >

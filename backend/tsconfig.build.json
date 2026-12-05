@@ -11,6 +11,7 @@
     "dist",
     "**/*.spec.ts",
     "vitest.config*.ts",
-    "src/database/seeds/**/*"
+    "src/database/seeds/**/*",
+    "src/modules/customers/test-customer-verification.ts"
   ]
 }

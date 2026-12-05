@@ -10,8 +10,24 @@ import { Expense } from './entities/expense.entity';
 import { ExpensePayment } from './entities/expense-payment.entity';
 import { FixedAsset } from './entities/fixed-asset.entity';
 
-function createService() {
-  return new ExpensesService({} as any, {} as any, {} as any, {} as any, {} as any, {} as any);
+function createService(overrides: { accounting?: any; dataSource?: any } = {}) {
+  const companyService = {
+    getActiveFinancialYear: vi.fn().mockResolvedValue({
+      id: 'fy-1',
+      name: '2026-27',
+      start_date: '2026-04-01',
+      end_date: '2027-03-31',
+    }),
+  };
+  return new ExpensesService(
+    {} as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    (overrides.accounting ?? {}) as any,
+    companyService as any,
+    (overrides.dataSource ?? {}) as any,
+  );
 }
 
 describe('ExpensesService accounting validation', () => {
@@ -137,15 +153,7 @@ describe('ExpensesService accounting validation', () => {
     };
     const dataSource = { transaction: vi.fn(async (callback: any) => callback(manager)) };
     const accounting = { postJournalEntry: vi.fn(async () => ({ id: 'journal-payment-1' })) };
-    const serviceWithDeps = new ExpensesService(
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      accounting as any,
-      {} as any,
-      dataSource as any,
-    );
+    const serviceWithDeps = createService({ accounting, dataSource });
 
     await serviceWithDeps.settleCreditExpense('expense-1', {
       payment_date: '2026-05-01',
@@ -203,7 +211,7 @@ describe('ExpensesService accounting validation', () => {
         throw new Error('journal failure');
       }),
     };
-    const service = new ExpensesService({} as any, {} as any, {} as any, {} as any, accounting as any, {} as any, dataSource as any);
+    const service = createService({ accounting, dataSource });
 
     await expect(service.settleCreditExpense('expense-1', {
       payment_date: '2026-05-01',
@@ -279,15 +287,7 @@ describe('ExpensesService accounting validation', () => {
     };
     const dataSource = { transaction: vi.fn(async (callback: any) => callback(manager)) };
     const accounting = { postJournalEntry: vi.fn() };
-    const serviceWithDeps = new ExpensesService(
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      accounting as any,
-      {} as any,
-      dataSource as any,
-    );
+    const serviceWithDeps = createService({ accounting, dataSource });
 
     await expect(serviceWithDeps.settleCreditExpense(
       'expense-1',
@@ -322,15 +322,7 @@ describe('ExpensesService accounting validation', () => {
       getRepository: vi.fn(() => ({ findOne: vi.fn(async () => existingPayment) })),
     };
     const dataSource = { transaction: vi.fn(async (callback: any) => callback(manager)) };
-    const serviceWithDeps = new ExpensesService(
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      dataSource as any,
-    );
+    const serviceWithDeps = createService({ dataSource });
 
     await expect(serviceWithDeps.settleCreditExpense(
       'expense-1',
@@ -375,15 +367,7 @@ describe('ExpensesService accounting validation', () => {
         return callback(recoveryManager);
       }),
     };
-    const serviceWithDeps = new ExpensesService(
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      dataSource as any,
-    );
+    const serviceWithDeps = createService({ dataSource });
 
     await expect(serviceWithDeps.settleCreditExpense(
       'expense-1',
@@ -403,15 +387,7 @@ describe('ExpensesService accounting validation', () => {
     const dataSource = {
       transaction: vi.fn(async () => { throw unrelatedError; }),
     };
-    const service = new ExpensesService(
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      dataSource as any,
-    );
+    const service = createService({ dataSource });
 
     await expect(service.settleCreditExpense(
       'expense-1',

@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
@@ -560,8 +560,10 @@ interface PayrollRunItem {
   basic: number | string;
   hra: number | string;
   allowances: number | string;
+  incentives?: number | string;
   gross_earnings: number | string;
   pf_deduction: number | string;
+  total_deductions?: number | string;
   net_pay: number | string;
   payment_status: string;
   employee?: {
@@ -595,6 +597,8 @@ interface PayrollEmployeeRecord {
   basic_salary: number | string;
   hra: number | string;
   allowances: number | string;
+  incentives: number | string;
+  deductions: number | string;
 }
 
 interface PayrollBankAccount {

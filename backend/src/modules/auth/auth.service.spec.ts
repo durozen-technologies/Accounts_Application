@@ -13,15 +13,20 @@ describe('AuthService credential validation', () => {
         .mockResolvedValue(user),
     };
     const auditService = { log: vi.fn() };
+    const loginLockService = {
+      recordFailedLogin: vi.fn().mockResolvedValue({ locked: false }),
+      createLockedException: vi.fn(),
+      recordSuccessfulLogin: vi.fn(),
+    };
     const service = new AuthService(
       usersService as any,
       {} as any,
       auditService as any,
       {} as any,
       {} as any,
-      {} as any,
+      loginLockService as any,
     );
-    return { service, usersService, auditService };
+    return { service, usersService, auditService, loginLockService };
   };
 
   it('retrieves password_hash and accepts a matching password', async () => {
@@ -50,7 +55,7 @@ describe('AuthService credential validation', () => {
 
   it('rejects a non-matching password', async () => {
     const passwordHash = await bcrypt.hash('Admin@123', 4);
-    const { service, auditService } = makeService({
+    const { service, loginLockService } = makeService({
       id: 'user-id',
       name: 'CEO Administrator',
       email: 'admin@durozen.com',
@@ -61,14 +66,19 @@ describe('AuthService credential validation', () => {
     });
 
     await expect(
-      service.validateUser('admin@durozen.com', 'wrong-password'),
+      service.validateUser('admin@durozen.com', 'wrong-password', '127.0.0.1'),
     ).rejects.toBeInstanceOf(UnauthorizedException);
-    expect(auditService.log).toHaveBeenCalled();
+    expect(loginLockService.recordFailedLogin).toHaveBeenCalledWith(
+      '127.0.0.1',
+      'admin@durozen.com',
+      'INVALID_PASSWORD',
+      'user-id',
+    );
   });
 
   it('rejects inactive user accounts with an explicit deactivation message', async () => {
     const passwordHash = await bcrypt.hash('Accountant@123', 4);
-    const { service, auditService } = makeService({
+    const { service, loginLockService } = makeService({
       id: 'acc-id',
       name: 'Accountant User',
       email: 'accountant@durozen.com',
@@ -79,9 +89,14 @@ describe('AuthService credential validation', () => {
     });
 
     await expect(
-      service.validateUser('accountant@durozen.com', 'Accountant@123'),
+      service.validateUser('accountant@durozen.com', 'Accountant@123', '127.0.0.1'),
     ).rejects.toThrow('Your account is deactivated');
-    expect(auditService.log).toHaveBeenCalled();
+    expect(loginLockService.recordFailedLogin).toHaveBeenCalledWith(
+      '127.0.0.1',
+      'accountant@durozen.com',
+      'ACCOUNT_DEACTIVATED',
+      'acc-id',
+    );
   });
 });
 

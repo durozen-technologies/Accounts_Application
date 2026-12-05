@@ -249,8 +249,8 @@ describe('ReportsService.getProfitLoss', () => {
     expect(queries).toHaveLength(2);
     for (const query of queries) {
       expect(query.conditions).toContainEqual({
-        expression: 'entry.status = :status',
-        parameters: { status: JournalStatus.POSTED },
+        expression: 'entry.status IN (:...statuses)',
+        parameters: { statuses: [JournalStatus.POSTED, JournalStatus.REVERSED] },
       });
       expect(query.conditions).toContainEqual({
         expression: 'entry.posting_date >= :startDate',
@@ -289,8 +289,8 @@ describe('ReportsService.getProfitLoss', () => {
     expect(queries).toHaveLength(2);
     for (const query of queries) {
       expect(query.conditions).toContainEqual({
-        expression: 'entry.status = :status',
-        parameters: { status: JournalStatus.POSTED },
+        expression: 'entry.status IN (:...statuses)',
+        parameters: { statuses: [JournalStatus.POSTED, JournalStatus.REVERSED] },
       });
       expect(query.conditions.some(({ expression }) =>
         expression.includes('posting_date'),

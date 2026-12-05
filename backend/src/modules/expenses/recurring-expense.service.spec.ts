@@ -64,6 +64,8 @@ describe('RecurringExpenseService generation safety', () => {
     return {
       saved,
       template,
+      query: vi.fn(async () => []),
+      count: vi.fn(async () => 0),
       find: vi.fn(async () => [template]),
       findOne: vi.fn(async (_entity: any, options: any) => {
         if (options?.where?.id === 'fy-1') {
