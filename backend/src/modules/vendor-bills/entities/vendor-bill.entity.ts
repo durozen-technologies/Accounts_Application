@@ -1,4 +1,4 @@
-import { Entity, Column, ManyToOne, OneToMany, JoinColumn, Unique } from 'typeorm';
+import { Entity, Column, ManyToOne, OneToMany, JoinColumn, Unique, Index } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { BillStatus } from '../../../shared/enums/bill-status.enum';
 import { Vendor } from '../../vendors/entities/vendor.entity';
@@ -10,9 +10,13 @@ import { User } from '../../users/entities/user.entity';
 
 @Entity('vendor_bills')
 @Unique(['vendor_id', 'vendor_bill_number'])
+@Index('IDX_vendor_bills_draft_number', ['draft_number'], { unique: true })
 export class VendorBill extends BaseEntity {
   @Column({ unique: true })
   bill_number: string;
+
+  @Column({ type: 'varchar', length: 12, nullable: true })
+  draft_number: string | null;
 
   @Column({ type: 'uuid' })
   vendor_id: string;

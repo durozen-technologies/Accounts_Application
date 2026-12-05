@@ -21,6 +21,93 @@ import {
   RotateCcw,
 } from 'lucide-react';
 
+// ==========================================
+// TYPES
+// ==========================================
+
+type AccountingTab = 'TRIAL_BALANCE' | 'LEDGER' | 'JOURNALS' | 'COA';
+
+interface TrialBalanceAccount {
+  code: string;
+  name: string;
+  account_type: string;
+  debit: number;
+  credit: number;
+}
+
+interface TrialBalanceData {
+  accounts: TrialBalanceAccount[];
+  is_balanced: boolean;
+  total_debit: number;
+  total_credit: number;
+}
+
+interface Account {
+  id: string;
+  code: string;
+  name: string;
+  account_type: string;
+  is_system_account?: boolean;
+}
+
+interface LedgerTransaction {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  debit: number;
+  credit: number;
+  running_balance: number;
+}
+
+interface LedgerData {
+  closing_balance: number;
+  transactions: LedgerTransaction[];
+}
+
+interface JournalLine {
+  id: string;
+  debit: number;
+  credit: number;
+  account?: {
+    code: string;
+    name: string;
+  } | null;
+}
+
+interface Journal {
+  id: string;
+  posting_date: string;
+  entry_number: string;
+  source_type: string;
+  narration?: string | null;
+  status: string;
+  lines?: JournalLine[];
+}
+
+interface ApiError {
+  response?: {
+    data?: {
+      error?: {
+        message?: string;
+      };
+      message?: string;
+    };
+  };
+}
+
+// ==========================================
+// DEFAULT DATA
+// ==========================================
+
+const EMPTY_TRIAL_BALANCE: TrialBalanceData = {
+  accounts: [],
+  is_balanced: true,
+  total_debit: 0,
+  total_credit: 0,
+};
+
 export default function AccountingPage() {
   const selectedFinancialYear = useFinancialYearStore(
     (state) => state.selectedFinancialYear,
@@ -28,21 +115,17 @@ export default function AccountingPage() {
 
   const financialYearId = selectedFinancialYear?.id;
 
-  const [activeTab, setActiveTab] = useState<
-    'TRIAL_BALANCE' | 'LEDGER' | 'JOURNALS' | 'COA'
-  >('TRIAL_BALANCE');
+  const [activeTab, setActiveTab] = useState<AccountingTab>(
+    'TRIAL_BALANCE',
+  );
 
-  const [trialBalance, setTrialBalance] = useState<any>({
-    accounts: [],
-    is_balanced: true,
-    total_debit: 0,
-    total_credit: 0,
-  });
+  const [trialBalance, setTrialBalance] =
+    useState<TrialBalanceData>(EMPTY_TRIAL_BALANCE);
 
-  const [accounts, setAccounts] = useState<any[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState('');
-  const [ledgerData, setLedgerData] = useState<any>(null);
-  const [journals, setJournals] = useState<any[]>([]);
+  const [ledgerData, setLedgerData] = useState<LedgerData | null>(null);
+  const [journals, setJournals] = useState<Journal[]>([]);
 
   const [loading, setLoading] = useState(true);
 
@@ -61,41 +144,12 @@ export default function AccountingPage() {
       });
 
       setTrialBalance(
-        res.data?.data || {
-          accounts: [],
-          is_balanced: true,
-          total_debit: 0,
-          total_credit: 0,
-        },
+        res.data?.data || EMPTY_TRIAL_BALANCE,
       );
     } catch (err) {
       console.error('Failed to load trial balance:', err);
     }
   }, [financialYearId]);
-
-  // ==========================================
-  // LOAD CHART OF ACCOUNTS
-  // Chart of Accounts is global
-  // ==========================================
-
-  const loadAccounts = useCallback(async () => {
-    try {
-      const res = await api.get('/accounts');
-
-      const data = res.data?.data || [];
-
-      setAccounts(data);
-
-      if (data.length > 0) {
-        setSelectedAccountId((currentId) => {
-          if (currentId) return currentId;
-          return data[0].id;
-        });
-      }
-    } catch (err) {
-      console.error('Failed to load accounts:', err);
-    }
-  }, []);
 
   // ==========================================
   // LOAD GENERAL LEDGER
@@ -142,8 +196,7 @@ export default function AccountingPage() {
 
       const responseData = res.data?.data;
 
-      // Supports both array and paginated API responses.
-      const journalItems = Array.isArray(responseData)
+      const journalItems: Journal[] = Array.isArray(responseData)
         ? responseData
         : responseData?.items || [];
 
@@ -159,8 +212,32 @@ export default function AccountingPage() {
   // ==========================================
 
   useEffect(() => {
-    void loadAccounts();
-  }, [loadAccounts]);
+    let cancelled = false;
+
+    api.get('/accounts')
+      .then((res) => {
+        if (cancelled) return;
+
+        const data: Account[] = res.data?.data || [];
+
+        setAccounts(data);
+
+        if (data.length > 0) {
+          setSelectedAccountId((currentId) => {
+            return currentId || data[0].id;
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          console.error('Failed to load accounts:', err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // ==========================================
   // LOAD DATA WHEN FINANCIAL YEAR CHANGES
@@ -202,14 +279,33 @@ export default function AccountingPage() {
   // ==========================================
 
   useEffect(() => {
-    if (selectedAccountId && financialYearId) {
-      void loadLedger(selectedAccountId);
+    if (!selectedAccountId || !financialYearId) {
+      return;
     }
-  }, [
-    selectedAccountId,
-    financialYearId,
-    loadLedger,
-  ]);
+
+    let cancelled = false;
+
+    api.get(`/ledger/${selectedAccountId}`, {
+      params: {
+        financialYearId,
+      },
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setLedgerData(res.data?.data || null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          console.error('Failed to load ledger:', err);
+          setLedgerData(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAccountId, financialYearId]);
 
   // ==========================================
   // REVERSE JOURNAL ENTRY
@@ -218,11 +314,11 @@ export default function AccountingPage() {
   const handleReverseJournal = async (id: string) => {
     const reason = prompt('Reason for reversing this journal:');
 
-    if (!reason) return;
+    if (!reason?.trim()) return;
 
     try {
       await api.post(`/journals/${id}/reverse`, {
-        reason,
+        reason: reason.trim(),
       });
 
       alert(
@@ -236,10 +332,12 @@ export default function AccountingPage() {
           ? loadLedger(selectedAccountId)
           : Promise.resolve(),
       ]);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const error = err as ApiError;
+
       alert(
-        err.response?.data?.error?.message ||
-          err.response?.data?.message ||
+        error.response?.data?.error?.message ||
+          error.response?.data?.message ||
           'Failed to reverse journal',
       );
     }
@@ -258,6 +356,7 @@ export default function AccountingPage() {
           eyebrow="DOUBLE-ENTRY BOOKKEEPING"
           title="Accounting Engine & General Ledger"
           subtitle="Single source of truth double-entry bookkeeping engine & Chart of Accounts"
+          auditTab={activeTab}
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
@@ -290,7 +389,7 @@ export default function AccountingPage() {
 
           {/* TAB NAVIGATION */}
 
-          <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2">
+          <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2 overflow-x-auto">
             {[
               {
                 id: 'TRIAL_BALANCE',
@@ -319,8 +418,9 @@ export default function AccountingPage() {
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id as any)}
-                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all ${
+                  type="button"
+                  onClick={() => setActiveTab(tab.id as AccountingTab)}
+                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
                     isActive
                       ? 'bg-[#173e48] text-white shadow-xs'
                       : 'text-[#758195] hover:text-[#17223a] hover:bg-[#edf6f4]'
@@ -397,7 +497,7 @@ export default function AccountingPage() {
                       </thead>
 
                       <tbody className="divide-y divide-[#e8edf3]">
-                        {trialBalance.accounts?.map((acc: any) => (
+                        {trialBalance.accounts.map((acc) => (
                           <tr
                             key={acc.code}
                             className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -520,7 +620,7 @@ export default function AccountingPage() {
                             </td>
                           </tr>
                         ) : (
-                          ledgerData?.transactions?.map((t: any) => (
+                          ledgerData?.transactions?.map((t) => (
                             <tr
                               key={t.id}
                               className="hover:bg-[#edf6f4]/40 transition-colors"
@@ -628,7 +728,7 @@ export default function AccountingPage() {
 
                             <td className="py-3.5 px-4">
                               <div className="space-y-1">
-                                {j.lines?.map((l: any) => (
+                                {j.lines?.map((l) => (
                                   <div
                                     key={l.id}
                                     className="flex items-center justify-between text-[11px] gap-3"
@@ -663,6 +763,7 @@ export default function AccountingPage() {
                             <td className="py-3.5 px-4 text-center">
                               {j.status === 'POSTED' && (
                                 <button
+                                  type="button"
                                   onClick={() =>
                                     handleReverseJournal(j.id)
                                   }

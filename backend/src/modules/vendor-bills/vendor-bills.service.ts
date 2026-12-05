@@ -22,6 +22,7 @@ import { VendorBill } from './entities/vendor-bill.entity';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 import { Role } from '../../shared/enums/role.enum';
+import { generateDraftNumber } from '../../shared/utils/draft-number.util';
 
 import { VendorPaymentAllocation } from '../payables/entities/vendor-payment-allocation.entity';
 
@@ -101,6 +102,36 @@ export class VendorBillsService {
     }
 
     return fy;
+  }
+
+  private dateOnly(value: Date | string): string {
+    return value instanceof Date
+      ? value.toISOString().slice(0, 10)
+      : String(value).slice(0, 10);
+  }
+
+  private validateActiveFinancialYearDate(
+    date: Date,
+    label: string,
+    financialYear: {
+      start_date: Date | string;
+      end_date: Date | string;
+      name: string;
+    },
+  ): void {
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestException(`Invalid ${label}`);
+    }
+
+    const dateValue = this.dateOnly(date);
+    const startDate = this.dateOnly(financialYear.start_date);
+    const endDate = this.dateOnly(financialYear.end_date);
+
+    if (dateValue < startDate || dateValue > endDate) {
+      throw new BadRequestException(
+        `${label} must be within active financial year ${financialYear.name} (${startDate} to ${endDate})`,
+      );
+    }
   }
 
   /**
@@ -244,6 +275,9 @@ export class VendorBillsService {
       );
     }
 
+    this.validateActiveFinancialYearDate(billDate, 'Bill date', fy);
+    this.validateActiveFinancialYearDate(dueDate, 'Due date', fy);
+
     if (dueDate.getTime() < billDate.getTime()) {
       throw new BadRequestException(
         'Due date cannot be before bill date',
@@ -347,6 +381,10 @@ export class VendorBillsService {
         );
       }
 
+      bill.draft_number =
+        dto.status === 'POSTED'
+          ? null
+          : await generateDraftNumber(manager);
       bill.bill_number = await this.generateBillNumber(
         manager,
         fy.id,
@@ -594,6 +632,10 @@ export class VendorBillsService {
           'Invalid bill date or due date',
         );
       }
+
+      const fy = await this.activeFinancialYear();
+      this.validateActiveFinancialYearDate(billDate, 'Bill date', fy);
+      this.validateActiveFinancialYearDate(dueDate, 'Due date', fy);
 
       if (dueDate.getTime() < billDate.getTime()) {
         throw new BadRequestException(
@@ -921,6 +963,7 @@ export class VendorBillsService {
         );
 
       bill.status = BillStatus.POSTED;
+      bill.draft_number = null;
       bill.balance_due = total;
       bill.amount_paid = 0;
       bill.journal_entry_id = journal.id;

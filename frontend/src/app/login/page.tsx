@@ -138,7 +138,15 @@ function LoginForm() {
       return;
     }
 
-    setError('Invalid email address or password.');
+    if (
+      normalizedMessage.includes('invalid email or password') ||
+      normalizedMessage.includes('invalid credentials')
+    ) {
+      setError('Invalid email address or password.');
+      return;
+    }
+
+    setError(message);
   };
 
   // Handle login submission

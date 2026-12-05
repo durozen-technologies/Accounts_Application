@@ -20,10 +20,12 @@ export default function Header({
   eyebrow,
   title,
   subtitle,
+  auditTab,
 }: {
   eyebrow?: string;
   title?: string;
   subtitle?: string;
+  auditTab?: string;
 }) {
   const { user } = useAuthStore();
 
@@ -50,19 +52,21 @@ export default function Header({
 
   const isAuditPage = pathname === '/audit';
 
-  // Identify the current module from the page heading.
-  const pageContext = `${eyebrow || ''} ${title || ''}`.toLowerCase();
+  const pageContext = `${pathname} ${eyebrow || ''} ${title || ''}`.toLowerCase();
 
-  const getAuditModule = () => {
+  // Identify module from the current route and page context.
+  const getAuditModule = (): string => {
     if (
-      pageContext.includes('financial report') ||
-      pageContext.includes('executive report') ||
-      pageContext.includes('reports')
+      pageContext.includes('/accounting') ||
+      pageContext.includes('accounting') ||
+      pageContext.includes('general ledger') ||
+      pageContext.includes('double-entry')
     ) {
-      return 'reports';
+      return 'accounting';
     }
 
     if (
+      pageContext.includes('/customers') ||
       pageContext.includes('customer') ||
       pageContext.includes('receivable')
     ) {
@@ -70,24 +74,22 @@ export default function Header({
     }
 
     if (
+      pageContext.includes('/vendors') ||
       pageContext.includes('vendor') ||
       pageContext.includes('payable')
     ) {
       return 'vendors';
     }
 
-    if (pageContext.includes('expense')) {
+    if (
+      pageContext.includes('/expenses') ||
+      pageContext.includes('expense')
+    ) {
       return 'expenses';
     }
 
     if (
-      pageContext.includes('accounting') ||
-      pageContext.includes('general ledger')
-    ) {
-      return 'accounting';
-    }
-
-    if (
+      pageContext.includes('/invoices') ||
       pageContext.includes('invoice') ||
       pageContext.includes('sales')
     ) {
@@ -95,6 +97,7 @@ export default function Header({
     }
 
     if (
+      pageContext.includes('/payroll') ||
       pageContext.includes('payroll') ||
       pageContext.includes('salary')
     ) {
@@ -102,25 +105,37 @@ export default function Header({
     }
 
     if (
+      pageContext.includes('/employees') ||
       pageContext.includes('employee') ||
       pageContext.includes('staff')
     ) {
       return 'employees';
     }
 
+    if (
+      pageContext.includes('/reports') ||
+      pageContext.includes('financial report') ||
+      pageContext.includes('executive report') ||
+      pageContext.includes('reports')
+    ) {
+      return 'reports';
+    }
+
     return 'all';
   };
 
-  const auditModule = getAuditModule();
+  const auditModule = isAuditPage
+    ? searchParams.get('module') || 'all'
+    : getAuditModule();
 
-  // Remember the page from which Audit Logs was opened.
+  // Preserve the complete current page URL.
   const currentQuery = searchParams.toString();
 
   const currentPageUrl = currentQuery
     ? `${pathname}?${currentQuery}`
     : pathname;
 
-  // Fallback destinations for directly opened audit URLs.
+  // Default return paths for module navigation.
   const moduleReturnPaths: Record<string, string> = {
     customers: '/customers',
     vendors: '/vendors',
@@ -132,6 +147,7 @@ export default function Header({
     accounting: '/accounting',
   };
 
+  // Validate return URL to prevent external redirects.
   const requestedReturnTo = searchParams.get('returnTo');
 
   const safeReturnTo =
@@ -139,11 +155,24 @@ export default function Header({
     requestedReturnTo.startsWith('/') &&
     !requestedReturnTo.startsWith('//')
       ? requestedReturnTo
-      : moduleReturnPaths[searchParams.get('module') || ''] || '/';
+      : moduleReturnPaths[auditModule] || '/';
 
+  // Preserve the active Accounting tab.
+  const selectedAuditTab =
+    auditTab ||
+    searchParams.get('tab') ||
+    'TRIAL_BALANCE';
+
+  // Pass source page context to the Audit page.
   const auditHref = isAuditPage
     ? safeReturnTo
-    : `/audit?module=${auditModule}&returnTo=${encodeURIComponent(currentPageUrl)}`;
+    : `/audit?module=${encodeURIComponent(auditModule)}&source=${encodeURIComponent(
+        pathname,
+      )}${
+        auditModule === 'accounting'
+          ? `&tab=${encodeURIComponent(selectedAuditTab)}`
+          : ''
+      }&returnTo=${encodeURIComponent(currentPageUrl)}`;
 
   return (
     <header className="sticky top-0 z-20 flex min-h-16 w-full min-w-0 items-center justify-between gap-2 border-b border-[#e8edf3] bg-white/95 py-3 pl-14 pr-3 backdrop-blur-md sm:gap-4 sm:pl-14 sm:pr-6 md:px-6">
@@ -204,7 +233,11 @@ export default function Header({
                 ? 'border-[#b7dfcf] bg-[#dff3e9] text-[#176b4b] shadow-sm'
                 : 'border-[#e8edf3] bg-white text-[#526078] hover:border-[#b7dfcf] hover:bg-[#edf6f4] hover:text-[#173e48]'
             }`}
-            title={isAuditPage ? 'Return to previous page' : 'View Audit Logs'}
+            title={
+              isAuditPage
+                ? 'Return to previous page'
+                : 'View Audit Logs for this page'
+            }
           >
             <ClipboardList className="h-3.5 w-3.5" />
 

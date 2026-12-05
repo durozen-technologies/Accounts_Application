@@ -48,6 +48,7 @@ interface VendorSummary {
 }
 
 interface VendorForm {
+  status: 'ACTIVE' | 'INACTIVE';
   name: string;
   contact_person: string;
   mobile: string;
@@ -94,6 +95,7 @@ interface ApiErrorResponse {
 }
 
 const emptyForm: VendorForm = {
+  status: 'ACTIVE',
   name: '',
   contact_person: '',
   mobile: '',
@@ -143,6 +145,7 @@ export default function VendorsPage() {
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState('');
   const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
 
   // Vendor summary
   const [summary, setSummary] = useState<VendorSummary>({
@@ -237,6 +240,10 @@ export default function VendorsPage() {
     setEditingVendor(vendor);
 
     setForm({
+      status:
+        String(vendor.status || 'ACTIVE').toUpperCase() === 'INACTIVE'
+          ? 'INACTIVE'
+          : 'ACTIVE',
       name: vendor.name || '',
       contact_person: vendor.contact_person || '',
       mobile: vendor.mobile || '',
@@ -374,6 +381,7 @@ export default function VendorsPage() {
       bank_name: bankName || undefined,
       bank_account_number: accountNumber || undefined,
       bank_ifsc: ifsc || undefined,
+      ...(editingVendor ? { status: form.status } : {}),
     };
 
     try {
@@ -451,12 +459,18 @@ export default function VendorsPage() {
 
   const filteredVendors = vendors.filter((vendor) => {
     const query = search.toLowerCase();
+    const matchesStatus =
+      statusFilter === 'ALL' ||
+      String(vendor.status || 'ACTIVE').toUpperCase() === statusFilter;
 
     return (
-      vendor.name?.toLowerCase().includes(query) ||
-      vendor.vendor_code?.toLowerCase().includes(query) ||
-      vendor.mobile?.includes(query) ||
-      vendor.gstin?.toLowerCase().includes(query)
+      matchesStatus &&
+      (
+        vendor.name?.toLowerCase().includes(query) ||
+        vendor.vendor_code?.toLowerCase().includes(query) ||
+        vendor.mobile?.includes(query) ||
+        vendor.gstin?.toLowerCase().includes(query)
+      )
     );
   });
 
@@ -553,6 +567,20 @@ export default function VendorsPage() {
                 <option value={25}>25 per page</option>
                 <option value={50}>50 per page</option>
                 <option value={100}>100 per page</option>
+              </select>
+
+              <select
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="px-3 py-2.5 rounded-lg border border-[#e1e7ee] bg-white text-xs outline-none focus:ring-2 focus:ring-[#2769d7]"
+                aria-label="Vendor status"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="ACTIVE">Active</option>
+                <option value="INACTIVE">Inactive</option>
               </select>
 
               <div className="relative">
@@ -879,6 +907,31 @@ export default function VendorsPage() {
                 </h4>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {editingVendor && (
+                    <div>
+                      <label className={labelClass}>Status</label>
+                      <select
+                        value={form.status}
+                        onChange={(e) => {
+                          const status = e.target.value;
+                          if (
+                            status === 'ACTIVE' ||
+                            status === 'INACTIVE'
+                          ) {
+                            setForm((previous) => ({
+                              ...previous,
+                              status,
+                            }));
+                          }
+                        }}
+                        className={inputClass}
+                      >
+                        <option value="ACTIVE">Active</option>
+                        <option value="INACTIVE">Inactive</option>
+                      </select>
+                    </div>
+                  )}
+
                   {renderInput('Vendor / Business Name', 'name', {
                     required: true,
                   })}

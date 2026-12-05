@@ -83,17 +83,30 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         isChecked: true,
       });
 
-      let message = 'Invalid email or password';
+      let message = 'Unable to sign in. Please try again.';
       let status: number | undefined;
       let retryAfter: number | undefined;
       let retryAfterMs: number | undefined;
 
       if (axios.isAxiosError(error)) {
         status = error.response?.status;
-        message =
+        const responseMessage =
           error.response?.data?.error?.message ||
-          error.response?.data?.message ||
-          message;
+          error.response?.data?.message;
+
+        if (status === 401) {
+          message = 'Invalid email or password.';
+        } else if (Array.isArray(responseMessage)) {
+          message = responseMessage.join(', ');
+        } else if (typeof responseMessage === 'string') {
+          message = responseMessage;
+        } else if (!error.response) {
+          message =
+            'Unable to reach the authentication server. Check your connection and try again.';
+        } else {
+          message = `Sign-in failed (HTTP ${status}). Please try again.`;
+        }
+
         const headerRetryAfter = Number(
           error.response?.headers?.['retry-after'],
         );

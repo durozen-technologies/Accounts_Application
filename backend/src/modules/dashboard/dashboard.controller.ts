@@ -39,24 +39,49 @@ export class DashboardController {
   }
 
   @Get('income-expenses')
-  getIncomeExpenses(@Query('startDate') startDate?: string, @Query('endDate') endDate?: string) {
-    return this.dashboardService.getIncomeExpensesTrend(startDate, endDate);
+  getIncomeExpenses(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getIncomeExpensesTrend(
+      startDate,
+      endDate,
+      financialYearId,
+    );
   }
 
   @Get('receivables-ageing')
   getReceivablesAgeing(
     @Query('financialYearId') financialYearId?: string,
+    @Query('endDate') endDate?: string,
   ) {
     return this.dashboardService.getReceivablesAgeing(
       financialYearId,
+      endDate,
     );
   }
 
   @Get('payables-ageing')
   getPayablesAgeing(
     @Query('financialYearId') financialYearId?: string,
+    @Query('endDate') endDate?: string,
   ) {
     return this.dashboardService.getPayablesAgeing(
+      financialYearId,
+      endDate,
+    );
+  }
+
+  @Get('expense-categories')
+  getExpenseCategories(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getExpenseCategoryDistribution(
+      startDate,
+      endDate,
       financialYearId,
     );
   }

@@ -4,6 +4,10 @@ import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+import { Invoice } from '../invoices/entities/invoice.entity';
+import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
+import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { AuditLog } from '../audit/entities/audit-log.entity';
 import { DashboardService } from './dashboard.service';
 
 describe('DashboardService.getSummary date validation', () => {
@@ -179,6 +183,633 @@ describe('DashboardService.getSummary date validation', () => {
     await expect(
       service.getSummary('2026-07-01', '2026-06-30'),
     ).rejects.toThrow('startDate cannot be after endDate');
+  });
+});
+
+describe('DashboardService reporting calculations', () => {
+  it('applies Financial Year filtering to receivable ageing', async () => {
+    const andWhereCalls: Array<{ condition: string; params: Record<string, unknown> }> = [];
+    const qb: any = {
+      leftJoinAndSelect: () => qb,
+      where: () => qb,
+      andWhere: (condition: string, params: Record<string, unknown>) => {
+        andWhereCalls.push({ condition, params });
+        return qb;
+      },
+      getMany: async () => [],
+    };
+    const invoiceRepository = {
+      createQueryBuilder: () => qb,
+    };
+    const auditRepository = {
+      find: vi.fn(async () => []),
+    };
+    const service = new DashboardService(
+      invoiceRepository as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      auditRepository as never,
+    );
+
+    await service.getReceivablesAgeing('fy-2026', '2026-12-31');
+
+    expect(andWhereCalls).toContainEqual({
+      condition: 'invoice.financial_year_id = :financialYearId',
+      params: { financialYearId: 'fy-2026' },
+    });
+  });
+
+  it('applies Financial Year filtering to payable ageing', async () => {
+    const andWhereCalls: Array<{ condition: string; params: Record<string, unknown> }> = [];
+    const qb: any = {
+      leftJoinAndSelect: () => qb,
+      where: () => qb,
+      andWhere: (condition: string, params: Record<string, unknown>) => {
+        andWhereCalls.push({ condition, params });
+        return qb;
+      },
+      getMany: async () => [],
+    };
+    const billRepository = {
+      createQueryBuilder: () => qb,
+    };
+    const auditRepository = {
+      find: vi.fn(async () => []),
+    };
+    const service = new DashboardService(
+      {} as never,
+      billRepository as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      auditRepository as never,
+    );
+
+    await service.getPayablesAgeing('fy-2026', '2026-12-31');
+
+    expect(andWhereCalls).toContainEqual({
+      condition: 'bill.financial_year_id = :financialYearId',
+      params: { financialYearId: 'fy-2026' },
+    });
+  });
+
+  it('propagates cancellation audit repository failures', async () => {
+    const auditRepository = {
+      find: vi.fn(async () => {
+        throw new Error('audit database unavailable');
+      }),
+    };
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      auditRepository as never,
+    );
+
+    await expect(
+      (service as any).loadRelevantCancellationAudits(
+        ['invoice-1'],
+        'INVOICE_CANCELLED',
+        'INVOICE',
+      ),
+    ).rejects.toThrow('audit database unavailable');
+  });
+  it('includes a cancelled invoice when the as-of date is before cancellation', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const invoice = Object.assign(new Invoice(), {
+      id: 'invoice-1',
+      status: InvoiceStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+      credit_notes: [],
+    });
+    const audit = Object.assign(new AuditLog(), {
+      entity_id: invoice.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: { balance_due: 200 },
+      new_values: {
+        cancellation_date: '2026-07-15T12:00:00.000Z',
+        released_payment_allocations: [],
+      },
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-07-10',
+      new Map([[invoice.id, audit]]),
+    );
+
+    expect(result).toEqual([
+      { due_date: '2026-06-15', balance_due: 200 },
+    ]);
+  });
+
+  it('excludes a cancelled invoice on or after cancellation', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const invoice = Object.assign(new Invoice(), {
+      id: 'invoice-1',
+      status: InvoiceStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+      credit_notes: [],
+    });
+    const audit = Object.assign(new AuditLog(), {
+      entity_id: invoice.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: { balance_due: 200 },
+      new_values: {
+        cancellation_date: '2026-07-15T12:00:00.000Z',
+        released_payment_allocations: [],
+      },
+    });
+
+    for (const asOfDate of ['2026-07-15', '2026-07-20']) {
+      expect(
+        (service as any).calculateHistoricalInvoiceAgeing(
+          [invoice],
+          asOfDate,
+          new Map([[invoice.id, audit]]),
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it('uses cancelled invoice old balance and released allocation history', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const invoice = Object.assign(new Invoice(), {
+      id: 'invoice-1',
+      status: InvoiceStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        id: 'allocation-1',
+        payment_id: 'payment-1',
+        allocated_amount: 0,
+        payment: {
+          status: PaymentStatus.POSTED,
+          payment_date: '2026-07-05',
+        },
+      }],
+      credit_notes: [],
+    });
+    const audit = Object.assign(new AuditLog(), {
+      entity_id: invoice.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: { balance_due: 200 },
+      new_values: {
+        cancellation_date: '2026-07-15T12:00:00.000Z',
+        released_payment_allocations: [{
+          allocation_id: 'allocation-1',
+          payment_id: 'payment-1',
+          allocated_amount: 50,
+        }],
+      },
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-07-01',
+      new Map([[invoice.id, audit]]),
+    );
+
+    expect(result).toEqual([
+      { due_date: '2026-06-15', balance_due: 250 },
+    ]);
+  });
+
+  it('includes a cancelled vendor bill before cancellation using old balance', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const bill = Object.assign(new VendorBill(), {
+      id: 'bill-1',
+      status: BillStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+    });
+    const audit = Object.assign(new AuditLog(), {
+      entity_id: bill.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: { balance_due: 300, status: BillStatus.POSTED },
+      new_values: { cancellation_reason: 'duplicate' },
+    });
+
+    expect(
+      (service as any).calculateHistoricalBillAgeing(
+        [bill],
+        '2026-07-10',
+        new Map([[bill.id, audit]]),
+      ),
+    ).toEqual([
+      { due_date: '2026-06-15', balance_due: 300 },
+    ]);
+  });
+
+  it('excludes a cancelled vendor bill on or after cancellation', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const bill = Object.assign(new VendorBill(), {
+      id: 'bill-1',
+      status: BillStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+    });
+    const audit = Object.assign(new AuditLog(), {
+      entity_id: bill.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: { balance_due: 300 },
+    });
+
+    for (const asOfDate of ['2026-07-15', '2026-07-20']) {
+      expect(
+        (service as any).calculateHistoricalBillAgeing(
+          [bill],
+          asOfDate,
+          new Map([[bill.id, audit]]),
+        ),
+      ).toEqual([]);
+    }
+  });
+  function createHistoricalHarness() {
+    return new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+  }
+
+  it('includes an invoice outstanding on the historical date when paid later', () => {
+    const service = createHistoricalHarness();
+    const invoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        allocated_amount: 200,
+        payment: {
+          status: PaymentStatus.POSTED,
+          payment_date: '2026-07-01',
+        },
+      }],
+      credit_notes: [],
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-06-30',
+    );
+
+    expect(result).toEqual([
+      { due_date: '2026-06-15', balance_due: 200 },
+    ]);
+  });
+
+  it('includes a vendor bill outstanding on the historical date when paid later', () => {
+    const service = createHistoricalHarness();
+    const bill = Object.assign(new VendorBill(), {
+      status: BillStatus.PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        allocated_amount: 350,
+        payment: {
+          status: PaymentStatus.POSTED,
+          payment_date: '2026-07-05',
+        },
+      }],
+    });
+
+    const result = (service as any).calculateHistoricalBillAgeing(
+      [bill],
+      '2026-06-30',
+    );
+
+    expect(result).toEqual([
+      { due_date: '2026-06-15', balance_due: 350 },
+    ]);
+  });
+
+  it('does not add back a payment made on the selected end date', () => {
+    const service = createHistoricalHarness();
+    const invoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        allocated_amount: 200,
+        payment: {
+          status: PaymentStatus.POSTED,
+          payment_date: '2026-06-30',
+        },
+      }],
+      credit_notes: [],
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-06-30',
+    );
+
+    expect(result).toEqual([]);
+  });
+
+  it('adds back a credit note issued after the selected end date', () => {
+    const service = createHistoricalHarness();
+    const invoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+      credit_notes: [{
+        status: 'POSTED',
+        credit_note_date: '2026-07-02',
+        total_amount: 125,
+      }],
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-06-30',
+    );
+
+    expect(result).toEqual([
+      { due_date: '2026-06-15', balance_due: 125 },
+    ]);
+  });
+
+  it('excludes invoices fully paid before the selected end date', () => {
+    const service = createHistoricalHarness();
+    const invoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        allocated_amount: 100,
+        payment: {
+          status: PaymentStatus.POSTED,
+          payment_date: '2026-06-20',
+        },
+      }],
+      credit_notes: [],
+    });
+
+    const result = (service as any).calculateHistoricalInvoiceAgeing(
+      [invoice],
+      '2026-06-30',
+    );
+
+    expect(result).toEqual([]);
+  });
+
+  it('excludes cancelled records and reversed payments', () => {
+    const service = createHistoricalHarness();
+    const cancelledInvoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.CANCELLED,
+      balance_due: 500,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+      credit_notes: [],
+    });
+    const reversedInvoice = Object.assign(new Invoice(), {
+      status: InvoiceStatus.PARTIALLY_PAID,
+      balance_due: 0,
+      due_date: '2026-06-15',
+      payment_allocations: [{
+        allocated_amount: 500,
+        payment: {
+          status: PaymentStatus.REVERSED,
+          payment_date: '2026-07-02',
+        },
+      }],
+      credit_notes: [],
+    });
+    const cancelledBill = Object.assign(new VendorBill(), {
+      status: BillStatus.CANCELLED,
+      balance_due: 300,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+    });
+
+    expect(
+      (service as any).calculateHistoricalInvoiceAgeing(
+        [cancelledInvoice, reversedInvoice],
+        '2026-06-30',
+      ),
+    ).toEqual([]);
+    expect(
+      (service as any).calculateHistoricalBillAgeing(
+        [cancelledBill],
+        '2026-06-30',
+      ),
+    ).toEqual([]);
+  });
+
+  it('handles draft and missing or malformed cancellation audits safely', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const draftInvoice = Object.assign(new Invoice(), {
+      id: 'draft-invoice',
+      status: InvoiceStatus.DRAFT,
+      due_date: '2026-06-15',
+      balance_due: 500,
+      payment_allocations: [],
+      credit_notes: [],
+    });
+    const cancelledInvoice = Object.assign(new Invoice(), {
+      id: 'cancelled-invoice',
+      status: InvoiceStatus.CANCELLED,
+      due_date: '2026-06-15',
+      payment_allocations: [],
+      credit_notes: [],
+    });
+    const malformedAudit = Object.assign(new AuditLog(), {
+      entity_id: cancelledInvoice.id,
+      created_at: new Date('2026-07-15T12:00:00.000Z'),
+      old_values: 'malformed',
+      new_values: 'malformed',
+    });
+
+    expect(
+      (service as any).calculateHistoricalInvoiceAgeing(
+        [draftInvoice, cancelledInvoice],
+        '2026-07-10',
+        new Map([[cancelledInvoice.id, malformedAudit]]),
+      ),
+    ).toEqual([]);
+  });
+
+  it('calculates receivable ageing against the selected end date', () => {
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+
+    const report = (service as any).calculateAgeing(
+      [
+        { due_date: '2026-06-01', balance_due: 100 },
+        { due_date: '2026-05-31', balance_due: 200 },
+      ],
+      '2026-06-30',
+    );
+
+    expect(report).toMatchObject({
+      current: 0,
+      days_1_30: 300,
+      total: 300,
+    });
+  });
+
+  it('aggregates posted expenses by category', async () => {
+    const qb: any = {
+      leftJoinAndSelect: () => qb,
+      where: () => qb,
+      andWhere: () => qb,
+      getMany: async () => [
+        {
+          category_id: 'cat-1',
+          category: { name: 'Travel' },
+          total_amount: '125.50',
+        },
+        {
+          category_id: 'cat-1',
+          category: { name: 'Travel' },
+          total_amount: '74.50',
+        },
+        {
+          category_id: 'cat-2',
+          category: { name: 'Utilities' },
+          total_amount: '50',
+        },
+      ],
+    };
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { createQueryBuilder: () => qb } as never,
+    );
+
+    const report = await service.getExpenseCategoryDistribution(
+      '2026-06-01',
+      '2026-06-30',
+      'fy-1',
+    );
+
+    expect(report).toEqual([
+      { category_id: 'cat-1', category_name: 'Travel', amount: 200 },
+      { category_id: 'cat-2', category_name: 'Utilities', amount: 50 },
+    ]);
   });
 });
 

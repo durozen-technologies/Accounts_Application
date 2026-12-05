@@ -8,7 +8,6 @@ import { JournalEntryLine } from './entities/journal-entry-line.entity';
 
 import { AccountingService } from './accounting.service';
 import { AccountingController } from './accounting.controller';
-
 import { AuditModule } from '../audit/audit.module';
 
 @Module({

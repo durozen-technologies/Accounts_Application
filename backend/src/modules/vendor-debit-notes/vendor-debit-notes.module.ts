@@ -9,6 +9,7 @@ import { VendorDebitNotesService } from './vendor-debit-notes.service';
 import { VendorDebitNotesController } from './vendor-debit-notes.controller';
 
 import { AccountingModule } from '../accounting/accounting.module';
+import { CompanyModule } from '../company/company.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { AccountingModule } from '../accounting/accounting.module';
       VendorBill,
     ]),
     AccountingModule,
+    CompanyModule,
   ],
   controllers: [VendorDebitNotesController],
   providers: [VendorDebitNotesService],
