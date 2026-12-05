@@ -42,7 +42,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: '.env',
+      envFilePath: ['.env', '../.env'],
     }),
 
     // Financial Year scheduler

@@ -1,5 +1,34 @@
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
+
+function loadRootEnv() {
+  const envPath = path.join(__dirname, "..", ".env");
+  const loaded = {};
+  if (!fs.existsSync(envPath)) return loaded;
+
+  const content = fs.readFileSync(envPath, "utf8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIndex = line.indexOf("=");
+    if (eqIndex === -1) continue;
+    const key = line.slice(0, eqIndex).trim();
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && !(key in process.env)) {
+      loaded[key] = value;
+    }
+  }
+  return loaded;
+}
+
+const rootEnv = loadRootEnv();
 
 const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 const services = [
@@ -65,7 +94,7 @@ function stopServices(signal) {
 for (const service of services) {
   const child = spawn(npmCommand, service.args, {
     cwd: service.cwd,
-    env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+    env: { ...rootEnv, ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
     stdio: ["inherit", "pipe", "pipe"],
     shell: process.platform === "win32",
   });
