@@ -1,3 +1,4 @@
+
 import {
   Controller,
   Get,
@@ -62,12 +63,19 @@ export class GstController {
   async createTaxRate(
     @Body() data: CreateTaxRateDto,
     @CurrentUser() user: any,
+    @Req() request: Request,
   ) {
-    const taxRate = await this.gstService.createTaxRate(data as any);
+    const taxRate = await this.gstService.createTaxRate(
+      data as any,
+      user.id,
+      request.ip,
+    );
+
     await this.notificationsService.notifyOtherRoleSafely(user.id, {
       type: 'GST_TAX_RATE_CREATED',
       message: `GST tax rate ${taxRate.tax_name || taxRate.id} was created.`,
     });
+
     return taxRate;
   }
 
@@ -77,12 +85,20 @@ export class GstController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: UpdateTaxRateDto,
     @CurrentUser() user: any,
+    @Req() request: Request,
   ) {
-    const taxRate = await this.gstService.updateTaxRate(id, data as any);
+    const taxRate = await this.gstService.updateTaxRate(
+      id,
+      data as any,
+      user.id,
+      request.ip,
+    );
+
     await this.notificationsService.notifyOtherRoleSafely(user.id, {
       type: 'GST_TAX_RATE_UPDATED',
       message: `GST tax rate ${taxRate.tax_name || taxRate.id} was updated.`,
     });
+
     return taxRate;
   }
 

@@ -15,6 +15,7 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { TaxRate } from '../gst/entities/tax-rate.entity';
 import { AuditModule } from '../audit/audit.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { AuditModule } from '../audit/audit.module';
     AccountingModule,
     CompanyModule,
     AuditModule,
+    NotificationsModule,
   ],
   controllers: [VendorBillsController],
   providers: [VendorBillsService],

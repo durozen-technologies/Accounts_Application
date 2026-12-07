@@ -9,6 +9,7 @@ import { JournalEntryLine } from './entities/journal-entry-line.entity';
 import { AccountingService } from './accounting.service';
 import { AccountingController } from './accounting.controller';
 import { AuditModule } from '../audit/audit.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { AuditModule } from '../audit/audit.module';
       JournalEntryLine,
     ]),
     AuditModule,
+    NotificationsModule,
   ],
   controllers: [AccountingController],
   providers: [AccountingService],

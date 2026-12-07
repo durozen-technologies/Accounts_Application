@@ -101,6 +101,7 @@ export class AuditController {
       'journals',
       'chart_of_accounts',
       'general_ledger',
+      'gst',
       'all',
     ];
 

@@ -170,80 +170,200 @@ export class GstService {
     if (overlaps) throw new ConflictException('An active tax rate already covers this effective period');
   }
 
-  async createTaxRate(data: Partial<TaxRate>): Promise<TaxRate> {
-    if (!data.tax_type || !data.effective_from || data.rate === undefined || data.rate === null) {
-      throw new BadRequestException('Tax type, rate, and effective-from date are required');
-    }
-    const taxName = data.tax_name?.trim();
-    if (!taxName) {
-      throw new BadRequestException('Tax name is required');
-    }
-    const rateValue = Number(data.rate);
-    const effectiveFrom = new Date(data.effective_from);
-    const effectiveTo = data.effective_to ? new Date(data.effective_to) : null;
-    this.assertTaxRateDatesAndBounds(rateValue, effectiveFrom, effectiveTo);
+ async createTaxRate(
+  data: Partial<TaxRate>,
+  userId?: string,
+  ipAddress?: string,
+): Promise<TaxRate> {
+  if (
+    !data.tax_type ||
+    !data.effective_from ||
+    data.rate === undefined ||
+    data.rate === null
+  ) {
+    throw new BadRequestException(
+      'Tax type, rate, and effective-from date are required',
+    );
+  }
 
-    const normalizedHsn = data.hsn_sac?.trim() || null;
-    if (data.is_active !== false) {
-      await this.ensureNoOverlappingTaxRate({
-        taxType: data.tax_type,
-        taxName,
-        rateValue,
-        hsnSac: normalizedHsn,
-        effectiveFrom,
-        effectiveTo,
-      });
-    }
+  const taxName = data.tax_name?.trim();
 
-    const rate = this.taxRateRepository.create({
-      ...data,
-      tax_name: taxName,
-      rate: rateValue,
-      hsn_sac: normalizedHsn as any,
-      effective_from: effectiveFrom,
-      effective_to: effectiveTo as any,
+  if (!taxName) {
+    throw new BadRequestException('Tax name is required');
+  }
+
+  const rateValue = Number(data.rate);
+  const effectiveFrom = new Date(data.effective_from);
+  const effectiveTo = data.effective_to
+    ? new Date(data.effective_to)
+    : null;
+
+  this.assertTaxRateDatesAndBounds(
+    rateValue,
+    effectiveFrom,
+    effectiveTo,
+  );
+
+  const normalizedHsn = data.hsn_sac?.trim() || null;
+
+  if (data.is_active !== false) {
+    await this.ensureNoOverlappingTaxRate({
+      taxType: data.tax_type,
+      taxName,
+      rateValue,
+      hsnSac: normalizedHsn,
+      effectiveFrom,
+      effectiveTo,
     });
-    return this.taxRateRepository.save(rate);
   }
 
-  async updateTaxRate(id: string, data: Partial<TaxRate>): Promise<TaxRate> {
-    const existing = await this.taxRateRepository.findOne({ where: { id } });
-    if (!existing) {
-      throw new NotFoundException('Tax rate not found');
-    }
-    const nextName = data.tax_name !== undefined ? data.tax_name.trim() : existing.tax_name;
-    if (!nextName) {
-      throw new BadRequestException('Tax name cannot be empty');
-    }
-    const nextRate = data.rate !== undefined ? Number(data.rate) : Number(existing.rate);
-    const nextFrom = data.effective_from !== undefined ? new Date(data.effective_from) : new Date(existing.effective_from);
-    const nextTo = data.effective_to !== undefined
-      ? (data.effective_to ? new Date(data.effective_to) : null)
-      : (existing.effective_to ? new Date(existing.effective_to) : null);
-    const nextHsn = data.hsn_sac !== undefined ? (data.hsn_sac?.trim() || null) : (existing.hsn_sac?.trim() || null);
-    const nextActive = data.is_active !== undefined ? Boolean(data.is_active) : existing.is_active;
+  const rate = this.taxRateRepository.create({
+    ...data,
+    tax_name: taxName,
+    rate: rateValue,
+    hsn_sac: normalizedHsn as any,
+    effective_from: effectiveFrom,
+    effective_to: effectiveTo as any,
+  });
 
-    this.assertTaxRateDatesAndBounds(nextRate, nextFrom, nextTo);
-    if (nextActive) {
-      await this.ensureNoOverlappingTaxRate({
-        excludeId: id,
-        taxType: existing.tax_type,
-        taxName: nextName,
-        rateValue: nextRate,
-        hsnSac: nextHsn,
-        effectiveFrom: nextFrom,
-        effectiveTo: nextTo,
-      });
-    }
+  const saved = await this.taxRateRepository.save(rate);
 
-    existing.tax_name = nextName;
-    existing.rate = nextRate;
-    existing.hsn_sac = nextHsn as any;
-    existing.effective_from = nextFrom;
-    existing.effective_to = nextTo as any;
-    existing.is_active = nextActive;
-    return this.taxRateRepository.save(existing);
+  // Audit log: GST tax rate created
+  if (this.auditService) {
+    await this.auditService.log({
+      user_id: userId || null,
+      action: 'CREATE_TAX_RATE',
+      entity_type: 'GST_TAX_RATE',
+      entity_id: saved.id,
+      old_values: null,
+      new_values: {
+        tax_name: saved.tax_name,
+        tax_type: saved.tax_type,
+        rate: saved.rate,
+        hsn_sac: saved.hsn_sac,
+        effective_from: saved.effective_from,
+        effective_to: saved.effective_to,
+        is_active: saved.is_active,
+      },
+      ip_address: ipAddress || null,
+    });
   }
+
+  return saved;
+}
+async updateTaxRate(
+  id: string,
+  data: Partial<TaxRate>,
+  userId?: string,
+  ipAddress?: string,
+): Promise<TaxRate> {
+  const existing = await this.taxRateRepository.findOne({
+    where: { id },
+  });
+
+  if (!existing) {
+    throw new NotFoundException('Tax rate not found');
+  }
+
+  // Capture old values before updating
+  const oldValues = {
+    tax_name: existing.tax_name,
+    tax_type: existing.tax_type,
+    rate: existing.rate,
+    hsn_sac: existing.hsn_sac,
+    effective_from: existing.effective_from,
+    effective_to: existing.effective_to,
+    is_active: existing.is_active,
+  };
+
+  const nextName =
+    data.tax_name !== undefined
+      ? data.tax_name.trim()
+      : existing.tax_name;
+
+  if (!nextName) {
+    throw new BadRequestException('Tax name cannot be empty');
+  }
+
+  const nextRate =
+    data.rate !== undefined
+      ? Number(data.rate)
+      : Number(existing.rate);
+
+  const nextFrom =
+    data.effective_from !== undefined
+      ? new Date(data.effective_from)
+      : new Date(existing.effective_from);
+
+  const nextTo =
+    data.effective_to !== undefined
+      ? data.effective_to
+        ? new Date(data.effective_to)
+        : null
+      : existing.effective_to
+        ? new Date(existing.effective_to)
+        : null;
+
+  const nextHsn =
+    data.hsn_sac !== undefined
+      ? data.hsn_sac?.trim() || null
+      : existing.hsn_sac?.trim() || null;
+
+  const nextActive =
+    data.is_active !== undefined
+      ? Boolean(data.is_active)
+      : existing.is_active;
+
+  this.assertTaxRateDatesAndBounds(
+    nextRate,
+    nextFrom,
+    nextTo,
+  );
+
+  if (nextActive) {
+    await this.ensureNoOverlappingTaxRate({
+      excludeId: id,
+      taxType: existing.tax_type,
+      taxName: nextName,
+      rateValue: nextRate,
+      hsnSac: nextHsn,
+      effectiveFrom: nextFrom,
+      effectiveTo: nextTo,
+    });
+  }
+
+  existing.tax_name = nextName;
+  existing.rate = nextRate;
+  existing.hsn_sac = nextHsn as any;
+  existing.effective_from = nextFrom;
+  existing.effective_to = nextTo as any;
+  existing.is_active = nextActive;
+
+  const saved = await this.taxRateRepository.save(existing);
+
+  // Audit log: GST tax rate updated
+  if (this.auditService) {
+    await this.auditService.log({
+      user_id: userId || null,
+      action: 'UPDATE_TAX_RATE',
+      entity_type: 'GST_TAX_RATE',
+      entity_id: saved.id,
+      old_values: oldValues,
+      new_values: {
+        tax_name: saved.tax_name,
+        tax_type: saved.tax_type,
+        rate: saved.rate,
+        hsn_sac: saved.hsn_sac,
+        effective_from: saved.effective_from,
+        effective_to: saved.effective_to,
+        is_active: saved.is_active,
+      },
+      ip_address: ipAddress || null,
+    });
+  }
+
+  return saved;
+}
 
   private async resolveReportDateRange(
     startDate?: string,

@@ -1,3 +1,4 @@
+
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Invoice } from './entities/invoice.entity';
@@ -11,6 +12,7 @@ import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { ReceivablesModule } from '../receivables/receivables.module';
 import { TaxRate } from '../gst/entities/tax-rate.entity';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -19,6 +21,7 @@ import { TaxRate } from '../gst/entities/tax-rate.entity';
     CompanyModule,
     AuditModule,
     ReceivablesModule,
+    NotificationsModule,
   ],
   controllers: [InvoicesController],
   providers: [InvoicesService],

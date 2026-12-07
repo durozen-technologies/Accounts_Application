@@ -19,6 +19,7 @@ import {
 } from './dto/salary-advance-response.dto';
 import { EmployeeSalaryAdvance } from './entities/employee-salary-advance.entity';
 import { SalaryAdvanceStatus } from './salary-advance-status.enum';
+import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
 export class SalaryAdvancesService {
@@ -26,12 +27,15 @@ export class SalaryAdvancesService {
     @InjectRepository(EmployeeSalaryAdvance)
     private readonly advanceRepository: Repository<EmployeeSalaryAdvance>,
     private readonly dataSource: DataSource,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async create(
     dto: CreateSalaryAdvanceDto,
+    userId: string,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     const expectedFinalMonth = this.validateTerms(dto);
+
     if (typeof dto.employee_id !== 'string' || !isUUID(dto.employee_id)) {
       throw new BadRequestException('employee_id must be a valid UUID');
     }
@@ -72,7 +76,18 @@ export class SalaryAdvancesService {
       return saved.id;
     });
 
-    return this.findById(savedId);
+    const savedAdvance = await this.findById(savedId);
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Salary Advance Requested',
+      message: `A salary advance request of ₹${savedAdvance.advance_amount} has been submitted.`,
+      type: 'SALARY_ADVANCE_REQUESTED',
+      module: 'payroll',
+      related_record_id: savedAdvance.id,
+      event_key: `salary-advance:${savedAdvance.id}:requested`,
+    });
+
+    return savedAdvance;
   }
 
   async findAll(): Promise<EmployeeSalaryAdvanceResponse[]> {
@@ -93,67 +108,138 @@ export class SalaryAdvancesService {
     id: string,
     userId: string,
   ): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.transition(id, (advance) => {
-      this.requireStatus(advance, SalaryAdvanceStatus.PENDING_APPROVAL);
-      advance.status = SalaryAdvanceStatus.APPROVED;
-      advance.approved_by_id = userId;
-      advance.approved_at = new Date();
-    });
+    return this.transition(
+      id,
+      userId,
+      (advance) => {
+        this.requireStatus(advance, SalaryAdvanceStatus.PENDING_APPROVAL);
+        advance.status = SalaryAdvanceStatus.APPROVED;
+        advance.approved_by_id = userId;
+        advance.approved_at = new Date();
+      },
+      {
+        title: 'Salary Advance Approved',
+        type: 'SALARY_ADVANCE_APPROVED',
+        event: 'approved',
+        message: (advance) =>
+          `Salary advance of ₹${advance.advance_amount} has been approved.`,
+      },
+    );
   }
 
   async reject(
     id: string,
     userId: string,
   ): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.transition(id, (advance) => {
-      this.requireStatus(advance, SalaryAdvanceStatus.PENDING_APPROVAL);
-      advance.status = SalaryAdvanceStatus.REJECTED;
-      advance.rejected_by_id = userId;
-      advance.rejected_at = new Date();
-    });
+    return this.transition(
+      id,
+      userId,
+      (advance) => {
+        this.requireStatus(advance, SalaryAdvanceStatus.PENDING_APPROVAL);
+        advance.status = SalaryAdvanceStatus.REJECTED;
+        advance.rejected_by_id = userId;
+        advance.rejected_at = new Date();
+      },
+      {
+        title: 'Salary Advance Rejected',
+        type: 'SALARY_ADVANCE_REJECTED',
+        event: 'rejected',
+        message: (advance) =>
+          `Salary advance of ₹${advance.advance_amount} has been rejected.`,
+      },
+    );
   }
 
-  async activate(id: string): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.transition(id, (advance) => {
-      this.requireStatus(advance, SalaryAdvanceStatus.APPROVED);
-      advance.status = SalaryAdvanceStatus.ACTIVE;
-    });
+  async activate(
+    id: string,
+    userId: string,
+  ): Promise<EmployeeSalaryAdvanceResponse> {
+    return this.transition(
+      id,
+      userId,
+      (advance) => {
+        this.requireStatus(advance, SalaryAdvanceStatus.APPROVED);
+        advance.status = SalaryAdvanceStatus.ACTIVE;
+      },
+      {
+        title: 'Salary Advance Activated',
+        type: 'SALARY_ADVANCE_ACTIVATED',
+        event: 'activated',
+        message: (advance) =>
+          `Salary advance of ₹${advance.advance_amount} is now active.`,
+      },
+    );
   }
 
-  async cancel(id: string): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.transition(id, (advance) => {
-      if (
-        advance.status !== SalaryAdvanceStatus.PENDING_APPROVAL &&
-        advance.status !== SalaryAdvanceStatus.APPROVED
-      ) {
-        throw new ConflictException(
-          `Cannot cancel a salary advance with status ${advance.status}`,
-        );
-      }
+  async cancel(
+    id: string,
+    userId: string,
+  ): Promise<EmployeeSalaryAdvanceResponse> {
+    return this.transition(
+      id,
+      userId,
+      (advance) => {
+        if (
+          advance.status !== SalaryAdvanceStatus.PENDING_APPROVAL &&
+          advance.status !== SalaryAdvanceStatus.APPROVED
+        ) {
+          throw new ConflictException(
+            `Cannot cancel a salary advance with status ${advance.status}`,
+          );
+        }
 
-      advance.status = SalaryAdvanceStatus.CANCELLED;
-    });
+        advance.status = SalaryAdvanceStatus.CANCELLED;
+      },
+      {
+        title: 'Salary Advance Cancelled',
+        type: 'SALARY_ADVANCE_CANCELLED',
+        event: 'cancelled',
+        message: (advance) =>
+          `Salary advance of ₹${advance.advance_amount} has been cancelled.`,
+      },
+    );
   }
 
-  async complete(id: string): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.transition(id, (advance) => {
-      this.requireStatus(advance, SalaryAdvanceStatus.ACTIVE);
+  async complete(
+    id: string,
+    userId: string,
+  ): Promise<EmployeeSalaryAdvanceResponse> {
+    return this.transition(
+      id,
+      userId,
+      (advance) => {
+        this.requireStatus(advance, SalaryAdvanceStatus.ACTIVE);
 
-      if (amountToCents(advance.outstanding_balance, true) !== 0n) {
-        throw new ConflictException(
-          'A salary advance can be completed only when its outstanding balance is zero',
-        );
-      }
+        if (amountToCents(advance.outstanding_balance, true) !== 0n) {
+          throw new ConflictException(
+            'A salary advance can be completed only when its outstanding balance is zero',
+          );
+        }
 
-      advance.status = SalaryAdvanceStatus.COMPLETED;
-    });
+        advance.status = SalaryAdvanceStatus.COMPLETED;
+      },
+      {
+        title: 'Salary Advance Completed',
+        type: 'SALARY_ADVANCE_COMPLETED',
+        event: 'completed',
+        message: (advance) =>
+          `Salary advance of ₹${advance.advance_amount} has been fully recovered and completed.`,
+      },
+    );
   }
 
   private async transition(
     id: string,
+    userId: string,
     change: (advance: EmployeeSalaryAdvance) => void,
+    notification: {
+      title: string;
+      type: string;
+      event: string;
+      message: (advance: EmployeeSalaryAdvance) => string;
+    },
   ): Promise<EmployeeSalaryAdvanceResponse> {
-    return this.dataSource.transaction(async (manager) => {
+    const updatedAdvance = await this.dataSource.transaction(async (manager) => {
       const advance = await manager
         .createQueryBuilder(EmployeeSalaryAdvance, 'advance')
         .where('advance.id = :id', { id })
@@ -174,6 +260,17 @@ export class SalaryAdvancesService {
         await manager.save(advance),
       );
     });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: notification.title,
+    message: `Salary advance of ₹${updatedAdvance.advance_amount} has been ${notification.event}.`,
+      type: notification.type,
+      module: 'payroll',
+      related_record_id: updatedAdvance.id,
+      event_key: `salary-advance:${updatedAdvance.id}:${notification.event}`,
+    });
+
+    return updatedAdvance;
   }
 
   private async findEntityById(id: string): Promise<EmployeeSalaryAdvance> {
@@ -206,6 +303,7 @@ export class SalaryAdvancesService {
     }
 
     const reason = dto.reason.trim();
+
     if (reason.length < 5 || reason.length > 500) {
       throw new BadRequestException(
         'reason must be between 5 and 500 characters',
@@ -284,15 +382,19 @@ export class SalaryAdvancesService {
 
 function isValidDateOnly(value: unknown): value is string {
   if (typeof value !== 'string') return false;
+
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+
   if (!match) return false;
 
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
+
   if (year < 1 || month < 1 || month > 12) return false;
 
   const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+
   const daysInMonth = [
     31,
     leapYear ? 29 : 28,
@@ -307,6 +409,7 @@ function isValidDateOnly(value: unknown): value is string {
     30,
     31,
   ];
+
   return day >= 1 && day <= daysInMonth[month - 1];
 }
 
@@ -317,6 +420,7 @@ function getBusinessDate(): string {
     month: '2-digit',
     day: '2-digit',
   }).formatToParts(new Date());
+
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((value) => value.type === type)?.value ?? '';
 

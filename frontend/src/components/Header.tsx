@@ -112,6 +112,15 @@ export default function Header({
       return 'payroll';
     }
 
+    // Identify GST module.
+    if (
+      pageContext.includes('/gst') ||
+      pageContext.includes('gst') ||
+      pageContext.includes('tax')
+    ) {
+      return 'gst';
+    }
+
     if (
       pageContext.includes('/reports') ||
       pageContext.includes('financial report') ||
@@ -145,6 +154,7 @@ export default function Header({
     payroll: '/payroll',
     reports: '/reports',
     accounting: '/accounting',
+    gst: '/gst',
   };
 
   // Validate return URL to prevent external redirects.

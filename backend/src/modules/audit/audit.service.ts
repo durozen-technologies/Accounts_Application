@@ -36,6 +36,7 @@ export type AuditModule =
   | 'journals'
   | 'chart_of_accounts'
   | 'general_ledger'
+  | 'gst'
   | 'all';
 
 export type AccountingAuditTab =
@@ -96,9 +97,23 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
     'GENERAL_LEDGER',
   ],
 
-  journals: ['JOURNAL_ENTRY', 'REVERSAL_PERMISSION'],
-  chart_of_accounts: ['CHART_OF_ACCOUNT'],
-  general_ledger: ['GENERAL_LEDGER'],
+  journals: [
+    'JOURNAL_ENTRY',
+    'REVERSAL_PERMISSION',
+  ],
+
+  chart_of_accounts: [
+    'CHART_OF_ACCOUNT',
+  ],
+
+  general_ledger: [
+    'GENERAL_LEDGER',
+  ],
+
+  gst: [
+    'GST_TAX_RATE',
+  ],
+
   all: [],
 };
 

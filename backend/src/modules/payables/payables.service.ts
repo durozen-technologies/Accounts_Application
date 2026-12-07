@@ -11,6 +11,7 @@ import { DataSource, Repository } from 'typeorm';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { Vendor } from '../vendors/entities/vendor.entity';
@@ -50,6 +51,7 @@ export class PayablesService {
     private readonly companyService: CompanyService,
     private readonly accountingService: AccountingService,
     private readonly auditService: AuditService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   private round(value: number): number {
@@ -137,7 +139,7 @@ export class PayablesService {
         }
       }
 
-      // FIX: Lock only the CashBankAccount row.
+      // Lock only the CashBankAccount row.
       // Do not load ledger_account through a relation in this locking query.
       const paymentAccount = await manager.findOne(CashBankAccount, {
         where: { id: dto.paying_account_id },
@@ -419,13 +421,22 @@ export class PayablesService {
     });
 
     if (paymentCreated) {
-      await this.auditService.log({
+      const auditLog = await this.auditService.log({
         user_id: userId,
         action: 'CREATE_VENDOR_PAYMENT',
         entity_type: 'VENDOR_PAYMENT',
         entity_id: result.id,
         old_values: null,
         new_values: this.createPaymentAuditSnapshot(result),
+      });
+
+      await this.notificationsService.notifyOtherRoleSafely(userId, {
+        title: 'Vendor Payment Posted',
+        message: `Vendor payment ${result.payment_number} has been posted successfully.`,
+        type: 'VENDOR_PAYMENT_POSTED',
+        module: 'payables',
+        related_record_id: result.id,
+        event_key: `audit:${auditLog.id}:notification`,
       });
     }
 
@@ -848,7 +859,7 @@ export class PayablesService {
       };
     });
 
-    await this.auditService.log({
+    const auditLog = await this.auditService.log({
       user_id: userId,
       action: 'REVERSE_VENDOR_PAYMENT',
       entity_type: 'VENDOR_PAYMENT',
@@ -858,6 +869,15 @@ export class PayablesService {
         ...this.createPaymentAuditSnapshot(result.payment),
         reversal_reason: reason.trim(),
       },
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Vendor Payment Reversed',
+      message: `Vendor payment ${result.payment.payment_number} has been reversed. Reason: ${reason.trim()}`,
+      type: 'VENDOR_PAYMENT_REVERSED',
+      module: 'payables',
+      related_record_id: result.payment.id,
+      event_key: `audit:${auditLog.id}:notification`,
     });
 
     return result.payment;

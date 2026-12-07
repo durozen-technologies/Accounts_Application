@@ -1,3 +1,4 @@
+
 import {
   BadRequestException,
   ConflictException,
@@ -12,6 +13,7 @@ import { createHash } from 'crypto';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { Employee } from '../employees/entities/employee.entity';
 import { Vendor } from '../vendors/entities/vendor.entity';
@@ -56,6 +58,10 @@ export class ExpensesService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+
+    // Required dependency must come before the optional AuditService.
+    private readonly notificationsService: NotificationsService,
+
     @Optional()
     private readonly auditService?: AuditService,
   ) {}
@@ -280,6 +286,7 @@ export class ExpensesService {
 
     return account;
   }
+
   private validateRecurringDetails(
     expenseType: ExpenseType,
     frequency?: RecurringFrequency | null,
@@ -459,6 +466,7 @@ export class ExpensesService {
       total_amount: this.round(Number(summary?.total_amount || 0)),
     };
   }
+
   async findAll() {
     return this.expenseRepository.find({
       relations: [
@@ -492,7 +500,7 @@ export class ExpensesService {
   }
 
   // ---------------------------------------------------------
-  // CREATE EXPENSE + AUDIT
+  // CREATE EXPENSE + AUDIT + NOTIFICATION
   // ---------------------------------------------------------
 
   async createExpense(dto: CreateExpenseDto, userId: string) {
@@ -812,6 +820,19 @@ export class ExpensesService {
         entity_type: 'EXPENSE',
         entity_id: savedExpense.id,
         new_values: this.createExpenseAuditSnapshot(savedExpense),
+      });
+    }
+
+    // Notify only when the expense was created as POSTED.
+    // Draft creation does not generate a notification.
+    if (savedExpense.status === ExpenseStatus.POSTED) {
+      await this.notificationsService.notifyOtherRoleSafely(userId, {
+        title: 'Expense Posted',
+        message: `Expense ${savedExpense.expense_number} has been posted successfully.`,
+        type: 'EXPENSE_POSTED',
+        module: 'expenses',
+        related_record_id: savedExpense.id,
+        event_key: `expense:${savedExpense.id}:posted`,
       });
     }
 
@@ -1239,6 +1260,15 @@ export class ExpensesService {
         new_values: this.createExpenseAuditSnapshot(postedExpense),
       });
     }
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Expense Posted',
+      message: `Expense ${postedExpense.expense_number} has been posted successfully.`,
+      type: 'EXPENSE_POSTED',
+      module: 'expenses',
+      related_record_id: postedExpense.id,
+      event_key: `expense:${postedExpense.id}:posted`,
+    });
 
     return postedExpense;
   }
@@ -1877,7 +1907,7 @@ export class ExpensesService {
   }
 
   // ---------------------------------------------------------
-  // REVERSE EXPENSE + AUDIT
+  // REVERSE EXPENSE + AUDIT + NOTIFICATION
   // ---------------------------------------------------------
 
   async reverseExpense(
@@ -1995,6 +2025,15 @@ export class ExpensesService {
         },
       });
     }
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Expense Reversed',
+      message: `Expense ${result.saved.expense_number} has been reversed successfully.`,
+      type: 'EXPENSE_REVERSED',
+      module: 'expenses',
+      related_record_id: result.saved.id,
+      event_key: `expense:${result.saved.id}:reversed`,
+    });
 
     return result.saved;
   }

@@ -1,3 +1,4 @@
+
 import {
   MigrationInterface,
   QueryRunner,
@@ -15,13 +16,48 @@ export class AddAuthenticationSessionSchema1795401000000
         new Table({
           name: 'user_sessions',
           columns: [
-            { name: 'id', type: 'uuid', isPrimary: true },
-            { name: 'created_at', type: 'timestamp', default: 'now()' },
-            { name: 'updated_at', type: 'timestamp', default: 'now()' },
-            { name: 'user_id', type: 'uuid' },
-            { name: 'last_activity_at', type: 'timestamp' },
-            { name: 'expires_at', type: 'timestamp' },
-            { name: 'revoked_at', type: 'timestamp', isNullable: true },
+            {
+              name: 'id',
+              type: 'uuid',
+              isPrimary: true,
+            },
+            {
+              name: 'created_at',
+              type: 'timestamp',
+              default: 'now()',
+            },
+            {
+              name: 'updated_at',
+              type: 'timestamp',
+              default: 'now()',
+            },
+            {
+              name: 'user_id',
+              type: 'uuid',
+              isNullable: false,
+            },
+            {
+              name: 'last_activity_at',
+              type: 'timestamp',
+            },
+            {
+              name: 'expires_at',
+              type: 'timestamp',
+            },
+            {
+              name: 'revoked_at',
+              type: 'timestamp',
+              isNullable: true,
+            },
+          ],
+          foreignKeys: [
+            {
+              name: 'FK_user_sessions_user',
+              columnNames: ['user_id'],
+              referencedTableName: 'users',
+              referencedColumnNames: ['id'],
+              onDelete: 'CASCADE',
+            },
           ],
         }),
         true,
@@ -29,6 +65,7 @@ export class AddAuthenticationSessionSchema1795401000000
     }
 
     const sessionTable = await queryRunner.getTable('user_sessions');
+
     if (
       sessionTable &&
       !sessionTable.indices.some(
@@ -61,6 +98,7 @@ export class AddAuthenticationSessionSchema1795401000000
 
     const auditTable = await queryRunner.getTable('audit_logs');
     const userIdColumn = auditTable?.findColumnByName('user_id');
+
     if (userIdColumn && !userIdColumn.isNullable) {
       await queryRunner.changeColumn(
         'audit_logs',

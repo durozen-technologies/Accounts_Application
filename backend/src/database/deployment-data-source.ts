@@ -5,8 +5,8 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 const database = process.env.DEPLOYMENT_DB_NAME;
-if (database !== 'Account_db') {
-  throw new Error('Refusing deployment migration access: DEPLOYMENT_DB_NAME must be exactly Account_db.');
+if (database !== 'S_Account_db') {
+  throw new Error('Refusing deployment migration access: DEPLOYMENT_DB_NAME must be exactly S_Account_db.');
 }
 
 const host = process.env.DEPLOYMENT_DB_HOST;
@@ -26,7 +26,7 @@ export default new DataSource({
   password,
   database,
   entities: [__dirname + '/../modules/**/*.entity{.ts,.js}'],
-  migrations: [__dirname + '/migrations/*{.ts,.js}'],
+migrations: [__dirname + '/migrations/[0-9]*{.ts,.js}'],
   synchronize: false,
   migrationsTransactionMode: 'all',
   extra: { max: 2 },

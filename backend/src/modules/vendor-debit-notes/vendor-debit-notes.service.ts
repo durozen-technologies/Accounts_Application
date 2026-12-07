@@ -11,6 +11,9 @@ import { VendorDebitNote } from './entities/vendor-debit-note.entity';
 import { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { AccountingService } from '../accounting/accounting.service';
+import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { FinancialYear } from '../company/entities/financial-year.entity';
@@ -27,6 +30,8 @@ export class VendorDebitNotesService {
 
     private readonly dataSource: DataSource,
     private readonly accountingService: AccountingService,
+    private readonly auditService: AuditService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async create(dto: CreateVendorDebitNoteDto, userId: string) {
@@ -41,6 +46,7 @@ export class VendorDebitNotesService {
       }
 
       const noteDate = new Date(dto.note_date);
+
       if (Number.isNaN(noteDate.getTime())) {
         throw new BadRequestException('Invalid debit note date');
       }
@@ -49,6 +55,7 @@ export class VendorDebitNotesService {
         value instanceof Date
           ? value.toISOString().slice(0, 10)
           : String(value).slice(0, 10);
+
       const noteDateValue = dateOnly(noteDate);
       const fyStart = dateOnly(financialYear.start_date);
       const fyEnd = dateOnly(financialYear.end_date);
@@ -123,11 +130,14 @@ export class VendorDebitNotesService {
           `COALESCE(MAX(CAST(SUBSTRING(note.note_number FROM '[0-9]+$') AS INTEGER)), 0)`,
           'sequence',
         )
-        .where('note.financial_year_id = :fyId', { fyId: financialYear.id })
+        .where('note.financial_year_id = :fyId', {
+          fyId: financialYear.id,
+        })
         .andWhere(`note.note_number ~ '[0-9]+$'`)
         .getRawOne();
 
       const sequence = Number(sequenceResult?.sequence || 0) + 1;
+
       const noteNumber = `VDN/${financialYear.name}/${String(sequence).padStart(5, '0')}`;
 
       const note = manager.create(VendorDebitNote, {
@@ -193,7 +203,7 @@ export class VendorDebitNotesService {
   }
 
   async post(id: string, userId: string) {
-    return this.dataSource.transaction(async (manager) => {
+    const postedNote = await this.dataSource.transaction(async (manager) => {
       const note = await manager.findOne(VendorDebitNote, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -210,7 +220,6 @@ export class VendorDebitNotesService {
       }
 
       // Lock only the vendor bill row.
-      // This avoids PostgreSQL FOR UPDATE on nullable joined tables.
       const bill = await manager
         .createQueryBuilder(VendorBill, 'bill')
         .leftJoinAndSelect('bill.items', 'item')
@@ -245,7 +254,6 @@ export class VendorDebitNotesService {
           : 0;
 
       let totalPurchaseCredit = 0;
-
       const items = bill.items || [];
 
       for (let index = 0; index < items.length; index++) {
@@ -380,5 +388,33 @@ export class VendorDebitNotesService {
 
       return manager.save(VendorDebitNote, note);
     });
+
+    // Audit and notification happen only after the posting transaction succeeds.
+    const auditLog = await this.auditService.log({
+      user_id: userId,
+      action: 'POST_VENDOR_DEBIT_NOTE',
+      entity_type: 'VENDOR_DEBIT_NOTE',
+      entity_id: postedNote.id,
+      new_values: {
+        id: postedNote.id,
+        note_number: postedNote.note_number,
+        vendor_id: postedNote.vendor_id,
+        bill_id: postedNote.bill_id,
+        total_amount: Number(postedNote.total_amount),
+        status: postedNote.status,
+        journal_entry_id: postedNote.journal_entry_id,
+      },
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Vendor Debit Note Posted',
+      message: `Debit note ${postedNote.note_number} has been posted successfully.`,
+      type: 'DEBIT_NOTE_POSTED',
+      module: 'vendor-debit-notes',
+      related_record_id: postedNote.id,
+      event_key: `audit:${auditLog.id}:notification`,
+    });
+
+    return postedNote;
   }
 }

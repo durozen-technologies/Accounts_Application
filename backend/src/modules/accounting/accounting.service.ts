@@ -20,6 +20,7 @@ import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 export interface PostJournalDto {
   narration?: string;
@@ -50,6 +51,8 @@ export class AccountingService {
     private readonly lineRepository: Repository<JournalEntryLine>,
 
     private readonly dataSource: DataSource,
+
+    private readonly notificationsService: NotificationsService,
 
     @Optional()
     private readonly auditService?: AuditService,
@@ -177,22 +180,31 @@ export class AccountingService {
 
   async updateAccount(
     id: string,
-    data: { name?: string; parent_id?: string | null; code?: string; account_type?: any },
+    data: {
+      name?: string;
+      parent_id?: string | null;
+      code?: string;
+      account_type?: any;
+    },
     userId?: string,
     ipAddress?: string,
   ): Promise<ChartOfAccounts> {
     return this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(ChartOfAccounts);
       const account = await repo.findOne({ where: { id } });
+
       if (!account) {
         throw new NotFoundException('Account not found');
       }
 
       if (
         (data.code !== undefined && data.code !== account.code) ||
-        (data.account_type !== undefined && data.account_type !== account.account_type)
+        (data.account_type !== undefined &&
+          data.account_type !== account.account_type)
       ) {
-        throw new BadRequestException('Account code and account type are immutable');
+        throw new BadRequestException(
+          'Account code and account type are immutable',
+        );
       }
 
       const oldValues = {
@@ -203,44 +215,64 @@ export class AccountingService {
 
       if (data.name !== undefined) {
         const trimmedName = data.name.trim();
+
         if (!trimmedName) {
           throw new BadRequestException('Account name is required');
         }
+
         account.name = trimmedName;
       }
 
       if (data.parent_id !== undefined) {
         if (data.parent_id === id) {
-          throw new BadRequestException('An account cannot be its own parent');
+          throw new BadRequestException(
+            'An account cannot be its own parent',
+          );
         }
+
         if (data.parent_id === null) {
           account.parent_id = null;
         } else {
           const visited = new Set<string>([id]);
           let cursorId: string | null = data.parent_id;
           let immediateParent: ChartOfAccounts | null = null;
+
           while (cursorId) {
             if (visited.has(cursorId)) {
-              throw new BadRequestException('Circular parent account hierarchy is not allowed');
+              throw new BadRequestException(
+                'Circular parent account hierarchy is not allowed',
+              );
             }
+
             visited.add(cursorId);
-            const candidate = await repo.findOne({ where: { id: cursorId } });
+
+            const candidate = await repo.findOne({
+              where: { id: cursorId },
+            });
+
             if (!candidate) {
               throw new NotFoundException('Parent account not found');
             }
+
             if (!immediateParent) {
               immediateParent = candidate;
             }
+
             cursorId = candidate.parent_id;
           }
+
           if (immediateParent && !immediateParent.is_active) {
-            throw new BadRequestException('Parent account must be active');
+            throw new BadRequestException(
+              'Parent account must be active',
+            );
           }
+
           account.parent_id = data.parent_id;
         }
       }
 
       const updated = await repo.save(account);
+
       if (this.auditService) {
         await this.auditService.log(
           {
@@ -259,6 +291,7 @@ export class AccountingService {
           manager,
         );
       }
+
       return updated;
     });
   }
@@ -271,12 +304,17 @@ export class AccountingService {
     return this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(ChartOfAccounts);
       const account = await repo.findOne({ where: { id } });
+
       if (!account) {
         throw new NotFoundException('Account not found');
       }
+
       if (account.is_system_account) {
-        throw new BadRequestException('System control accounts cannot be deactivated');
+        throw new BadRequestException(
+          'System control accounts cannot be deactivated',
+        );
       }
+
       if (!account.is_active) {
         throw new BadRequestException('Account is already inactive');
       }
@@ -284,6 +322,7 @@ export class AccountingService {
       const activeChildren = await repo.count({
         where: { parent_id: id, is_active: true },
       });
+
       if (activeChildren > 0) {
         throw new BadRequestException(
           'Deactivate active sub-accounts before deactivating this parent account',
@@ -297,6 +336,7 @@ export class AccountingService {
             [id],
           )
           .catch(() => []);
+
         if (Number(linkedCashBank?.[0]?.count || 0) > 0) {
           throw new BadRequestException(
             'Deactivate the linked Cash/Bank account before deactivating this ledger account',
@@ -304,7 +344,10 @@ export class AccountingService {
         }
       }
 
-      if (typeof manager.getRepository(JournalEntryLine)?.createQueryBuilder === 'function') {
+      if (
+        typeof manager.getRepository(JournalEntryLine)
+          ?.createQueryBuilder === 'function'
+      ) {
         const totals = await manager
           .getRepository(JournalEntryLine)
           .createQueryBuilder('line')
@@ -316,8 +359,14 @@ export class AccountingService {
           .select('COALESCE(SUM(line.debit), 0)', 'debit')
           .addSelect('COALESCE(SUM(line.credit), 0)', 'credit')
           .getRawOne();
-        const debitCents = Math.round((Number(totals?.debit) || 0) * 100);
-        const creditCents = Math.round((Number(totals?.credit) || 0) * 100);
+
+        const debitCents = Math.round(
+          (Number(totals?.debit) || 0) * 100,
+        );
+        const creditCents = Math.round(
+          (Number(totals?.credit) || 0) * 100,
+        );
+
         if (debitCents !== creditCents) {
           throw new BadRequestException(
             'Cannot deactivate an account with a non-zero posted balance',
@@ -327,6 +376,7 @@ export class AccountingService {
 
       account.is_active = false;
       const saved = await repo.save(account);
+
       if (this.auditService) {
         await this.auditService.log(
           {
@@ -341,6 +391,7 @@ export class AccountingService {
           manager,
         );
       }
+
       return saved;
     });
   }
@@ -353,21 +404,30 @@ export class AccountingService {
     return this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(ChartOfAccounts);
       const account = await repo.findOne({ where: { id } });
+
       if (!account) {
         throw new NotFoundException('Account not found');
       }
+
       if (account.is_active) {
         throw new BadRequestException('Account is already active');
       }
+
       if (account.parent_id) {
-        const parent = await repo.findOne({ where: { id: account.parent_id } });
+        const parent = await repo.findOne({
+          where: { id: account.parent_id },
+        });
+
         if (!parent || !parent.is_active) {
-          throw new BadRequestException('Reactivate the parent account before reactivating this account');
+          throw new BadRequestException(
+            'Reactivate the parent account before reactivating this account',
+          );
         }
       }
 
       account.is_active = true;
       const saved = await repo.save(account);
+
       if (this.auditService) {
         await this.auditService.log(
           {
@@ -382,6 +442,7 @@ export class AccountingService {
           manager,
         );
       }
+
       return saved;
     });
   }
@@ -400,6 +461,7 @@ export class AccountingService {
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-opening-balance'))",
       );
+
       const existing = await manager.getRepository(JournalEntry).findOne({
         where: {
           source_type: JournalSourceType.OPENING,
@@ -407,11 +469,13 @@ export class AccountingService {
           status: JournalStatus.POSTED,
         },
       });
+
       if (existing) {
         throw new ConflictException(
           'An opening balance already exists for this financial year',
         );
       }
+
       return this.postJournalEntry(
         { ...dto, source_type: JournalSourceType.OPENING },
         manager,
@@ -455,6 +519,7 @@ export class AccountingService {
 
       const debitCents = Math.round(debit * 100);
       const creditCents = Math.round(credit * 100);
+
       if (
         Math.abs(debit * 100 - debitCents) > 1e-6 ||
         Math.abs(credit * 100 - creditCents) > 1e-6
@@ -481,6 +546,7 @@ export class AccountingService {
     }
 
     const diff = Math.abs(totalDebitCents - totalCreditCents);
+
     if (diff !== 0) {
       throw new BadRequestException(
         `Journal entry is unbalanced: Total Debit = ₹${(totalDebitCents / 100).toFixed(2)}, Total Credit = ₹${(totalCreditCents / 100).toFixed(2)}`,
@@ -488,7 +554,9 @@ export class AccountingService {
     }
 
     const lookupRepository =
-      transactionManager?.getRepository(JournalEntry) ?? this.journalRepository;
+      transactionManager?.getRepository(JournalEntry) ??
+      this.journalRepository;
+
     if (dto.idempotency_key) {
       const existing = await lookupRepository.findOne({
         where: { idempotency_key: dto.idempotency_key },
@@ -501,7 +569,9 @@ export class AccountingService {
       }
     }
 
-    const execute = async (manager: EntityManager): Promise<JournalEntry> => {
+    const execute = async (
+      manager: EntityManager,
+    ): Promise<JournalEntry> => {
       const financialYear = await manager
         .getRepository(FinancialYear)
         .findOne({
@@ -514,7 +584,10 @@ export class AccountingService {
         if (dto.financial_year_id) {
           throw new NotFoundException('Financial year not found');
         }
-        throw new BadRequestException('No active financial year found');
+
+        throw new BadRequestException(
+          'No active financial year found',
+        );
       }
 
       if (financialYear.status !== FinancialYearStatus.ACTIVE) {
@@ -526,30 +599,39 @@ export class AccountingService {
       const postingDate = dto.posting_date
         ? new Date(dto.posting_date)
         : new Date();
+
       this.validatePostingDate(postingDate, financialYear);
 
       const ids = new Set<string>();
+
       for (const line of dto.lines) {
         if (!line.account_id || ids.has(line.account_id)) {
           throw new BadRequestException(
             'Journal lines must use distinct accounts',
           );
         }
+
         ids.add(line.account_id);
+
         const account = await manager
           .getRepository(ChartOfAccounts)
           .findOne({ where: { id: line.account_id } });
+
         if (!account) {
           throw new BadRequestException('Journal account not found');
         }
+
         if (!account.is_active) {
-          throw new BadRequestException(`Account ${account.code} is inactive`);
+          throw new BadRequestException(
+            `Account ${account.code} is inactive`,
+          );
         }
       }
 
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-journal-number'))",
       );
+
       const count = await manager.count(JournalEntry);
       const entryNumber = `JRN/${postingDate.getFullYear()}/${String(count + 1).padStart(5, '0')}`;
 
@@ -617,10 +699,35 @@ export class AccountingService {
     };
 
     try {
+      // When another module supplies a transaction manager,
+      // that module is responsible for its own notification.
       if (transactionManager) {
         return await execute(transactionManager);
       }
-      return await this.dataSource.transaction(execute);
+
+      // This transaction commits before the notification is sent.
+      const postedEntry = await this.dataSource.transaction(execute);
+
+      // Only notify for manually created journal entries.
+      // Automatic journals are handled by their own business modules.
+      if (
+        postedEntry.source_type === JournalSourceType.MANUAL &&
+        dto.created_by_id
+      ) {
+        await this.notificationsService.notifyOtherRoleSafely(
+          dto.created_by_id,
+          {
+            title: 'Journal Entry Posted',
+            message: `Journal entry ${postedEntry.entry_number} has been posted successfully.`,
+            type: 'JOURNAL_POSTED',
+            module: 'accounting',
+            related_record_id: postedEntry.id,
+            event_key: `journal:${postedEntry.id}:posted`,
+          },
+        );
+      }
+
+      return postedEntry;
     } catch (error: any) {
       if (error?.code !== '23505' || !dto.idempotency_key) {
         throw error;
@@ -653,6 +760,7 @@ export class AccountingService {
         credit: this.normalizeAmount(line.credit),
       }))
       .sort((a, b) => a.account_id.localeCompare(b.account_id));
+
     const requestedLines = dto.lines
       .map((line) => ({
         account_id: line.account_id,
@@ -660,15 +768,19 @@ export class AccountingService {
         credit: this.normalizeAmount(line.credit),
       }))
       .sort((a, b) => a.account_id.localeCompare(b.account_id));
+
     const sameLines =
       JSON.stringify(existingLines) === JSON.stringify(requestedLines);
+
     const samePayload =
-      existing.source_type === (dto.source_type || JournalSourceType.MANUAL) &&
+      existing.source_type ===
+        (dto.source_type || JournalSourceType.MANUAL) &&
       (existing.source_id || null) === (dto.source_id || null) &&
       this.normalizeDate(existing.posting_date) ===
         this.normalizeDate(dto.posting_date) &&
       (existing.narration || '') === (dto.narration || '') &&
       sameLines;
+
     if (!samePayload) {
       throw new ConflictException(
         'Idempotency key is already used for a different journal payload',
@@ -698,50 +810,73 @@ export class AccountingService {
       !(postingDateOrManager instanceof Date)
         ? (postingDateOrManager as EntityManager)
         : transactionManager;
+
     const requestedPostingDate =
       postingDateOrManager instanceof Date ||
       typeof postingDateOrManager === 'string'
         ? postingDateOrManager
         : undefined;
 
-    const reverse = async (manager: EntityManager): Promise<JournalEntry> => {
+    const reverse = async (
+      manager: EntityManager,
+    ): Promise<JournalEntry> => {
       const journalRepository = manager.getRepository(JournalEntry);
       const lineRepository = manager.getRepository(JournalEntryLine);
+
       const entry = await journalRepository
         .createQueryBuilder('entry')
         .where('entry.id = :id', { id })
         .setLock('pessimistic_write')
         .getOne();
-      if (!entry) throw new NotFoundException('Journal entry not found');
+
+      if (!entry) {
+        throw new NotFoundException('Journal entry not found');
+      }
+
       if (entry.status !== JournalStatus.POSTED) {
         throw new BadRequestException(
           'Only posted journal entries can be reversed',
         );
       }
+
       if (entry.reversal_of_id) {
-        throw new BadRequestException('A reversal journal cannot be reversed');
+        throw new BadRequestException(
+          'A reversal journal cannot be reversed',
+        );
       }
+
       if (entry.reversed_by_id) {
-        throw new BadRequestException('Journal entry is already reversed');
+        throw new BadRequestException(
+          'Journal entry is already reversed',
+        );
       }
+
       const existingReversal = await journalRepository.findOne({
         where: { reversal_of_id: entry.id },
       });
+
       if (existingReversal) {
-        throw new BadRequestException('Journal entry is already reversed');
+        throw new BadRequestException(
+          'Journal entry is already reversed',
+        );
       }
+
       entry.lines = await lineRepository.find({
         where: { journal_entry_id: entry.id },
       });
+
       const fy = await manager
         .getRepository(FinancialYear)
         .findOne({ where: { id: entry.financial_year_id } });
+
       if (!fy || fy.status !== FinancialYearStatus.ACTIVE) {
         throw new BadRequestException(
           'Journal reversal is not allowed in a closed financial year',
         );
       }
+
       const originalDate = this.dateOnly(entry.posting_date);
+
       if (
         originalDate < this.dateOnly(fy.start_date) ||
         originalDate > this.dateOnly(fy.end_date)
@@ -750,9 +885,11 @@ export class AccountingService {
           'Original journal posting date is outside its financial year',
         );
       }
+
       const reversalDate = requestedPostingDate
         ? this.dateOnly(requestedPostingDate)
         : this.indiaToday();
+
       if (
         !/^\d{4}-\d{2}-\d{2}$/.test(reversalDate) ||
         reversalDate < this.dateOnly(fy.start_date) ||
@@ -762,13 +899,19 @@ export class AccountingService {
           'Reversal posting date is outside the original financial year',
         );
       }
+
       if (!entry.lines.length) {
-        throw new BadRequestException('Journal entry has no lines to reverse');
+        throw new BadRequestException(
+          'Journal entry has no lines to reverse',
+        );
       }
+
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtext('durozen-journal-number'))",
       );
+
       const count = await manager.count(JournalEntry);
+
       const reversalNumber = `REV/${reversalDate.slice(0, 4)}/${String(count + 1).padStart(5, '0')}`;
 
       const reversalEntry = manager.create(JournalEntry, {
@@ -793,10 +936,12 @@ export class AccountingService {
           credit: line.debit,
         }),
       );
+
       await lineRepository.save(reversedLines);
 
       entry.status = JournalStatus.REVERSED;
       entry.reversed_by_id = savedReversal.id;
+
       await journalRepository.save(entry);
 
       if (this.auditService) {
@@ -835,9 +980,30 @@ export class AccountingService {
       return savedReversal;
     };
 
-    return suppliedManager
-      ? reverse(suppliedManager)
-      : this.dataSource.transaction(reverse);
+    // If another module supplied the transaction manager,
+    // let that module send its own notification after commit.
+    if (suppliedManager) {
+      return reverse(suppliedManager);
+    }
+
+    // Send the notification only after our transaction commits.
+    const reversedEntry = await this.dataSource.transaction(reverse);
+
+    if (userId) {
+      await this.notificationsService.notifyOtherRoleSafely(
+        userId,
+        {
+          title: 'Journal Entry Reversed',
+          message: `Journal entry reversal ${reversedEntry.entry_number} has been completed successfully.`,
+          type: 'JOURNAL_REVERSED',
+          module: 'accounting',
+          related_record_id: reversedEntry.id,
+          event_key: `journal:${reversedEntry.id}:reversed`,
+        },
+      );
+    }
+
+    return reversedEntry;
   }
 
   // ==========================================
@@ -927,6 +1093,7 @@ export class AccountingService {
 
     let runningBalance = 0;
     let broughtForward = 0;
+
     if (startDate) {
       const beforeQuery = this.lineRepository
         .createQueryBuilder('line')
@@ -938,22 +1105,26 @@ export class AccountingService {
         .andWhere('entry.posting_date < :startDate', { startDate });
 
       if (financialYearId) {
-        beforeQuery.andWhere('entry.financial_year_id = :financialYearId', {
-          financialYearId,
-        });
+        beforeQuery.andWhere(
+          'entry.financial_year_id = :financialYearId',
+          { financialYearId },
+        );
       }
 
       const before = await beforeQuery
         .select('COALESCE(SUM(line.debit), 0)', 'debit')
         .addSelect('COALESCE(SUM(line.credit), 0)', 'credit')
         .getRawOne();
+
       const debit = Number(before?.debit) || 0;
       const credit = Number(before?.credit) || 0;
+
       broughtForward = this.normalizeAmount(
         ['ASSET', 'EXPENSE'].includes(account.account_type)
           ? debit - credit
           : credit - debit,
       );
+
       runningBalance = broughtForward;
     }
 
@@ -962,9 +1133,13 @@ export class AccountingService {
       const credit = this.normalizeAmount(line.credit);
 
       if (['ASSET', 'EXPENSE'].includes(account.account_type)) {
-        runningBalance = this.normalizeAmount(runningBalance + debit - credit);
+        runningBalance = this.normalizeAmount(
+          runningBalance + debit - credit,
+        );
       } else {
-        runningBalance = this.normalizeAmount(runningBalance + credit - debit);
+        runningBalance = this.normalizeAmount(
+          runningBalance + credit - debit,
+        );
       }
 
       return {
@@ -1068,8 +1243,13 @@ export class AccountingService {
         )
         .getRawOne();
 
-      const sumDebit = this.normalizeAmount(Number(sums?.total_debit) || 0);
-      const sumCredit = this.normalizeAmount(Number(sums?.total_credit) || 0);
+      const sumDebit = this.normalizeAmount(
+        Number(sums?.total_debit) || 0,
+      );
+
+      const sumCredit = this.normalizeAmount(
+        Number(sums?.total_credit) || 0,
+      );
 
       let netDebit = 0;
       let netCredit = 0;
@@ -1117,7 +1297,8 @@ export class AccountingService {
       total_debit: totalDebit,
       total_credit: totalCredit,
       is_balanced:
-        Math.round(totalDebit * 100) === Math.round(totalCredit * 100),
+        Math.round(totalDebit * 100) ===
+        Math.round(totalCredit * 100),
       accounts: result,
     };
   }

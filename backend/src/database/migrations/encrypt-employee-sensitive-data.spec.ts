@@ -70,7 +70,7 @@ function createQueryRunnerMock(
   } = {},
 ) {
   const identity = options.identity ?? {
-    database_name: 'Account_db',
+    database_name: 'S_Account_db',
     server_address: '::1',
     server_port: 5432,
   };
@@ -452,7 +452,7 @@ describe('migrateEmployeeSensitiveData', () => {
   it('refuses a server port mismatch before scanning employees', async () => {
     const runner = createQueryRunnerMock([employee({ pan: 'test-value' })], {
       identity: {
-        database_name: 'Account_db',
+        database_name: 'S_Account_db',
         server_address: '::1',
         server_port: 5433,
       },
@@ -584,20 +584,20 @@ describe('migration CLI preflight', () => {
     ],
     [
       'configured port mismatch',
-      { DB_NAME: 'Account_db', DB_PORT: '5433', DB_HOST: '::1' },
+      { DB_NAME: 'S_Account_db', DB_PORT: '5433', DB_HOST: '::1' },
       [],
       'Migration requires PostgreSQL port 5432',
     ],
     [
       'non-loopback host',
-      { DB_NAME: 'Account_db', DB_PORT: '5432', DB_HOST: 'db.example.test' },
+      { DB_NAME: 'S_Account_db', DB_PORT: '5432', DB_HOST: 'db.example.test' },
       [],
       'Migration requires a loopback database host',
     ],
     [
       'missing database password',
       {
-        DB_NAME: 'Account_db',
+        DB_NAME: 'S_Account_db',
         DB_PORT: '5432',
         DB_HOST: '::1',
         DB_PASSWORD: '',
@@ -607,7 +607,7 @@ describe('migration CLI preflight', () => {
     ],
     [
       'apply without backup confirmation',
-      { DB_NAME: 'Account_db', DB_PORT: '5432', DB_HOST: '::1' },
+      { DB_NAME: 'S_Account_db', DB_PORT: '5432', DB_HOST: '::1' },
       ['--apply'],
       '--apply requires --confirm-backup',
     ],

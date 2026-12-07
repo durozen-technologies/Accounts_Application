@@ -40,6 +40,14 @@ interface Notification {
   created_at: string;
 }
 
+interface NotificationResponse {
+  data?: Notification[];
+  unread_count?: number;
+  pagination?: {
+    totalPages?: number;
+  };
+}
+
 interface NotificationDropdownProps {
   onClose: () => void;
   onUpdated: () => void;
@@ -54,13 +62,20 @@ interface NotificationStyle {
   textColor: string;
 }
 
-function getNotificationData<
-  T = { data?: Notification[]; unread_count?: number; total_pages?: number },
->(response: { data?: { data?: T } | T }): T | undefined {
+function getNotificationData<T = NotificationResponse>(
+  response: { data?: { data?: T } | T },
+): T | undefined {
   const outer = response.data;
-  if (outer && typeof outer === 'object' && 'data' in outer && outer.data !== undefined) {
+
+  if (
+    outer &&
+    typeof outer === 'object' &&
+    'data' in outer &&
+    outer.data !== undefined
+  ) {
     return outer.data;
   }
+
   return outer as T | undefined;
 }
 
@@ -92,6 +107,22 @@ function getNotificationStyle(type: string): NotificationStyle {
   }
 
   switch (notificationType) {
+    case 'CUSTOMER_CREATED':
+      return {
+        icon: CheckCircle,
+        iconColor: '#2563EB',
+        backgroundColor: '#DBEAFE',
+        textColor: '#1E40AF',
+      };
+
+    case 'VENDOR_CREATED':
+      return {
+        icon: CheckCircle,
+        iconColor: '#EA580C',
+        backgroundColor: '#FFEDD5',
+        textColor: '#9A3412',
+      };
+
     case 'INFO':
       return {
         icon: Info,
@@ -152,6 +183,7 @@ function getNotificationStyle(type: string): NotificationStyle {
 
 function getNotificationTitle(type: string) {
   const notificationType = (type || 'INFO').toUpperCase();
+
   const titles: Record<string, string> = {
     REVERSAL_PERMISSION_ENABLED: 'Reversal Permission Enabled',
     REVERSAL_PERMISSION_DISABLED: 'Reversal Permission Disabled',
@@ -175,7 +207,10 @@ function getNotificationTitle(type: string) {
     titles[notificationType] ??
     notificationType
       .split('_')
-      .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
+      .map(
+        (word) =>
+          word.charAt(0) + word.slice(1).toLowerCase(),
+      )
       .join(' ')
   );
 }
@@ -186,6 +221,24 @@ function getNotificationModule(module: string | null) {
       return 'Employees';
     case 'payroll':
       return 'Monthly Payroll';
+    case 'customers':
+      return 'Customers';
+    case 'vendors':
+      return 'Vendors';
+    case 'vendor-bills':
+      return 'Vendor Bills';
+    case 'vendor-debit-notes':
+      return 'Vendor Debit Notes';
+    case 'payables':
+      return 'Payables';
+    case 'receivables':
+      return 'Receivables';
+    case 'invoices':
+      return 'Invoices';
+    case 'expenses':
+      return 'Expenses';
+    case 'accounting':
+      return 'Accounting';
     default:
       return null;
   }
@@ -220,63 +273,75 @@ export default function NotificationDropdown({
   const [unreadCount, setUnreadCount] = useState(0);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
+
   const latestNotificationRef = useRef<Notification | null>(null);
   const hasLoadedFirstPageRef = useRef(false);
   const notificationRequestRef = useRef(0);
 
-  const loadNotifications = useCallback(async (requestedPage: number) => {
-    const requestId = ++notificationRequestRef.current;
+  const loadNotifications = useCallback(
+    async (requestedPage: number) => {
+      const requestId = ++notificationRequestRef.current;
 
-    try {
-      setLoading(true);
-      setError('');
+      try {
+        setLoading(true);
+        setError('');
 
-      const response = await api.get(
-        `/notifications?page=${requestedPage}&limit=${PAGE_SIZE}`,
-      );
+        const response = await api.get(
+          `/notifications?page=${requestedPage}&limit=${PAGE_SIZE}`,
+        );
 
-      const result = getNotificationData(response);
-      const pageNotifications = Array.isArray(result?.data)
-        ? result.data
-        : [];
-      const pageCount = Math.max(
-        1,
-        Number(result?.pagination?.totalPages) || 1,
-      );
+        const result = getNotificationData<NotificationResponse>(response);
 
-      if (requestId !== notificationRequestRef.current) {
-        return;
+        const pageNotifications = Array.isArray(result?.data)
+          ? result.data
+          : [];
+
+        const pageCount = Math.max(
+          1,
+          Number(result?.pagination?.totalPages) || 1,
+        );
+
+        if (requestId !== notificationRequestRef.current) {
+          return;
+        }
+
+        setTotalPages(pageCount);
+
+        if (requestedPage > pageCount) {
+          setPage(pageCount);
+          return;
+        }
+
+        setPage(requestedPage);
+        setNotifications(pageNotifications);
+
+        if (requestedPage === 1) {
+          latestNotificationRef.current = pageNotifications[0] ?? null;
+          hasLoadedFirstPageRef.current = true;
+        }
+      } catch (err) {
+        if (requestId === notificationRequestRef.current) {
+          console.error('Failed to load notifications:', err);
+          setError('Unable to load notifications.');
+        }
+      } finally {
+        if (requestId === notificationRequestRef.current) {
+          setLoading(false);
+        }
       }
-
-      setTotalPages(pageCount);
-      if (requestedPage > pageCount) {
-        setPage(pageCount);
-        return;
-      }
-
-      setPage(requestedPage);
-      setNotifications(pageNotifications);
-      if (requestedPage === 1) {
-        latestNotificationRef.current = pageNotifications[0] ?? null;
-        hasLoadedFirstPageRef.current = true;
-      }
-    } catch (err) {
-      if (requestId === notificationRequestRef.current) {
-        console.error('Failed to load notifications:', err);
-        setError('Unable to load notifications.');
-      }
-    } finally {
-      if (requestId === notificationRequestRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
+
     void Promise.resolve().then(() => {
-      if (active) void loadNotifications(page);
+      if (active) {
+        void loadNotifications(page);
+      }
     });
+
     return () => {
       active = false;
     };
@@ -285,8 +350,11 @@ export default function NotificationDropdown({
   const loadUnreadCount = useCallback(async () => {
     try {
       const response = await api.get('/notifications/unread-count');
-      const result = getNotificationData(response);
-      setUnreadCount(Math.max(0, Number(result?.unread_count) || 0));
+      const result = getNotificationData<NotificationResponse>(response);
+
+      setUnreadCount(
+        Math.max(0, Number(result?.unread_count) || 0),
+      );
     } catch (err) {
       console.error('Failed to load unread notification count:', err);
     }
@@ -294,8 +362,11 @@ export default function NotificationDropdown({
 
   useEffect(() => {
     let active = true;
+
     void Promise.resolve().then(() => {
-      if (active) void loadUnreadCount();
+      if (active) {
+        void loadUnreadCount();
+      }
     });
 
     const interval = window.setInterval(async () => {
@@ -303,10 +374,13 @@ export default function NotificationDropdown({
         const response = await api.get(
           `/notifications?page=1&limit=${PAGE_SIZE}`,
         );
-        const result = getNotificationData(response);
+
+        const result = getNotificationData<NotificationResponse>(response);
+
         const latest = Array.isArray(result?.data)
           ? result.data[0] ?? null
           : null;
+
         const previousLatest = latestNotificationRef.current;
 
         if (
@@ -318,6 +392,7 @@ export default function NotificationDropdown({
               new Date(previousLatest.created_at).getTime())
         ) {
           setPage(1);
+
           if (page === 1) {
             void loadNotifications(1);
           }
@@ -344,7 +419,10 @@ export default function NotificationDropdown({
       setNotifications((previous) =>
         previous.map((notification) =>
           notification.id === id
-            ? { ...notification, read_at: new Date().toISOString() }
+            ? {
+                ...notification,
+                read_at: new Date().toISOString(),
+              }
             : notification,
         ),
       );
@@ -368,7 +446,8 @@ export default function NotificationDropdown({
       setNotifications((previous) =>
         previous.map((notification) => ({
           ...notification,
-          read_at: notification.read_at || new Date().toISOString(),
+          read_at:
+            notification.read_at || new Date().toISOString(),
         })),
       );
 
@@ -513,9 +592,11 @@ export default function NotificationDropdown({
                             getNotificationTitle(notification.type)}
                         </span>
                       </p>
+
                       <p className="break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
                         {notification.message}
                       </p>
+
                       {getNotificationModule(notification.module) && (
                         <p className="mt-1 text-[10px] text-[#758195]">
                           {getNotificationModule(notification.module)}
@@ -555,7 +636,9 @@ export default function NotificationDropdown({
                         title="Delete notification"
                         aria-label="Delete notification"
                         disabled={processingId === notification.id}
-                        onClick={() => deleteNotification(notification.id)}
+                        onClick={() =>
+                          deleteNotification(notification.id)
+                        }
                         className="flex h-9 w-9 items-center justify-center rounded-md text-[#8993a5] hover:bg-red-50 hover:text-red-500 disabled:opacity-50"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -574,21 +657,28 @@ export default function NotificationDropdown({
         <div className="flex shrink-0 items-center justify-between gap-1 border-t border-[#edf0f5] px-3 py-2 sm:px-4">
           <button
             type="button"
-            onClick={() => setPage((current) => Math.max(1, current - 1))}
+            onClick={() =>
+              setPage((current) => Math.max(1, current - 1))
+            }
             disabled={loading || page <= 1}
             className="min-h-10 min-w-20 rounded-md px-2 text-[10px] font-semibold text-[#526078] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-40"
           >
             Previous
           </button>
 
-          <p className="min-w-[72px] text-center text-[10px] text-[#8993a5]" aria-live="polite">
+          <p
+            className="min-w-[72px] text-center text-[10px] text-[#8993a5]"
+            aria-live="polite"
+          >
             Page {page} of {totalPages}
           </p>
 
           <button
             type="button"
             onClick={() =>
-              setPage((current) => Math.min(totalPages, current + 1))
+              setPage((current) =>
+                Math.min(totalPages, current + 1),
+              )
             }
             disabled={loading || page >= totalPages}
             className="min-h-10 min-w-20 rounded-md px-2 text-[10px] font-semibold text-[#526078] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-40"

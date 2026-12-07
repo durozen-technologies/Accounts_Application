@@ -73,10 +73,146 @@ const getNewValue = (record: AuditRecord, key: string): string | null => {
     return null;
   }
 
-  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+  return typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
     ? String(value)
     : null;
 };
+
+// ==========================================
+// AUDIT VALUE FORMATTERS
+// ==========================================
+
+const entityCodeFields: Record<string, string[]> = {
+  VENDOR: ['vendor_code'],
+  CUSTOMER: ['customer_code'],
+  EMPLOYEE: ['employee_code'],
+  INVOICE: ['invoice_number', 'invoice_no'],
+  SALES_INVOICE: ['invoice_number', 'invoice_no'],
+  RECEIPT: ['receipt_number', 'receipt_no'],
+  CUSTOMER_RECEIPT: ['receipt_number', 'receipt_no'],
+  VENDOR_PAYMENT: ['payment_number', 'payment_no'],
+  EXPENSE: ['expense_number', 'expense_code'],
+  EXPENSE_PAYMENT: ['payment_number', 'payment_no'],
+  PAYROLL: ['payroll_number', 'payroll_code'],
+  PAYROLL_RUN: ['payroll_number', 'run_number'],
+  PAYROLL_ITEM: ['item_code'],
+  MONTHLY_PAYROLL: ['payroll_number', 'run_number'],
+  SALARY_PAYMENT: ['payment_number', 'payment_no'],
+  JOURNAL_ENTRY: ['journal_number', 'entry_number'],
+  ACCOUNT: ['account_code', 'code'],
+  CHART_OF_ACCOUNT: ['account_code', 'code'],
+  CREDIT_NOTE: ['credit_note_number', 'credit_note_no'],
+  PAYABLE: ['payable_number', 'bill_number'],
+  GST_TAX_RATE: ['tax_name'],
+};
+
+const entityCodeLabels: Record<string, string> = {
+  vendor_code: 'Vendor Code',
+  customer_code: 'Customer Code',
+  employee_code: 'Employee Code',
+  invoice_number: 'Invoice Number',
+  invoice_no: 'Invoice Number',
+  receipt_number: 'Receipt Number',
+  receipt_no: 'Receipt Number',
+  payment_number: 'Payment Number',
+  payment_no: 'Payment Number',
+  expense_number: 'Expense Number',
+  expense_code: 'Expense Code',
+  payroll_number: 'Payroll Number',
+  payroll_code: 'Payroll Code',
+  run_number: 'Run Number',
+  item_code: 'Item Code',
+  journal_number: 'Journal Number',
+  entry_number: 'Entry Number',
+  account_code: 'Account Code',
+  code: 'Code',
+  credit_note_number: 'Credit Note Number',
+  credit_note_no: 'Credit Note Number',
+  payable_number: 'Payable Number',
+  bill_number: 'Bill Number',
+  tax_name: 'Tax Name',
+};
+
+function formatAuditLabel(key: string): string {
+  const labels: Record<string, string> = {
+    id: 'ID',
+    vendor_code: 'Vendor Code',
+    customer_code: 'Customer Code',
+    employee_code: 'Employee Code',
+    invoice_number: 'Invoice Number',
+    invoice_no: 'Invoice Number',
+    receipt_number: 'Receipt Number',
+    receipt_no: 'Receipt Number',
+    payment_number: 'Payment Number',
+    payment_no: 'Payment Number',
+    gstin: 'GSTIN',
+    pan: 'PAN',
+    ifsc: 'IFSC Code',
+    bank_verification_status: 'Bank Verification Status',
+    opening_balance: 'Opening Balance',
+    created_at: 'Created At',
+    updated_at: 'Updated At',
+    tax_name: 'Tax Name',
+tax_type: 'Tax Type',
+rate: 'Tax Rate',
+hsn_sac: 'HSN / SAC',
+effective_from: 'Effective From',
+effective_to: 'Effective To',
+is_active: 'Active Status',
+  };
+
+  if (labels[key]) return labels[key];
+
+  return key
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function formatAuditValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') {
+    return '—';
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? 'Yes' : 'No';
+  }
+
+  if (typeof value === 'object') {
+    return JSON.stringify(value);
+  }
+
+  return String(value);
+}
+
+function getEntityCode(
+  record: AuditRecord,
+): { label: string; value: string } | null {
+  const fields = entityCodeFields[record.entity_type];
+
+  if (!fields) return null;
+
+  for (const field of fields) {
+    const newValue = record.new_values?.[field];
+    const oldValue = record.old_values?.[field];
+
+    const value = newValue ?? oldValue;
+
+    if (
+      value !== null &&
+      value !== undefined &&
+      value !== ''
+    ) {
+      return {
+        label: entityCodeLabels[field] || formatAuditLabel(field),
+        value: String(value),
+      };
+    }
+  }
+
+  return null;
+}
 
 interface UserOption {
   id: string;
@@ -114,6 +250,7 @@ type AuditModule =
   | 'journals'
   | 'chart_of_accounts'
   | 'general_ledger'
+  | 'gst'
   | 'all';
 
 type AccountingAuditTab =
@@ -180,20 +317,19 @@ const moduleEntityTypes: Record<AuditModule, string[]> = {
     'REVERSAL_PERMISSION',
     'GENERAL_LEDGER',
   ],
-
   journals: [
     'JOURNAL_ENTRY',
     'REVERSAL_PERMISSION',
   ],
-
   chart_of_accounts: [
     'CHART_OF_ACCOUNT',
   ],
-
   general_ledger: [
     'GENERAL_LEDGER',
   ],
-
+  gst: [
+  'GST_TAX_RATE',
+],
   all: [],
 };
 
@@ -209,6 +345,7 @@ const moduleLabels: Record<AuditModule, string> = {
   journals: 'Journal Entries',
   chart_of_accounts: 'Chart of Accounts',
   general_ledger: 'General Ledger',
+  gst: 'GST Management',
   all: 'All System Activities',
 };
 
@@ -343,6 +480,13 @@ const actionGroups = [
       'EXPORT_REPORT',
     ],
   },
+  {
+  label: 'GST Tax Rate Management',
+  actions: [
+    'CREATE_TAX_RATE',
+    'UPDATE_TAX_RATE',
+  ],
+},
 ];
 
 const moduleActions: Record<AuditModule, string[]> = {
@@ -359,7 +503,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'POST_RECEIPT',
     'CANCEL_RECEIPT',
   ],
-
   vendors: [
     'CREATE_VENDOR',
     'UPDATE_VENDOR',
@@ -369,7 +512,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'APPLY_VENDOR_ADVANCE',
     'REVERSE_VENDOR_PAYMENT',
   ],
-
   expenses: [
     'CREATE_EXPENSE',
     'UPDATE_EXPENSE',
@@ -379,7 +521,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'CREATE_EXPENSE_PAYMENT',
     'REVERSE_EXPENSE_PAYMENT',
   ],
-
   invoices: [
     'CREATE',
     'UPDATE',
@@ -394,7 +535,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'INVOICE_PAYMENT_RECORDED',
     'CREDIT_NOTE_ISSUED',
   ],
-
   employees: [
     'CREATE_EMPLOYEE',
     'UPDATE_EMPLOYEE',
@@ -403,7 +543,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'UPDATE_EMPLOYEE_COMPENSATION',
     'UPDATE_EMPLOYEE_SENSITIVE_INFO',
   ],
-
   payroll: [
     'CREATE_PAYROLL_RUN',
     'CALCULATE_PAYROLL',
@@ -412,12 +551,10 @@ const moduleActions: Record<AuditModule, string[]> = {
     'POST_PAYROLL',
     'RECORD_SALARY_PAYMENT',
   ],
-
   reports: [
     'GENERATE_REPORT',
     'EXPORT_REPORT',
   ],
-
   journals: [
     'POST',
     'REVERSE',
@@ -425,7 +562,6 @@ const moduleActions: Record<AuditModule, string[]> = {
     'REVERSAL_PERMISSION_GRANTED',
     'REVERSAL_PERMISSION_REVOKED',
   ],
-
   accounting: [
     'CREATE',
     'POST',
@@ -435,15 +571,16 @@ const moduleActions: Record<AuditModule, string[]> = {
     'REVERSAL_PERMISSION_REVOKED',
     'VIEW',
   ],
-
   chart_of_accounts: [
     'CREATE',
   ],
-
   general_ledger: [
     'VIEW',
   ],
-
+  gst: [
+  'CREATE_TAX_RATE',
+  'UPDATE_TAX_RATE',
+],
   all: [],
 };
 
@@ -472,6 +609,7 @@ const entityTypes = [
   'JOURNAL_ENTRY',
   'CHART_OF_ACCOUNT',
   'GENERAL_LEDGER',
+  'GST_TAX_RATE',
 ];
 
 const validModules: AuditModule[] = [
@@ -486,6 +624,7 @@ const validModules: AuditModule[] = [
   'journals',
   'chart_of_accounts',
   'general_ledger',
+    'gst',
   'all',
 ];
 
@@ -1434,55 +1573,56 @@ function AuditPageContent({
                         : null;
 
                       return (
-                      <tr key={record.id} className="transition hover:bg-[#fafbfd]">
-                        <td className="whitespace-nowrap px-4 py-3 text-[10px] font-medium text-[#526078]">
-                          {formatAuditDate(record.created_at)}
-                        </td>
+                        <tr key={record.id} className="transition hover:bg-[#fafbfd]">
+                          <td className="whitespace-nowrap px-4 py-3 text-[10px] font-medium text-[#526078]">
+                            {formatAuditDate(record.created_at)}
+                          </td>
 
-                        <td className="px-4 py-3">
-                          <p className="text-xs font-semibold text-[#17223a]">
-                            {record.user?.name || 'Unknown User'}
-                          </p>
-
-                          <p className="mt-0.5 text-[10px] text-[#8993a5]">
-                            {failedLoginEmail || record.user?.email || 'No user account'}
-                          </p>
-                          {failedLoginReason && (
-                            <p className="mt-1 text-[9px] font-semibold text-red-600">
-                              {failedLoginReason}
+                          <td className="px-4 py-3">
+                            <p className="text-xs font-semibold text-[#17223a]">
+                              {record.user?.name || 'Unknown User'}
                             </p>
-                          )}
-                        </td>
 
-                        <td className="px-4 py-3">
-                          <span
-                            className={`inline-flex rounded-md border px-2 py-1 text-[9px] font-bold ${getActionStyle(record.action)}`}
-                          >
-                            {record.action}
-                          </span>
-                        </td>
+                            <p className="mt-0.5 text-[10px] text-[#8993a5]">
+                              {failedLoginEmail || record.user?.email || 'No user account'}
+                            </p>
 
-                        <td className="px-4 py-3">
-                          <p className="text-xs font-semibold text-[#526078]">
-                            {record.entity_type}
-                          </p>
+                            {failedLoginReason && (
+                              <p className="mt-1 text-[9px] font-semibold text-red-600">
+                                {failedLoginReason}
+                              </p>
+                            )}
+                          </td>
 
-                          <p className="mt-0.5 max-w-[150px] truncate text-[9px] text-[#8993a5]">
-                            {record.entity_id || '—'}
-                          </p>
-                        </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-flex rounded-md border px-2 py-1 text-[9px] font-bold ${getActionStyle(record.action)}`}
+                            >
+                              {record.action}
+                            </span>
+                          </td>
 
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            onClick={() => setSelectedRecord(record)}
-                            title="View audit details"
-                            className="inline-flex items-center gap-1 rounded-md border border-[#dfe5ed] px-2.5 py-1.5 text-[10px] font-semibold text-[#2769d7] hover:bg-blue-50"
-                          >
-                            <Eye className="h-3 w-3" />
-                            View
-                          </button>
-                        </td>
-                      </tr>
+                          <td className="px-4 py-3">
+                            <p className="text-xs font-semibold text-[#526078]">
+                              {record.entity_type}
+                            </p>
+
+                            <p className="mt-0.5 max-w-[150px] truncate text-[9px] text-[#8993a5]">
+                              {record.entity_id || '—'}
+                            </p>
+                          </td>
+
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              onClick={() => setSelectedRecord(record)}
+                              title="View audit details"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#dfe5ed] px-2.5 py-1.5 text-[10px] font-semibold text-[#2769d7] hover:bg-blue-50"
+                            >
+                              <Eye className="h-3 w-3" />
+                              View
+                            </button>
+                          </td>
+                        </tr>
                       );
                     })
                   )}
@@ -1540,6 +1680,8 @@ function AuditPageContent({
             className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl bg-white shadow-2xl"
             onClick={(event) => event.stopPropagation()}
           >
+            {/* MODAL HEADER */}
+
             <div className="sticky top-0 flex items-center justify-between border-b border-[#edf0f4] bg-white px-5 py-4">
               <div>
                 <h3
@@ -1549,9 +1691,25 @@ function AuditPageContent({
                   Audit Record Details
                 </h3>
 
-                <p className="mt-1 text-[10px] text-[#8993a5]">
-                  Complete event information
-                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  <p className="text-[10px] text-[#8993a5]">
+                    Complete event information
+                  </p>
+
+                  <span className="text-[10px] text-[#c0c7d2]">|</span>
+
+                  {/* <p className="text-[10px] font-semibold text-[#526078]">
+                    User: {selectedRecord.user?.name || 'Unknown User'}
+                  </p> */}
+
+                  {selectedRecord.user?.role && (
+                    <span className="rounded-md bg-[#edf6f4] px-2 py-0.5 text-[9px] font-bold text-[#173e48]">
+                      {selectedRecord.user.role === 'CEO'
+                        ? 'CEO Administrator'
+                        : getRoleLabel(selectedRecord.user.role)}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <button
@@ -1566,28 +1724,46 @@ function AuditPageContent({
             <div className="space-y-4 p-5">
               {selectedRecord.action === 'LOGIN_FAILED' && (
                 <section className="rounded-lg border border-red-100 bg-red-50 p-4">
-                  <h4 className="text-xs font-bold text-red-800">Failed Login Details</h4>
+                  <h4 className="text-xs font-bold text-red-800">
+                    Failed Login Details
+                  </h4>
+
                   <dl className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
-                      <dt className="text-[9px] font-bold uppercase text-red-600">Attempted Email</dt>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">
+                        Attempted Email
+                      </dt>
+
                       <dd className="mt-1 text-xs font-semibold text-red-900">
                         {getNewValue(selectedRecord, 'email') || 'Not recorded'}
                       </dd>
                     </div>
+
                     <div>
-                      <dt className="text-[9px] font-bold uppercase text-red-600">Failure Reason</dt>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">
+                        Failure Reason
+                      </dt>
+
                       <dd className="mt-1 text-xs font-semibold text-red-900">
                         {getNewValue(selectedRecord, 'reason') || 'Not recorded'}
                       </dd>
                     </div>
+
                     <div>
-                      <dt className="text-[9px] font-bold uppercase text-red-600">IP Address</dt>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">
+                        IP Address
+                      </dt>
+
                       <dd className="mt-1 text-xs font-semibold text-red-900">
                         {selectedRecord.ip_address || 'Not recorded'}
                       </dd>
                     </div>
+
                     <div>
-                      <dt className="text-[9px] font-bold uppercase text-red-600">Date & Time</dt>
+                      <dt className="text-[9px] font-bold uppercase text-red-600">
+                        Date & Time
+                      </dt>
+
                       <dd className="mt-1 text-xs font-semibold text-red-900">
                         {formatDate(selectedRecord.created_at)}
                       </dd>
@@ -1595,6 +1771,8 @@ function AuditPageContent({
                   </dl>
                 </section>
               )}
+
+              {/* ACTION, ENTITY TYPE AND USER */}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="rounded-lg bg-[#f8fafc] p-3">
@@ -1615,9 +1793,27 @@ function AuditPageContent({
                   <p className="mt-1 text-xs font-bold text-[#17223a]">
                     {selectedRecord.entity_type}
                   </p>
+
+                  {(() => {
+                    const entityCode = getEntityCode(selectedRecord);
+
+                    if (!entityCode) return null;
+
+                    return (
+                      <div className="mt-2 border-t border-[#e8edf3] pt-2">
+                        <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                          {entityCode.label}
+                        </p>
+
+                        <p className="mt-1 break-all text-xs font-bold text-[#173e48]">
+                          {entityCode.value}
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
 
-                <div className="rounded-lg bg-[#f8fafc] p-3">
+                {/* <div className="rounded-lg bg-[#f8fafc] p-3">
                   <p className="text-[9px] font-bold uppercase text-[#8993a5]">
                     User
                   </p>
@@ -1629,54 +1825,92 @@ function AuditPageContent({
                   <p className="text-[10px] text-[#758195]">
                     {selectedRecord.user?.email || '—'}
                   </p>
-                </div>
+                </div> */}
               </div>
 
-              <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                  Record ID
-                </p>
+              {/* DATE & TIME, RECORD ID AND ENTITY ID - SAME ROW */}
 
-                <p className="break-all rounded-lg border border-[#edf0f4] p-3 font-mono text-[10px] text-[#526078]">
-                  {selectedRecord.id}
-                </p>
-              </div>
-
-              <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                  Entity ID
-                </p>
-
-                <p className="break-all rounded-lg border border-[#edf0f4] p-3 font-mono text-[10px] text-[#526078]">
-                  {selectedRecord.entity_id || '—'}
-                </p>
-              </div>
-
-              <div>
-                <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                  Date & Time
-                </p>
-
-                <p className="rounded-lg border border-[#edf0f4] p-3 text-xs text-[#526078]">
-                  {formatAuditDate(selectedRecord.created_at)}
-                </p>
-              </div>
-
-              {(['old_values', 'new_values'] as const).map((key) => (
-                <div key={key}>
-                  <p className="mb-1 text-[10px] font-bold uppercase text-[#8993a5]">
-                    {key === 'old_values'
-                      ? 'Previous Values'
-                      : 'New Values'}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="min-w-0 rounded-lg border border-[#edf0f4] p-3">
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    Date & Time
                   </p>
 
-                  <pre className="max-h-64 overflow-auto rounded-lg border border-[#edf0f4] bg-[#f8fafc] p-3 text-[10px] leading-5 text-[#526078]">
-                    {selectedRecord[key]
-                      ? JSON.stringify(selectedRecord[key], null, 2)
-                      : 'No data recorded'}
-                  </pre>
+                  <p className="mt-1 break-words text-xs text-[#526078]">
+                    {formatAuditDate(selectedRecord.created_at)}
+                  </p>
                 </div>
-              ))}
+
+                <div className="min-w-0 rounded-lg border border-[#edf0f4] p-3">
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    Record ID
+                  </p>
+
+                  <p className="mt-1 break-all font-mono text-[10px] text-[#526078]">
+                    {selectedRecord.id}
+                  </p>
+                </div>
+
+                <div className="min-w-0 rounded-lg border border-[#edf0f4] p-3">
+                  <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                    Entity ID
+                  </p>
+
+                  <p className="mt-1 break-all font-mono text-[10px] text-[#526078]">
+                    {selectedRecord.entity_id || '—'}
+                  </p>
+                </div>
+              </div>
+
+              {/* PREVIOUS VALUES AND NEW VALUES */}
+
+              {(['old_values', 'new_values'] as const).map((key) => {
+                const values = selectedRecord[key];
+
+                // Hide the id field from the values display.
+                const displayEntries = Object.entries(values || {}).filter(
+                  ([field]) => field.toLowerCase() !== 'id',
+                );
+
+                return (
+                  <div key={key}>
+                    <p className="mb-2 text-[10px] font-bold uppercase text-[#8993a5]">
+                      {key === 'old_values'
+                        ? 'Previous Values'
+                        : 'New Values'}
+                    </p>
+
+                    {displayEntries.length === 0 ? (
+                      <div className="rounded-lg border border-[#edf0f4] bg-[#f8fafc] p-3 text-xs text-[#8993a5]">
+                        No data recorded
+                      </div>
+                    ) : (
+                      <div className="overflow-hidden rounded-lg border border-[#edf0f4]">
+                        <div className="grid grid-cols-1 divide-y divide-[#edf0f4] sm:grid-cols-2 sm:divide-y-0">
+                          {displayEntries.map(([field, value], index) => (
+                            <div
+                              key={field}
+                              className={`min-w-0 p-3 ${
+                                index % 2 === 0
+                                  ? 'bg-white'
+                                  : 'bg-[#f8fafc]'
+                              }`}
+                            >
+                              <p className="text-[9px] font-bold uppercase tracking-wide text-[#8993a5]">
+                                {formatAuditLabel(field)}
+                              </p>
+
+                              <p className="mt-1 break-all text-xs font-semibold text-[#17223a]">
+                                {formatAuditValue(value)}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
 
               {/* IP address is hidden for UPDATE and VIEW actions */}
               {/* {!['UPDATE', 'VIEW'].includes(selectedRecord.action) && (

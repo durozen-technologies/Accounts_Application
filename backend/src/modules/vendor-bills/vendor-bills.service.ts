@@ -13,6 +13,7 @@ import { DataSource, EntityManager, Repository } from 'typeorm';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 import { Vendor } from '../vendors/entities/vendor.entity';
 import { CreateVendorBillDto } from './dto/create-vendor-bill.dto';
@@ -46,6 +47,7 @@ export class VendorBillsService {
     private readonly dataSource: DataSource,
     private readonly companyService: CompanyService,
     private readonly auditService: AuditService,
+    private readonly notificationsService: NotificationsService,
 
     private readonly accountingService?: AccountingService,
 
@@ -63,11 +65,14 @@ export class VendorBillsService {
     hsnSac?: string,
   ): Promise<number | null> {
     if (!this.taxRateRepository) return null;
+
     const when = new Date(date);
+
     const rates = await this.taxRateRepository.find({
       where: { tax_type: type, is_active: true },
       order: { effective_from: 'DESC' },
     });
+
     return (
       rates.find(
         (rate) =>
@@ -331,6 +336,7 @@ export class VendorBillsService {
         );
 
         let rawTaxRate = item.tax_rate;
+
         if (rawTaxRate === undefined || rawTaxRate === null) {
           const fallbackRate = intraState
             ? ((await this.effectiveRate(
@@ -343,9 +349,15 @@ export class VendorBillsService {
                 billDate,
                 item.hsn_sac,
               )) || 0)
-            : await this.effectiveRate(TaxType.IGST, billDate, item.hsn_sac);
+            : await this.effectiveRate(
+                TaxType.IGST,
+                billDate,
+                item.hsn_sac,
+              );
+
           rawTaxRate = fallbackRate ?? 0;
         }
+
         const taxRate = this.round(Number(rawTaxRate) || 0);
         const tax = this.round((taxable * taxRate) / 100);
 
@@ -353,36 +365,36 @@ export class VendorBillsService {
         let itemSgst = 0;
         let itemIgst = 0;
 
-      if (intraState) {
-        itemCgst = this.round(tax / 2);
-        itemSgst = this.round(tax - itemCgst);
+        if (intraState) {
+          itemCgst = this.round(tax / 2);
+          itemSgst = this.round(tax - itemCgst);
 
-        cgst = this.round(cgst + itemCgst);
-        sgst = this.round(sgst + itemSgst);
-      } else {
-        itemIgst = tax;
-        igst = this.round(igst + itemIgst);
-      }
+          cgst = this.round(cgst + itemCgst);
+          sgst = this.round(sgst + itemSgst);
+        } else {
+          itemIgst = tax;
+          igst = this.round(igst + itemIgst);
+        }
 
-      subtotal = this.round(subtotal + taxable);
+        subtotal = this.round(subtotal + taxable);
 
-      return this.itemRepository.create({
-        account_id: item.account_id,
-        description: item.description,
-        hsn_sac: item.hsn_sac,
-        quantity: Number(item.quantity) || 1,
-        unit_price: this.round(
-          Number(item.unit_price) || taxable,
-        ),
-        taxable_value: taxable,
-        tax_rate: taxRate,
-        cgst_amount: itemCgst,
-        sgst_amount: itemSgst,
-        igst_amount: itemIgst,
-        total_amount: this.round(taxable + tax),
-        eligible_itc: item.eligible_itc !== false,
-      });
-    }),
+        return this.itemRepository.create({
+          account_id: item.account_id,
+          description: item.description,
+          hsn_sac: item.hsn_sac,
+          quantity: Number(item.quantity) || 1,
+          unit_price: this.round(
+            Number(item.unit_price) || taxable,
+          ),
+          taxable_value: taxable,
+          tax_rate: taxRate,
+          cgst_amount: itemCgst,
+          sgst_amount: itemSgst,
+          igst_amount: itemIgst,
+          total_amount: this.round(taxable + tax),
+          eligible_itc: item.eligible_itc !== false,
+        });
+      }),
     );
 
     const totalAmount = this.round(
@@ -413,7 +425,9 @@ export class VendorBillsService {
     const saved = await this.dataSource.transaction(async (manager) => {
       await manager.query(
         `SELECT pg_advisory_xact_lock(hashtext($1))`,
-        [`accounts_software_vendor_supplier_invoice:${dto.vendor_id}:${supplierNumber}`],
+        [
+          `accounts_software_vendor_supplier_invoice:${dto.vendor_id}:${supplierNumber}`,
+        ],
       );
 
       const duplicateInTransaction = await manager
@@ -435,6 +449,7 @@ export class VendorBillsService {
         dto.status === 'POSTED'
           ? null
           : await generateDraftNumber(manager);
+
       bill.bill_number = await this.generateBillNumber(
         manager,
         fy.id,
@@ -684,6 +699,7 @@ export class VendorBillsService {
       }
 
       const fy = await this.activeFinancialYear();
+
       this.validateActiveFinancialYearDate(billDate, 'Bill date', fy);
       this.validateActiveFinancialYearDate(dueDate, 'Due date', fy);
 
@@ -721,6 +737,7 @@ export class VendorBillsService {
           );
 
           let rawTaxRate = item.tax_rate;
+
           if (rawTaxRate === undefined || rawTaxRate === null) {
             const fallbackRate = intraState
               ? ((await this.effectiveRate(
@@ -733,11 +750,16 @@ export class VendorBillsService {
                   billDate,
                   item.hsn_sac,
                 )) || 0)
-              : await this.effectiveRate(TaxType.IGST, billDate, item.hsn_sac);
+              : await this.effectiveRate(
+                  TaxType.IGST,
+                  billDate,
+                  item.hsn_sac,
+                );
+
             rawTaxRate = fallbackRate ?? 0;
           }
-          const taxRate = this.round(Number(rawTaxRate) || 0);
 
+          const taxRate = this.round(Number(rawTaxRate) || 0);
           const tax = this.round((taxable * taxRate) / 100);
 
           let itemCgst = 0;
@@ -1051,13 +1073,22 @@ export class VendorBillsService {
       };
     });
 
-    await this.auditService.log({
+    const auditLog = await this.auditService.log({
       user_id: userId,
       action: 'POST_VENDOR_BILL',
       entity_type: 'VENDOR_BILL',
       entity_id: id,
       old_values: outcome.oldValues,
       new_values: this.createAuditSnapshot(outcome.postedBill),
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Vendor Bill Posted',
+      message: `Vendor bill ${outcome.postedBill.bill_number} for ${outcome.postedBill.vendor?.name || 'a vendor'} has been posted successfully.`,
+      type: 'VENDOR_BILL_POSTED',
+      module: 'vendor-bills',
+      related_record_id: outcome.postedBill.id,
+      event_key: `audit:${auditLog.id}:notification`,
     });
 
     return outcome.postedBill;

@@ -15,6 +15,7 @@ import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { AuditService } from '../audit/audit.service';
 import { ReceivablesService } from '../receivables/receivables.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { TaxRate } from '../gst/entities/tax-rate.entity';
 import { TaxType } from '../../shared/enums/tax-type.enum';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
@@ -49,23 +50,44 @@ export class InvoicesService {
     private readonly dataSource: DataSource,
     @InjectRepository(TaxRate)
     private readonly taxRateRepository: Repository<TaxRate>,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
-  private async effectiveRate(type: TaxType, date: string | Date, hsnSac?: string): Promise<number | null> {
+  private async effectiveRate(
+    type: TaxType,
+    date: string | Date,
+    hsnSac?: string,
+  ): Promise<number | null> {
     const when = new Date(date);
-    const rates = await this.taxRateRepository.find({ where: { tax_type: type, is_active: true }, order: { effective_from: 'DESC' } });
-    return rates.find((rate) => new Date(rate.effective_from) <= when && (!rate.effective_to || new Date(rate.effective_to) >= when) && (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac))?.rate ?? null;
+    const rates = await this.taxRateRepository.find({
+      where: { tax_type: type, is_active: true },
+      order: { effective_from: 'DESC' },
+    });
+
+    return (
+      rates.find(
+        (rate) =>
+          new Date(rate.effective_from) <= when &&
+          (!rate.effective_to || new Date(rate.effective_to) >= when) &&
+          (!hsnSac || !rate.hsn_sac || rate.hsn_sac === hsnSac),
+      )?.rate ?? null
+    );
   }
 
   /**
    * Helper to dynamically calculate and return effective invoice status.
-   * "Overdue must be calculated from due date and remaining balance."
+   * Overdue must be calculated from due date and remaining balance.
    */
   private computeEffectiveStatus(invoice: Invoice): Invoice {
-    if (invoice.status === InvoiceStatus.CANCELLED || invoice.status === InvoiceStatus.DRAFT) {
+    if (
+      invoice.status === InvoiceStatus.CANCELLED ||
+      invoice.status === InvoiceStatus.DRAFT
+    ) {
       return invoice;
     }
+
     const balance = Number(invoice.balance_due) || 0;
+
     if (balance <= 0.01) {
       invoice.status = InvoiceStatus.PAID;
       invoice.balance_due = 0;
@@ -74,6 +96,7 @@ export class InvoicesService {
 
     const dueDate = new Date(invoice.due_date);
     const today = new Date();
+
     today.setHours(0, 0, 0, 0);
     dueDate.setHours(0, 0, 0, 0);
 
@@ -84,6 +107,7 @@ export class InvoicesService {
     } else {
       invoice.status = InvoiceStatus.POSTED;
     }
+
     return invoice;
   }
 
@@ -93,29 +117,61 @@ export class InvoicesService {
     companyStateCode: string,
   ): boolean {
     const place = (placeOfSupply || customerState).trim().toLowerCase();
+
     const state = INDIAN_STATES.find(
-      (item) => item.name.toLowerCase() === place || item.code === place,
+      (item) =>
+        item.name.toLowerCase() === place || item.code === place,
     );
+
     if (!state) {
-      throw new BadRequestException('Place of Supply must be a valid Indian state or territory.');
+      throw new BadRequestException(
+        'Place of Supply must be a valid Indian state or territory.',
+      );
     }
+
     if (!companyStateCode) {
-      throw new BadRequestException('Company State Code is required to determine GST applicability.');
+      throw new BadRequestException(
+        'Company State Code is required to determine GST applicability.',
+      );
     }
+
     return state.code !== companyStateCode;
   }
 
-  private toDateOnly(value: string | Date | null | undefined): string | null {
+  private toDateOnly(
+    value: string | Date | null | undefined,
+  ): string | null {
     if (!value) return null;
+
     const date = value instanceof Date ? value : new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+
+    return Number.isNaN(date.getTime())
+      ? null
+      : date.toISOString().slice(0, 10);
   }
 
   private formatFinancialYearDate(value: string | Date): string {
     const dateOnly = this.toDateOnly(value);
+
     if (!dateOnly) return 'Invalid date';
+
     const [year, month, day] = dateOnly.split('-');
-    const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(month) - 1];
+
+    const monthName = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ][Number(month) - 1];
+
     return `${day}-${monthName}-${year}`;
   }
 
@@ -131,7 +187,14 @@ export class InvoicesService {
     const date = this.toDateOnly(value);
     const startDate = this.toDateOnly(financialYear.start_date);
     const endDate = this.toDateOnly(financialYear.end_date);
-    if (!date || !startDate || !endDate || date < startDate || date > endDate) {
+
+    if (
+      !date ||
+      !startDate ||
+      !endDate ||
+      date < startDate ||
+      date > endDate
+    ) {
       throw new BadRequestException(
         `${fieldName} must be within the active Financial Year (${this.formatFinancialYearDate(financialYear.start_date)} to ${this.formatFinancialYearDate(financialYear.end_date)}).`,
       );
@@ -143,6 +206,7 @@ export class InvoicesService {
       relations: ['customer', 'items', 'credit_notes'],
       order: { created_at: 'DESC' },
     });
+
     return invoices.map((inv) => this.computeEffectiveStatus(inv));
   }
 
@@ -159,15 +223,32 @@ export class InvoicesService {
         'credit_notes',
       ],
     });
-    if (!invoice) throw new NotFoundException('Invoice not found');
+
+    if (!invoice) {
+      throw new NotFoundException('Invoice not found');
+    }
+
     return this.computeEffectiveStatus(invoice);
   }
 
-  async generateTaxInvoicePdf(invoiceId: string): Promise<{ filename: string; buffer: Buffer }> {
+  // --------------------------------------------------
+  // TAX INVOICE PDF
+  // --------------------------------------------------
+
+  async generateTaxInvoicePdf(
+    invoiceId: string,
+  ): Promise<{ filename: string; buffer: Buffer }> {
     const invoice = await this.findById(invoiceId);
+
     const buffer = await new Promise<Buffer>((resolve, reject) => {
-      const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 34 });
+      const doc = new PDFDocument({
+        size: 'A4',
+        layout: 'landscape',
+        margin: 34,
+      });
+
       const chunks: Buffer[] = [];
+
       doc.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
@@ -183,19 +264,32 @@ export class InvoicesService {
         red: '#d75a67',
         amber: '#c18a2a',
       };
+
       const left = 34;
       const right = doc.page.width - 34;
       const width = right - left;
       const bottom = doc.page.height - 30;
-      const formatINR = (value: number | string | null | undefined) =>
+
+      const formatINR = (
+        value: number | string | null | undefined,
+      ) =>
         `INR ${new Intl.NumberFormat('en-IN', {
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
         }).format(Number(value) || 0)}`;
-      const formatDate = (value: Date | string | null | undefined) => {
+
+      const formatDate = (
+        value: Date | string | null | undefined,
+      ) => {
         if (!value) return '-';
-        const dateValue = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+
+        const dateValue =
+          value instanceof Date
+            ? value.toISOString().slice(0, 10)
+            : String(value).slice(0, 10);
+
         const date = new Date(`${dateValue}T12:00:00`);
+
         return Number.isNaN(date.getTime())
           ? '-'
           : new Intl.DateTimeFormat('en-IN', {
@@ -204,9 +298,15 @@ export class InvoicesService {
               year: 'numeric',
             }).format(date);
       };
+
       const amountInWords = (value: number | string) => {
-        const number = Math.round(Math.abs(Number(value) || 0) * 100) / 100;
-        if (number === 0) return 'INR Zero Rupees Only';
+        const number =
+          Math.round(Math.abs(Number(value) || 0) * 100) / 100;
+
+        if (number === 0) {
+          return 'INR Zero Rupees Only';
+        }
+
         const units = [
           '',
           'One',
@@ -229,45 +329,158 @@ export class InvoicesService {
           'Eighteen',
           'Nineteen',
         ];
-        const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+        const tens = [
+          '',
+          '',
+          'Twenty',
+          'Thirty',
+          'Forty',
+          'Fifty',
+          'Sixty',
+          'Seventy',
+          'Eighty',
+          'Ninety',
+        ];
+
         const inWords = (n: number): string => {
           if (n < 20) return units[n];
-          if (n < 100) return `${tens[Math.floor(n / 10)]}${n % 10 ? ` ${units[n % 10]}` : ''}`;
-          if (n < 1000) return `${units[Math.floor(n / 100)]} Hundred${n % 100 ? ` and ${inWords(n % 100)}` : ''}`;
-          if (n < 100000) return `${inWords(Math.floor(n / 1000))} Thousand${n % 1000 ? ` ${inWords(n % 1000)}` : ''}`;
-          if (n < 10000000) return `${inWords(Math.floor(n / 100000))} Lakh${n % 100000 ? ` ${inWords(n % 100000)}` : ''}`;
+
+          if (n < 100) {
+            return `${tens[Math.floor(n / 10)]}${n % 10 ? ` ${units[n % 10]}` : ''}`;
+          }
+
+          if (n < 1000) {
+            return `${units[Math.floor(n / 100)]} Hundred${n % 100 ? ` and ${inWords(n % 100)}` : ''}`;
+          }
+
+          if (n < 100000) {
+            return `${inWords(Math.floor(n / 1000))} Thousand${n % 1000 ? ` ${inWords(n % 1000)}` : ''}`;
+          }
+
+          if (n < 10000000) {
+            return `${inWords(Math.floor(n / 100000))} Lakh${n % 100000 ? ` ${inWords(n % 100000)}` : ''}`;
+          }
+
           return `${inWords(Math.floor(n / 10000000))} Crore${n % 10000000 ? ` ${inWords(n % 10000000)}` : ''}`;
         };
+
         const whole = Math.floor(number);
         const paise = Math.round((number - whole) * 100);
+
         return `INR ${inWords(whole)} Rupees${paise ? ` and ${inWords(paise)} Paise` : ''} Only`;
       };
-      const drawPanel = (x: number, y: number, w: number, h: number, fill = colors.panel) =>
-        doc.roundedRect(x, y, w, h, 6).fillAndStroke(fill, colors.border);
-      const items = [...(invoice.items || [])].sort((a, b) => a.sort_order - b.sort_order);
-      const isInterState = Boolean(invoice.place_of_supply && invoice.place_of_supply !== 'Tamil Nadu');
 
-      doc.font('Helvetica-Bold').fontSize(15).fillColor(colors.teal)
-        .text('DUROZEN TECHNOLOGIES PRIVATE LIMITED', left, 34, { width: 470 });
-      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-        .text('123 Tech Park, Anna Salai, Chennai, Tamil Nadu - 600002', left, 54);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.ink)
-        .text('GSTIN: 33AABCD1234E1Z5  |  State Code: 33 (Tamil Nadu)', left, 67);
-      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
-        .text('CIN: U72200TN2026PTC123456  |  Email: billing@durozen.com', left, 80);
+      const drawPanel = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        fill = colors.panel,
+      ) =>
+        doc
+          .roundedRect(x, y, w, h, 6)
+          .fillAndStroke(fill, colors.border);
+
+      const items = [...(invoice.items || [])].sort(
+        (a, b) => a.sort_order - b.sort_order,
+      );
+
+      const isInterState = Boolean(
+        invoice.place_of_supply &&
+          invoice.place_of_supply !== 'Tamil Nadu',
+      );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(15)
+        .fillColor(colors.teal)
+        .text('DUROZEN TECHNOLOGIES PRIVATE LIMITED', left, 34, {
+          width: 470,
+        });
+
+      doc
+        .font('Helvetica')
+        .fontSize(8)
+        .fillColor(colors.muted)
+        .text(
+          '123 Tech Park, Anna Salai, Chennai, Tamil Nadu - 600002',
+          left,
+          54,
+        );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(8)
+        .fillColor(colors.ink)
+        .text(
+          'GSTIN: 33AABCD1234E1Z5  |  State Code: 33 (Tamil Nadu)',
+          left,
+          67,
+        );
+
+      doc
+        .font('Helvetica')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
+        .text(
+          'CIN: U72200TN2026PTC123456  |  Email: billing@durozen.com',
+          left,
+          80,
+        );
 
       const badgeWidth = 128;
-      doc.roundedRect(right - badgeWidth, 34, badgeWidth, 22, 4).fill(colors.teal);
-      doc.font('Helvetica-Bold').fontSize(9).fillColor('#ffffff')
-        .text('TAX INVOICE', right - badgeWidth, 41, { width: badgeWidth, align: 'center' });
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
-        .text(invoice.invoice_number, right - 210, 65, { width: 210, align: 'right' });
-      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-        .text('Status:', right - 108, 82, { width: 50, align: 'right' });
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(
-        invoice.status === InvoiceStatus.CANCELLED ? colors.red : colors.green,
-      ).text(invoice.status, right - 52, 82, { width: 52, align: 'right' });
-      doc.moveTo(left, 101).lineTo(right, 101).strokeColor(colors.border).lineWidth(1).stroke();
+
+      doc
+        .roundedRect(right - badgeWidth, 34, badgeWidth, 22, 4)
+        .fill(colors.teal);
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(9)
+        .fillColor('#ffffff')
+        .text('TAX INVOICE', right - badgeWidth, 41, {
+          width: badgeWidth,
+          align: 'center',
+        });
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(9)
+        .fillColor(colors.ink)
+        .text(invoice.invoice_number, right - 210, 65, {
+          width: 210,
+          align: 'right',
+        });
+
+      doc
+        .font('Helvetica')
+        .fontSize(8)
+        .fillColor(colors.muted)
+        .text('Status:', right - 108, 82, {
+          width: 50,
+          align: 'right',
+        });
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(8)
+        .fillColor(
+          invoice.status === InvoiceStatus.CANCELLED
+            ? colors.red
+            : colors.green,
+        )
+        .text(invoice.status, right - 52, 82, {
+          width: 52,
+          align: 'right',
+        });
+
+      doc
+        .moveTo(left, 101)
+        .lineTo(right, 101)
+        .strokeColor(colors.border)
+        .lineWidth(1)
+        .stroke();
 
       const metaY = 112;
       const metaHeight = 82;
@@ -275,41 +488,97 @@ export class InvoicesService {
       const billWidth = Math.round((width - gap) / 2);
       const detailsX = left + billWidth + gap;
       const detailsWidth = width - billWidth - gap;
+
       drawPanel(left, metaY, billWidth, metaHeight);
       drawPanel(detailsX, metaY, detailsWidth, metaHeight);
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
-        .text('BILLED TO (CUSTOMER):', left + 11, metaY + 10);
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
-        .text(invoice.customer?.name || '-', left + 11, metaY + 25, { width: billWidth - 22 });
-      doc.font('Helvetica').fontSize(7.8).fillColor(colors.muted)
-        .text(invoice.customer?.billing_address || 'Address on file', left + 11, metaY + 39, {
-          width: billWidth - 22,
-          height: 12,
-          ellipsis: true,
-        });
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.ink)
-        .text(`GSTIN: ${invoice.customer?.gstin || 'Unregistered / B2C'}`, left + 11, metaY + 55, {
-          width: billWidth - 22,
-          ellipsis: true,
-        });
-      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
-        .text(`State: ${invoice.customer?.state || 'Tamil Nadu'} (Code: ${invoice.customer?.state_code || '33'})`,
-          left + 11, metaY + 68, { width: billWidth - 22, ellipsis: true });
 
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
+        .text('BILLED TO (CUSTOMER):', left + 11, metaY + 10);
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(9)
+        .fillColor(colors.ink)
+        .text(invoice.customer?.name || '-', left + 11, metaY + 25, {
+          width: billWidth - 22,
+        });
+
+      doc
+        .font('Helvetica')
+        .fontSize(7.8)
+        .fillColor(colors.muted)
+        .text(
+          invoice.customer?.billing_address || 'Address on file',
+          left + 11,
+          metaY + 39,
+          {
+            width: billWidth - 22,
+            height: 12,
+            ellipsis: true,
+          },
+        );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.ink)
+        .text(
+          `GSTIN: ${invoice.customer?.gstin || 'Unregistered / B2C'}`,
+          left + 11,
+          metaY + 55,
+          {
+            width: billWidth - 22,
+            ellipsis: true,
+          },
+        );
+
+      doc
+        .font('Helvetica')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
+        .text(
+          `State: ${invoice.customer?.state || 'Tamil Nadu'} (Code: ${invoice.customer?.state_code || '33'})`,
+          left + 11,
+          metaY + 68,
+          { width: billWidth - 22, ellipsis: true },
+        );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
         .text('INVOICE DETAILS:', detailsX + 11, metaY + 10);
+
       const invoiceDetails = [
         ['Invoice Date:', formatDate(invoice.invoice_date)],
         ['Due Date:', formatDate(invoice.due_date)],
-        ['Supply Date:', formatDate(invoice.supply_date || invoice.invoice_date)],
+        [
+          'Supply Date:',
+          formatDate(invoice.supply_date || invoice.invoice_date),
+        ],
         ['Place of Supply:', invoice.place_of_supply || 'Tamil Nadu'],
-        ['Reverse Charge (RCM):', invoice.is_reverse_charge ? 'YES' : 'NO'],
+        [
+          'Reverse Charge (RCM):',
+          invoice.is_reverse_charge ? 'YES' : 'NO',
+        ],
       ];
+
       invoiceDetails.forEach(([label, value], index) => {
         const rowY = metaY + 24 + index * 11;
-        doc.font('Helvetica').fontSize(7.2).fillColor(colors.muted)
+
+        doc
+          .font('Helvetica')
+          .fontSize(7.2)
+          .fillColor(colors.muted)
           .text(label, detailsX + 11, rowY, { width: 102 });
-        doc.font('Helvetica-Bold').fontSize(7.2).fillColor(colors.ink)
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(7.2)
+          .fillColor(colors.ink)
           .text(value, detailsX + 116, rowY, {
             width: detailsWidth - 127,
             align: 'right',
@@ -318,62 +587,152 @@ export class InvoicesService {
       });
 
       let y = metaY + metaHeight + 14;
+
       if (invoice.is_reverse_charge) {
         const rcmTax =
           Number(invoice.cgst_amount || 0) +
           Number(invoice.sgst_amount || 0) +
           Number(invoice.igst_amount || 0) +
           Number(invoice.cess_amount || 0);
-        doc.roundedRect(left, y, width, 34, 5).fillAndStroke('#fff9ed', '#f3e5c9');
-        doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#694b14')
+
+        doc
+          .roundedRect(left, y, width, 34, 5)
+          .fillAndStroke('#fff9ed', '#f3e5c9');
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(7.5)
+          .fillColor('#694b14')
           .text('REVERSE CHARGE DECLARATION', left + 10, y + 7);
-        doc.font('Helvetica').fontSize(7).fillColor('#694b14')
-          .text(`Tax is payable by the recipient under reverse charge. Tax amount: ${formatINR(rcmTax)}.`,
-            left + 10, y + 19, { width: width - 20 });
+
+        doc
+          .font('Helvetica')
+          .fontSize(7)
+          .fillColor('#694b14')
+          .text(
+            `Tax is payable by the recipient under reverse charge. Tax amount: ${formatINR(rcmTax)}.`,
+            left + 10,
+            y + 19,
+            { width: width - 20 },
+          );
+
         y += 42;
       }
 
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
         .text('INVOICE ITEMS', left, y);
+
       y += 12;
-      const itemHeaders = ['#', 'ITEM DESCRIPTION', 'HSN/SAC', 'QTY', 'UNIT', 'RATE', 'DISC', 'TAXABLE', 'TAX RATE', 'TOTAL'];
-      const itemWidths = [24, 180, 60, 50, 48, 78, 58, 95, 60, width - 653];
+
+      const itemHeaders = [
+        '#',
+        'ITEM DESCRIPTION',
+        'HSN/SAC',
+        'QTY',
+        'UNIT',
+        'RATE',
+        'DISC',
+        'TAXABLE',
+        'TAX RATE',
+        'TOTAL',
+      ];
+
+      const itemWidths = [
+        24,
+        180,
+        60,
+        50,
+        48,
+        78,
+        58,
+        95,
+        60,
+        width - 653,
+      ];
+
       const drawItemHeader = (headerY: number) => {
-        doc.roundedRect(left, headerY, width, 23, 3).fill(colors.light);
+        doc
+          .roundedRect(left, headerY, width, 23, 3)
+          .fill(colors.light);
+
         let x = left;
+
         itemHeaders.forEach((header, index) => {
-          doc.font('Helvetica-Bold').fontSize(6.7).fillColor(colors.muted)
+          doc
+            .font('Helvetica-Bold')
+            .fontSize(6.7)
+            .fillColor(colors.muted)
             .text(header, x + 5, headerY + 7, {
               width: itemWidths[index] - 10,
-              align: index >= 5 ? 'right' : index === 3 ? 'center' : 'left',
+              align:
+                index >= 5
+                  ? 'right'
+                  : index === 3
+                    ? 'center'
+                    : 'left',
               lineBreak: false,
             });
+
           x += itemWidths[index];
         });
+
         return headerY + 23;
       };
+
       y = drawItemHeader(y);
+
       if (items.length === 0) {
-        doc.rect(left, y, width, 27).fillAndStroke('#ffffff', colors.border);
-        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+        doc
+          .rect(left, y, width, 27)
+          .fillAndStroke('#ffffff', colors.border);
+
+        doc
+          .font('Helvetica')
+          .fontSize(8)
+          .fillColor(colors.muted)
           .text('No invoice line items.', left + 8, y + 9);
+
         y += 27;
       }
+
       for (const [index, item] of items.entries()) {
-        const descriptionHeight = doc.font('Helvetica').fontSize(7.2).heightOfString(item.description || '-', {
-          width: itemWidths[1] - 12,
-        });
+        const descriptionHeight = doc
+          .font('Helvetica')
+          .fontSize(7.2)
+          .heightOfString(item.description || '-', {
+            width: itemWidths[1] - 12,
+          });
+
         const rowHeight = Math.max(24, descriptionHeight + 10);
+
         if (y + rowHeight > bottom - 18) {
           doc.addPage();
           y = 35;
-          doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-            .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+          doc
+            .font('Helvetica-Bold')
+            .fontSize(9)
+            .fillColor(colors.teal)
+            .text(
+              `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+              left,
+              y,
+            );
+
           y += 18;
           y = drawItemHeader(y);
         }
-        doc.rect(left, y, width, rowHeight)
-          .fillAndStroke(index % 2 === 0 ? '#ffffff' : colors.panel, colors.border);
+
+        doc
+          .rect(left, y, width, rowHeight)
+          .fillAndStroke(
+            index % 2 === 0 ? '#ffffff' : colors.panel,
+            colors.border,
+          );
+
         const row = [
           String(index + 1),
           item.description || '-',
@@ -381,40 +740,57 @@ export class InvoicesService {
           Number(item.quantity || 0).toFixed(3),
           item.unit || 'NOS',
           formatINR(item.unit_price),
-          Number(item.discount_amount) > 0 ? formatINR(item.discount_amount) : '-',
+          Number(item.discount_amount) > 0
+            ? formatINR(item.discount_amount)
+            : '-',
           formatINR(item.taxable_value),
           `${Number(item.tax_rate || 0).toFixed(2)}%`,
           formatINR(item.total_amount),
         ];
+
         let x = left;
+
         row.forEach((value, column) => {
-          doc.font(column === 9 ? 'Helvetica-Bold' : 'Helvetica')
+          doc
+            .font(column === 9 ? 'Helvetica-Bold' : 'Helvetica')
             .fontSize(7.2)
             .fillColor(column === 9 ? colors.ink : colors.muted)
             .text(value, x + 5, y + 7, {
               width: itemWidths[column] - 10,
-              align: column >= 5 ? 'right' : column === 3 ? 'center' : 'left',
+              align:
+                column >= 5
+                  ? 'right'
+                  : column === 3
+                    ? 'center'
+                    : 'left',
               ellipsis: column !== 1,
             });
+
           x += itemWidths[column];
         });
+
         y += rowHeight;
       }
 
-      const taxMap = new Map<string, {
-        hsn: string;
-        rate: number;
-        taxable: number;
-        cgst: number;
-        sgst: number;
-        igst: number;
-        cess: number;
-        totalTax: number;
-      }>();
+      const taxMap = new Map<
+        string,
+        {
+          hsn: string;
+          rate: number;
+          taxable: number;
+          cgst: number;
+          sgst: number;
+          igst: number;
+          cess: number;
+          totalTax: number;
+        }
+      >();
+
       for (const item of items) {
         const hsn = item.hsn_sac || 'N/A';
         const rate = Number(item.tax_rate) || 0;
         const key = `${hsn}_${rate}`;
+
         const row = taxMap.get(key) || {
           hsn,
           rate,
@@ -425,118 +801,284 @@ export class InvoicesService {
           cess: 0,
           totalTax: 0,
         };
+
         const taxable = Number(item.taxable_value) || 0;
         const tax = (taxable * rate) / 100;
-        const cess = (taxable * (Number(item.cess_rate) || 0)) / 100;
+        const cess =
+          (taxable * (Number(item.cess_rate) || 0)) / 100;
+
         row.taxable += taxable;
+
         if (isInterState) {
           row.igst += tax;
         } else {
           row.cgst += tax / 2;
           row.sgst += tax / 2;
         }
+
         row.cess += cess;
         row.totalTax += tax + cess;
+
         taxMap.set(key, row);
       }
 
       const taxRows = Array.from(taxMap.values());
       const taxHeaderY = y + 12;
+
       const taxColumnLabels = isInterState
-        ? ['HSN/SAC', 'TAXABLE VALUE', 'IGST AMOUNT', 'CESS', 'TOTAL TAX']
-        : ['HSN/SAC', 'TAXABLE VALUE', 'CGST AMOUNT', 'SGST AMOUNT', 'CESS', 'TOTAL TAX'];
+        ? [
+            'HSN/SAC',
+            'TAXABLE VALUE',
+            'IGST AMOUNT',
+            'CESS',
+            'TOTAL TAX',
+          ]
+        : [
+            'HSN/SAC',
+            'TAXABLE VALUE',
+            'CGST AMOUNT',
+            'SGST AMOUNT',
+            'CESS',
+            'TOTAL TAX',
+          ];
+
       const taxWidths = isInterState
         ? [180, 150, 150, 120, width - 600]
         : [180, 120, 120, 120, 100, width - 640];
-      const taxTableHeight = 22 + Math.max(1, taxRows.length) * 22;
+
+      const taxTableHeight =
+        22 + Math.max(1, taxRows.length) * 22;
+
       if (taxHeaderY + 12 + taxTableHeight > bottom - 20) {
         doc.addPage();
         y = 35;
-        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(9)
+          .fillColor(colors.teal)
+          .text(
+            `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+            left,
+            y,
+          );
+
         y += 18;
       }
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
         .text('TAX COMPONENT & HSN/SAC SUMMARY', left, y + 10);
+
       const taxY = y + 22;
-      doc.roundedRect(left, taxY, width, 22, 3).fill(colors.light);
+
+      doc
+        .roundedRect(left, taxY, width, 22, 3)
+        .fill(colors.light);
+
       let taxX = left;
+
       taxColumnLabels.forEach((label, index) => {
-        doc.font('Helvetica-Bold').fontSize(6.8).fillColor(colors.muted)
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(6.8)
+          .fillColor(colors.muted)
           .text(label, taxX + 6, taxY + 7, {
             width: taxWidths[index] - 12,
             align: index > 0 ? 'right' : 'left',
             lineBreak: false,
           });
+
         taxX += taxWidths[index];
       });
+
       let taxRowY = taxY + 22;
+
       for (const [index, row] of taxRows.entries()) {
-        doc.rect(left, taxRowY, width, 22)
-          .fillAndStroke(index % 2 === 0 ? '#ffffff' : colors.panel, colors.border);
+        doc
+          .rect(left, taxRowY, width, 22)
+          .fillAndStroke(
+            index % 2 === 0 ? '#ffffff' : colors.panel,
+            colors.border,
+          );
+
         const values = isInterState
-          ? [`${row.hsn} (${row.rate}%)`, formatINR(row.taxable), formatINR(row.igst), formatINR(row.cess), formatINR(row.totalTax)]
-          : [`${row.hsn} (${row.rate}%)`, formatINR(row.taxable), formatINR(row.cgst), formatINR(row.sgst), formatINR(row.cess), formatINR(row.totalTax)];
+          ? [
+              `${row.hsn} (${row.rate}%)`,
+              formatINR(row.taxable),
+              formatINR(row.igst),
+              formatINR(row.cess),
+              formatINR(row.totalTax),
+            ]
+          : [
+              `${row.hsn} (${row.rate}%)`,
+              formatINR(row.taxable),
+              formatINR(row.cgst),
+              formatINR(row.sgst),
+              formatINR(row.cess),
+              formatINR(row.totalTax),
+            ];
+
         let x = left;
+
         values.forEach((value, column) => {
-          doc.font(column === values.length - 1 ? 'Helvetica-Bold' : 'Helvetica')
+          doc
+            .font(
+              column === values.length - 1
+                ? 'Helvetica-Bold'
+                : 'Helvetica',
+            )
             .fontSize(7.2)
-            .fillColor(column === values.length - 1 ? colors.ink : colors.muted)
+            .fillColor(
+              column === values.length - 1
+                ? colors.ink
+                : colors.muted,
+            )
             .text(value, x + 6, taxRowY + 7, {
               width: taxWidths[column] - 12,
               align: column > 0 ? 'right' : 'left',
               ellipsis: true,
             });
+
           x += taxWidths[column];
         });
+
         taxRowY += 22;
       }
-      if (taxRows.length === 0) taxRowY += 22;
+
+      if (taxRows.length === 0) {
+        taxRowY += 22;
+      }
+
       y = taxRowY + 12;
 
       const wordsText = amountInWords(invoice.total_amount);
-      const wordsHeight = doc.font('Helvetica-Bold').fontSize(8.5).heightOfString(wordsText, {
-        width: width - 20,
-      });
+
+      const wordsHeight = doc
+        .font('Helvetica-Bold')
+        .fontSize(8.5)
+        .heightOfString(wordsText, {
+          width: width - 20,
+        });
+
       const wordsBoxHeight = Math.max(36, wordsHeight + 20);
+
       if (y + wordsBoxHeight + 12 > bottom - 90) {
         doc.addPage();
         y = 35;
-        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(9)
+          .fillColor(colors.teal)
+          .text(
+            `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+            left,
+            y,
+          );
+
         y += 18;
       }
+
       drawPanel(left, y, width, wordsBoxHeight);
-      doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.muted)
-        .text('AMOUNT CHARGEABLE (IN WORDS):', left + 10, y + 8);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(colors.teal)
-        .text(wordsText, left + 10, y + 19, { width: width - 20 });
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7)
+        .fillColor(colors.muted)
+        .text(
+          'AMOUNT CHARGEABLE (IN WORDS):',
+          left + 10,
+          y + 8,
+        );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(8.5)
+        .fillColor(colors.teal)
+        .text(wordsText, left + 10, y + 19, {
+          width: width - 20,
+        });
+
       y += wordsBoxHeight + 12;
 
       const discounts = Number(invoice.discount_amount) || 0;
+
       const totals: [string, string, string?][] = [
         ['Gross Subtotal:', formatINR(invoice.subtotal)],
-        ...(discounts > 0 ? [['Total Discounts:', `- ${formatINR(discounts)}`, colors.red] as [string, string, string]] : []),
+        ...(discounts > 0
+          ? [
+              [
+                'Total Discounts:',
+                `- ${formatINR(discounts)}`,
+                colors.red,
+              ] as [string, string, string],
+            ]
+          : []),
         ['Taxable Amount:', formatINR(invoice.taxable_amount)],
         ...(Number(invoice.cgst_amount) > 0
-          ? [[invoice.is_reverse_charge ? 'CGST (recipient payable under RCM):' : 'Central GST (CGST):', formatINR(invoice.cgst_amount)] as [string, string]]
+          ? [
+              [
+                invoice.is_reverse_charge
+                  ? 'CGST (recipient payable under RCM):'
+                  : 'Central GST (CGST):',
+                formatINR(invoice.cgst_amount),
+              ] as [string, string],
+            ]
           : []),
         ...(Number(invoice.sgst_amount) > 0
-          ? [[invoice.is_reverse_charge ? 'SGST (recipient payable under RCM):' : 'State GST (SGST):', formatINR(invoice.sgst_amount)] as [string, string]]
+          ? [
+              [
+                invoice.is_reverse_charge
+                  ? 'SGST (recipient payable under RCM):'
+                  : 'State GST (SGST):',
+                formatINR(invoice.sgst_amount),
+              ] as [string, string],
+            ]
           : []),
         ...(Number(invoice.igst_amount) > 0
-          ? [[invoice.is_reverse_charge ? 'IGST (recipient payable under RCM):' : 'Integrated GST (IGST):', formatINR(invoice.igst_amount)] as [string, string]]
+          ? [
+              [
+                invoice.is_reverse_charge
+                  ? 'IGST (recipient payable under RCM):'
+                  : 'Integrated GST (IGST):',
+                formatINR(invoice.igst_amount),
+              ] as [string, string],
+            ]
           : []),
         ...(Number(invoice.cess_amount) > 0
-          ? [[invoice.is_reverse_charge ? 'Cess (recipient payable under RCM):' : 'GST Cess:', formatINR(invoice.cess_amount)] as [string, string]]
+          ? [
+              [
+                invoice.is_reverse_charge
+                  ? 'Cess (recipient payable under RCM):'
+                  : 'GST Cess:',
+                formatINR(invoice.cess_amount),
+              ] as [string, string],
+            ]
           : []),
         ...(Number(invoice.rounding_adjustment) !== 0
-          ? [['Rounding Adjustment:', Number(invoice.rounding_adjustment).toFixed(2)] as [string, string]]
+          ? [
+              [
+                'Rounding Adjustment:',
+                Number(invoice.rounding_adjustment).toFixed(2),
+              ] as [string, string],
+            ]
           : []),
-        ['Invoice Total:', formatINR(invoice.total_amount), colors.teal],
-        ['Amount Paid / Allocated:', formatINR(invoice.amount_paid || 0), colors.green],
+        [
+          'Invoice Total:',
+          formatINR(invoice.total_amount),
+          colors.teal,
+        ],
+        [
+          'Amount Paid / Allocated:',
+          formatINR(invoice.amount_paid || 0),
+          colors.green,
+        ],
         ['Balance Due:', formatINR(invoice.balance_due), colors.amber],
       ];
+
       const bankLines = [
         ['Bank Name:', 'HDFC Bank Ltd.'],
         ['Account Name:', 'Durozen Technologies Pvt. Ltd.'],
@@ -544,37 +1086,92 @@ export class InvoicesService {
         ['IFSC Code:', 'HDFC0001234'],
         ['Branch:', 'Anna Salai, Chennai'],
       ];
+
       const totalsHeight = 20 + totals.length * 10;
       const sectionHeight = Math.max(94, totalsHeight);
+
       if (y + sectionHeight > bottom - 62) {
         doc.addPage();
         y = 35;
-        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(9)
+          .fillColor(colors.teal)
+          .text(
+            `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+            left,
+            y,
+          );
+
         y += 18;
       }
+
       const columnGap = 14;
       const halfWidth = (width - columnGap) / 2;
       const totalsX = left + halfWidth + columnGap;
+
       drawPanel(left, y, halfWidth, sectionHeight);
-      drawPanel(totalsX, y, halfWidth, sectionHeight, colors.light);
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.teal)
+      drawPanel(
+        totalsX,
+        y,
+        halfWidth,
+        sectionHeight,
+        colors.light,
+      );
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(7.5)
+        .fillColor(colors.teal)
         .text('BANK DETAILS FOR PAYMENT', left + 10, y + 10);
+
       bankLines.forEach(([label, value], index) => {
         const lineY = y + 26 + index * 12;
-        doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted).text(label, left + 10, lineY);
-        doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.ink)
-          .text(value, left + 100, lineY, { width: halfWidth - 110, align: 'right', ellipsis: true });
+
+        doc
+          .font('Helvetica')
+          .fontSize(7.5)
+          .fillColor(colors.muted)
+          .text(label, left + 10, lineY);
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(7.5)
+          .fillColor(colors.ink)
+          .text(value, left + 100, lineY, {
+            width: halfWidth - 110,
+            align: 'right',
+            ellipsis: true,
+          });
       });
+
       totals.forEach(([label, value, color], index) => {
         const lineY = y + 8 + index * 10;
-        doc.font(label === 'Invoice Total:' || label === 'Balance Due:' ? 'Helvetica-Bold' : 'Helvetica')
+
+        doc
+          .font(
+            label === 'Invoice Total:' || label === 'Balance Due:'
+              ? 'Helvetica-Bold'
+              : 'Helvetica',
+          )
           .fontSize(7.3)
           .fillColor(colors.muted)
-          .text(label, totalsX + 10, lineY, { width: halfWidth - 120, ellipsis: true });
-        doc.font('Helvetica-Bold').fontSize(7.3).fillColor(color || colors.ink)
-          .text(value, totalsX + halfWidth - 110, lineY, { width: 100, align: 'right' });
+          .text(label, totalsX + 10, lineY, {
+            width: halfWidth - 120,
+            ellipsis: true,
+          });
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(7.3)
+          .fillColor(color || colors.ink)
+          .text(value, totalsX + halfWidth - 110, lineY, {
+            width: 100,
+            align: 'right',
+          });
       });
+
       y += sectionHeight + 6;
 
       for (const [label, value] of [
@@ -582,43 +1179,120 @@ export class InvoicesService {
         ['Terms & Conditions:', invoice.terms],
       ] as const) {
         if (!value) continue;
-        const textHeight = doc.font('Helvetica').fontSize(7.5).heightOfString(value, { width: width - 110 });
+
+        const textHeight = doc
+          .font('Helvetica')
+          .fontSize(7.5)
+          .heightOfString(value, {
+            width: width - 110,
+          });
+
         const blockHeight = Math.max(20, textHeight + 9);
+
         if (y + blockHeight > bottom - 58) {
           doc.addPage();
           y = 35;
-          doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-            .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+          doc
+            .font('Helvetica-Bold')
+            .fontSize(9)
+            .fillColor(colors.teal)
+            .text(
+              `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+              left,
+              y,
+            );
+
           y += 18;
         }
-        doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(7.5)
+          .fillColor(colors.muted)
           .text(label, left, y, { width: 105 });
-        doc.font('Helvetica').fontSize(7.5).fillColor(colors.ink)
-          .text(value, left + 110, y, { width: width - 110 });
+
+        doc
+          .font('Helvetica')
+          .fontSize(7.5)
+          .fillColor(colors.ink)
+          .text(value, left + 110, y, {
+            width: width - 110,
+          });
+
         y += blockHeight + 4;
       }
 
       if (y + 52 > bottom) {
         doc.addPage();
         y = 35;
-        doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-          .text(`TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`, left, y);
+
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(9)
+          .fillColor(colors.teal)
+          .text(
+            `TAX INVOICE - ${invoice.invoice_number} (CONTINUED)`,
+            left,
+            y,
+          );
+
         y += 18;
       }
-      doc.moveTo(left, y).lineTo(right, y).strokeColor(colors.border).lineWidth(1).stroke();
-      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
-        .text('This is a computer-generated tax invoice.', left, y + 10);
-      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+
+      doc
+        .moveTo(left, y)
+        .lineTo(right, y)
+        .strokeColor(colors.border)
+        .lineWidth(1)
+        .stroke();
+
+      doc
+        .font('Helvetica')
+        .fontSize(7.5)
+        .fillColor(colors.muted)
+        .text(
+          'This is a computer-generated tax invoice.',
+          left,
+          y + 10,
+        );
+
+      doc
+        .font('Helvetica')
+        .fontSize(7)
+        .fillColor(colors.muted)
         .text('Subject to Chennai jurisdiction.', left, y + 22);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.teal)
-        .text('For DUROZEN TECHNOLOGIES PVT. LTD.', right - 230, y + 10, {
-          width: 230,
+
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(8)
+        .fillColor(colors.teal)
+        .text(
+          'For DUROZEN TECHNOLOGIES PVT. LTD.',
+          right - 230,
+          y + 10,
+          {
+            width: 230,
+            align: 'center',
+          },
+        );
+
+      doc
+        .moveTo(right - 150, y + 39)
+        .lineTo(right - 55, y + 39)
+        .strokeColor(colors.muted)
+        .lineWidth(0.6)
+        .stroke();
+
+      doc
+        .font('Helvetica')
+        .fontSize(7)
+        .fillColor(colors.muted)
+        .text('Authorized Signatory', right - 150, y + 42, {
+          width: 95,
           align: 'center',
         });
-      doc.moveTo(right - 150, y + 39).lineTo(right - 55, y + 39)
-        .strokeColor(colors.muted).lineWidth(0.6).stroke();
-      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
-        .text('Authorized Signatory', right - 150, y + 42, { width: 95, align: 'center' });
+
       doc.end();
     });
 
@@ -628,84 +1302,124 @@ export class InvoicesService {
     };
   }
 
-  /**
-   * Calculate invoice totals with defined calculation order:
-   * 1. Line subtotal = quantity * unit_price
-   * 2. Line discount = percent or fixed amount
-   * 3. Line taxable value = line subtotal - line discount
-   * 4. Taxes (CGST/SGST or IGST) + Cess per line; RCM taxes are excluded from payable total
-   * 5. Invoice-level discount (applied across taxable amount)
-   * 6. Configured rounding to nearest whole rupee
-   */
+  // --------------------------------------------------
+  // CALCULATE INVOICE TOTALS
+  // --------------------------------------------------
+
   private async calculateTotals(dto: any, isInterState: boolean) {
     const isReverseCharge = !!dto.is_reverse_charge;
+
     let subtotal = 0;
     let totalLineDiscount = 0;
     let totalTaxable = 0;
-    const itemsToSave: Partial<InvoiceItem>[] = [];
 
+    const itemsToSave: Partial<InvoiceItem>[] = [];
     const rawItems = dto.items || [];
+
     if (!Array.isArray(rawItems) || rawItems.length === 0) {
-      throw new BadRequestException('Invoice must contain at least one line item.');
+      throw new BadRequestException(
+        'Invoice must contain at least one line item.',
+      );
     }
 
     for (let i = 0; i < rawItems.length; i++) {
       const item = rawItems[i];
+
       if (!item.description || !String(item.description).trim()) {
-        throw new BadRequestException(`Line item #${i + 1} must have a description.`);
+        throw new BadRequestException(
+          `Line item #${i + 1} must have a description.`,
+        );
       }
 
       const hsnSac = item.hsn_sac ?? item.hsn_sac_code ?? '';
-      if (hsnSac !== '' && (typeof hsnSac !== 'string' || !/^\d{6}$/.test(hsnSac))) {
-        throw new BadRequestException('HSN/SAC must contain exactly 6 digits.');
+
+      if (
+        hsnSac !== '' &&
+        (typeof hsnSac !== 'string' || !/^\d{6}$/.test(hsnSac))
+      ) {
+        throw new BadRequestException(
+          'HSN/SAC must contain exactly 6 digits.',
+        );
       }
 
       const qty = Number(item.quantity);
+
       if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
-        throw new BadRequestException('Quantity must be between 1 and 100.');
+        throw new BadRequestException(
+          'Quantity must be between 1 and 100.',
+        );
       }
 
       const rate = Number(item.unit_price);
+
       if (!Number.isFinite(rate) || rate <= 0) {
-        throw new BadRequestException(`Line item #${i + 1} unit rate must be a valid amount greater than zero.`);
+        throw new BadRequestException(
+          `Line item #${i + 1} unit rate must be a valid amount greater than zero.`,
+        );
       }
+
       if (rate > 500000) {
-        throw new BadRequestException(`Line item #${i + 1} unit rate cannot exceed ₹5,00,000.`);
+        throw new BadRequestException(
+          `Line item #${i + 1} unit rate cannot exceed ₹5,00,000.`,
+        );
       }
 
       const lineSubtotal = Number((qty * rate).toFixed(2));
 
-      // Defined calculation order for discounts
       const discountPct =
-        item.discount_percent === undefined ? 0 : Number(item.discount_percent);
+        item.discount_percent === undefined
+          ? 0
+          : Number(item.discount_percent);
+
       if (!Number.isFinite(discountPct)) {
-        throw new BadRequestException(`Line item #${i + 1} discount percentage must be a valid number.`);
+        throw new BadRequestException(
+          `Line item #${i + 1} discount percentage must be a valid number.`,
+        );
       }
+
       const fixedDiscount =
-        item.discount_amount === undefined ? 0 : Number(item.discount_amount);
+        item.discount_amount === undefined
+          ? 0
+          : Number(item.discount_amount);
+
       if (!Number.isFinite(fixedDiscount) || fixedDiscount < 0) {
-        throw new BadRequestException(`Line item #${i + 1} discount amount must be a valid non-negative amount.`);
+        throw new BadRequestException(
+          `Line item #${i + 1} discount amount must be a valid non-negative amount.`,
+        );
       }
+
       if (discountPct < 0 || discountPct > 20) {
-        throw new BadRequestException('Discount must be between 0% and 20%.');
+        throw new BadRequestException(
+          'Discount must be between 0% and 20%.',
+        );
       }
 
       let lineDiscount = 0;
+
       if (discountPct > 0) {
-        lineDiscount = Number(((lineSubtotal * discountPct) / 100).toFixed(2));
+        lineDiscount = Number(
+          ((lineSubtotal * discountPct) / 100).toFixed(2),
+        );
       } else if (fixedDiscount > 0) {
         lineDiscount = Number(fixedDiscount.toFixed(2));
       }
 
       if (lineDiscount > lineSubtotal) {
-        throw new BadRequestException(`Line item #${i + 1} discount (â‚¹${lineDiscount}) cannot exceed line subtotal (â‚¹${lineSubtotal}).`);
+        throw new BadRequestException(
+          `Line item #${i + 1} discount (₹${lineDiscount}) cannot exceed line subtotal (₹${lineSubtotal}).`,
+        );
       }
 
-      const taxableVal = Math.max(0, Number((lineSubtotal - lineDiscount).toFixed(2)));
+      const taxableVal = Math.max(
+        0,
+        Number((lineSubtotal - lineDiscount).toFixed(2)),
+      );
+
       const hasExplicitTaxRate =
         item.tax_rate !== undefined &&
         item.tax_rate !== null &&
         !isNaN(Number(item.tax_rate));
+
       const effectiveTaxRate = isInterState
         ? await this.effectiveRate(
             TaxType.IGST,
@@ -722,14 +1436,20 @@ export class InvoicesService {
             dto.invoice_date || new Date(),
             item.hsn_sac || item.hsn_sac_code,
           )) || 0);
+
       const taxRate = hasExplicitTaxRate
         ? Number(item.tax_rate)
         : (effectiveTaxRate ?? 18);
-      if (hasExplicitTaxRate && ![0, 5, 12, 18, 28].includes(taxRate)) {
+
+      if (
+        hasExplicitTaxRate &&
+        ![0, 5, 12, 18, 28].includes(taxRate)
+      ) {
         throw new BadRequestException(
           `Line item #${i + 1} tax rate must be 0%, 5%, 12%, 18%, or 28%.`,
         );
       }
+
       if (taxRate < 0) {
         throw new BadRequestException(
           `Line item #${i + 1} tax rate cannot be negative.`,
@@ -741,14 +1461,22 @@ export class InvoicesService {
         dto.invoice_date || new Date(),
         item.hsn_sac || item.hsn_sac_code,
       );
+
       const cessRate =
         item.cess_rate !== undefined &&
         item.cess_rate !== null &&
         !isNaN(Number(item.cess_rate))
           ? Number(item.cess_rate)
           : (effectiveCessRate ?? 0);
-      if (!Number.isFinite(cessRate) || cessRate < 0 || cessRate > 20) {
-        throw new BadRequestException('Cess must be between 0% and 20%.');
+
+      if (
+        !Number.isFinite(cessRate) ||
+        cessRate < 0 ||
+        cessRate > 20
+      ) {
+        throw new BadRequestException(
+          'Cess must be between 0% and 20%.',
+        );
       }
 
       let cgst = 0;
@@ -757,26 +1485,41 @@ export class InvoicesService {
       let cess = 0;
 
       if (isInterState) {
-        igst = Number(((taxableVal * taxRate) / 100).toFixed(2));
+        igst = Number(
+          ((taxableVal * taxRate) / 100).toFixed(2),
+        );
       } else {
         const halfRate = taxRate / 2;
-        cgst = Number(((taxableVal * halfRate) / 100).toFixed(2));
-        sgst = Number(((taxableVal * halfRate) / 100).toFixed(2));
+
+        cgst = Number(
+          ((taxableVal * halfRate) / 100).toFixed(2),
+        );
+
+        sgst = Number(
+          ((taxableVal * halfRate) / 100).toFixed(2),
+        );
       }
 
       if (cessRate > 0) {
-        cess = Number(((taxableVal * cessRate) / 100).toFixed(2));
+        cess = Number(
+          ((taxableVal * cessRate) / 100).toFixed(2),
+        );
       }
 
       const lineTotal = Number(
-        (taxableVal + (isReverseCharge ? 0 : cgst + sgst + igst + cess)).toFixed(2),
+        (
+          taxableVal +
+          (isReverseCharge ? 0 : cgst + sgst + igst + cess)
+        ).toFixed(2),
       );
 
       subtotal += lineSubtotal;
       totalLineDiscount += lineDiscount;
       totalTaxable += taxableVal;
+
       itemsToSave.push({
-        description: item.description || item.item_description || 'Item',
+        description:
+          item.description || item.item_description || 'Item',
         hsn_sac: hsnSac,
         quantity: qty,
         unit: item.unit || 'NOS',
@@ -796,14 +1539,24 @@ export class InvoicesService {
     }
 
     const invoiceDiscount =
-      dto.discount_amount === undefined ? 0 : Number(dto.discount_amount);
-    if (!Number.isFinite(invoiceDiscount) || invoiceDiscount < 0 || invoiceDiscount > 20) {
+      dto.discount_amount === undefined
+        ? 0
+        : Number(dto.discount_amount);
+
+    if (
+      !Number.isFinite(invoiceDiscount) ||
+      invoiceDiscount < 0 ||
+      invoiceDiscount > 20
+    ) {
       throw new BadRequestException(
         'Invoice-level additional discount must be between ₹0 and ₹20.',
       );
     }
+
     if (invoiceDiscount > totalTaxable) {
-      throw new BadRequestException('Invoice discount must be non-negative and cannot exceed the taxable value.');
+      throw new BadRequestException(
+        'Invoice discount must be non-negative and cannot exceed the taxable value.',
+      );
     }
 
     let remainingDiscount = invoiceDiscount;
@@ -812,34 +1565,74 @@ export class InvoicesService {
     let finalIgst = 0;
     let finalCess = 0;
     let netBeforeRounding = 0;
+
     const finalItems = itemsToSave.map((item, index) => {
       const lineTaxable = Number(item.taxable_value) || 0;
+
       const discountShare =
         index === itemsToSave.length - 1
           ? remainingDiscount
           : totalTaxable > 0
-            ? Number(((lineTaxable / totalTaxable) * invoiceDiscount).toFixed(2))
+            ? Number(
+                (
+                  (lineTaxable / totalTaxable) *
+                  invoiceDiscount
+                ).toFixed(2),
+              )
             : 0;
-      remainingDiscount = Number((remainingDiscount - discountShare).toFixed(2));
-      const taxableValue = Number((lineTaxable - discountShare).toFixed(2));
+
+      remainingDiscount = Number(
+        (remainingDiscount - discountShare).toFixed(2),
+      );
+
+      const taxableValue = Number(
+        (lineTaxable - discountShare).toFixed(2),
+      );
+
       const taxRate = Number(item.tax_rate) || 0;
       const cessRate = Number(item.cess_rate) || 0;
-      const cgst = isInterState ? 0 : Number(((taxableValue * (taxRate / 2)) / 100).toFixed(2));
-      const sgst = isInterState ? 0 : Number(((taxableValue * (taxRate / 2)) / 100).toFixed(2));
-      const igst = isInterState ? Number(((taxableValue * taxRate) / 100).toFixed(2)) : 0;
-      const cess = Number(((taxableValue * cessRate) / 100).toFixed(2));
-      const lineTotal = Number(
-        (taxableValue + (isReverseCharge ? 0 : cgst + sgst + igst + cess)).toFixed(2),
+
+      const cgst = isInterState
+        ? 0
+        : Number(
+            ((taxableValue * (taxRate / 2)) / 100).toFixed(2),
+          );
+
+      const sgst = isInterState
+        ? 0
+        : Number(
+            ((taxableValue * (taxRate / 2)) / 100).toFixed(2),
+          );
+
+      const igst = isInterState
+        ? Number(
+            ((taxableValue * taxRate) / 100).toFixed(2),
+          )
+        : 0;
+
+      const cess = Number(
+        ((taxableValue * cessRate) / 100).toFixed(2),
       );
+
+      const lineTotal = Number(
+        (
+          taxableValue +
+          (isReverseCharge ? 0 : cgst + sgst + igst + cess)
+        ).toFixed(2),
+      );
+
       finalCgst += cgst;
       finalSgst += sgst;
       finalIgst += igst;
       finalCess += cess;
       netBeforeRounding += lineTotal;
+
       return {
         ...item,
         taxable_value: taxableValue,
-        discount_amount: Number((Number(item.discount_amount) + discountShare).toFixed(2)),
+        discount_amount: Number(
+          (Number(item.discount_amount) + discountShare).toFixed(2),
+        ),
         cgst_amount: cgst,
         sgst_amount: sgst,
         igst_amount: igst,
@@ -848,22 +1641,36 @@ export class InvoicesService {
       };
     });
 
-    const finalTaxable = Math.max(0, Number((totalTaxable - invoiceDiscount).toFixed(2)));
+    const finalTaxable = Math.max(
+      0,
+      Number((totalTaxable - invoiceDiscount).toFixed(2)),
+    );
+
     netBeforeRounding = Number(netBeforeRounding.toFixed(2));
 
-    // Configured Rounding (Round to nearest integer)
     const roundedTotal = Math.round(netBeforeRounding);
+
     if (roundedTotal <= 0) {
-      throw new BadRequestException('Invoice total must be greater than zero.');
+      throw new BadRequestException(
+        'Invoice total must be greater than zero.',
+      );
     }
+
     if (roundedTotal > 500000) {
-      throw new BadRequestException('Invoice total cannot exceed ₹5,00,000.');
+      throw new BadRequestException(
+        'Invoice total cannot exceed ₹5,00,000.',
+      );
     }
-    const roundingAdjustment = Number((roundedTotal - netBeforeRounding).toFixed(2));
+
+    const roundingAdjustment = Number(
+      (roundedTotal - netBeforeRounding).toFixed(2),
+    );
 
     return {
       subtotal: Number(subtotal.toFixed(2)),
-      discountAmount: Number((totalLineDiscount + invoiceDiscount).toFixed(2)),
+      discountAmount: Number(
+        (totalLineDiscount + invoiceDiscount).toFixed(2),
+      ),
       taxableAmount: finalTaxable,
       cgstAmount: Number(finalCgst.toFixed(2)),
       sgstAmount: Number(finalSgst.toFixed(2)),
@@ -875,59 +1682,108 @@ export class InvoicesService {
     };
   }
 
-  async createDraft(dto: CreateInvoiceDto, userId: string): Promise<Invoice> {
+  // --------------------------------------------------
+  // CREATE DRAFT
+  // --------------------------------------------------
+
+  async createDraft(
+    dto: CreateInvoiceDto,
+    userId: string,
+  ): Promise<Invoice> {
     if (!dto.customer_id) {
       throw new BadRequestException('Customer is mandatory.');
     }
+
     if (!dto.invoice_date) {
       throw new BadRequestException('Invoice Date is mandatory.');
     }
+
     if (!dto.due_date) {
       throw new BadRequestException('Due Date is mandatory.');
     }
+
     const invoiceDate = new Date(dto.invoice_date);
     const dueDate = new Date(dto.due_date);
+
     if (
       Number.isNaN(invoiceDate.getTime()) ||
       Number.isNaN(dueDate.getTime())
     ) {
-      throw new BadRequestException('Due Date must be later than Invoice Date.');
+      throw new BadRequestException(
+        'Due Date must be later than Invoice Date.',
+      );
     }
+
     if (!dto.place_of_supply) {
       throw new BadRequestException('Place of Supply is mandatory.');
     }
 
     const activeFy = await this.companyService.getActiveFinancialYear();
-    if (!activeFy) throw new BadRequestException('No active financial year found');
-    this.validateDateWithinFinancialYear(dto.invoice_date, 'Invoice Date', activeFy);
-    this.validateDateWithinFinancialYear(dto.due_date, 'Due Date', activeFy);
-    this.validateDateWithinFinancialYear(dto.supply_date || dto.invoice_date, 'Supply Date', activeFy);
-    if (this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)) {
-      throw new BadRequestException('Due Date must be later than Invoice Date.');
+
+    if (!activeFy) {
+      throw new BadRequestException(
+        'No active financial year found',
+      );
     }
 
-    const customer = await this.customerRepository.findOne({ where: { id: dto.customer_id } });
-    if (!customer) throw new BadRequestException('Customer not found');
+    this.validateDateWithinFinancialYear(
+      dto.invoice_date,
+      'Invoice Date',
+      activeFy,
+    );
+
+    this.validateDateWithinFinancialYear(
+      dto.due_date,
+      'Due Date',
+      activeFy,
+    );
+
+    this.validateDateWithinFinancialYear(
+      dto.supply_date || dto.invoice_date,
+      'Supply Date',
+      activeFy,
+    );
+
+    if (
+      this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)
+    ) {
+      throw new BadRequestException(
+        'Due Date must be later than Invoice Date.',
+      );
+    }
+
+    const customer = await this.customerRepository.findOne({
+      where: { id: dto.customer_id },
+    });
+
+    if (!customer) {
+      throw new BadRequestException('Customer not found');
+    }
 
     const companySettings = await this.companyService.getSettings();
+
     const isInterState = this.isInterStateSupply(
       dto.place_of_supply,
       customer.state,
       companySettings.state_code,
     );
 
-    const calculated = await this.calculateTotals(dto, !!isInterState);
+    const calculated = await this.calculateTotals(
+      dto,
+      !!isInterState,
+    );
 
-    // Temporary draft invoice number - Drafts do NOT consume statutory final invoice numbers
     const draftNumber = `DRAFT-${Date.now().toString().slice(-6)}`;
 
     const invoice = this.invoiceRepository.create({
       invoice_number: draftNumber,
       customer_id: customer.id,
       invoice_date: dto.invoice_date || new Date(),
-      due_date: dto.due_date || new Date(Date.now() + 15 * 86400000),
+      due_date:
+        dto.due_date || new Date(Date.now() + 15 * 86400000),
       supply_date: dto.supply_date || dto.invoice_date || new Date(),
-      place_of_supply: dto.place_of_supply || customer.state || 'Tamil Nadu',
+      place_of_supply:
+        dto.place_of_supply || customer.state || 'Tamil Nadu',
       is_reverse_charge: !!dto.is_reverse_charge,
       subtotal: calculated.subtotal,
       discount_amount: calculated.discountAmount,
@@ -947,17 +1803,26 @@ export class InvoicesService {
       created_by_id: userId,
     });
 
-    const saved = await this.dataSource.transaction(async (manager) => {
-      const savedInvoice = await manager.save(Invoice, invoice);
-      const createdItems = calculated.itemsToSave.map((item) =>
-        manager.create(InvoiceItem, {
-          ...item,
-          invoice_id: savedInvoice.id,
-        }),
-      );
-      await manager.save(InvoiceItem, createdItems);
-      return savedInvoice;
-    });
+    const saved = await this.dataSource.transaction(
+      async (manager) => {
+        const savedInvoice = await manager.save(
+          Invoice,
+          invoice,
+        );
+
+        const createdItems = calculated.itemsToSave.map(
+          (item) =>
+            manager.create(InvoiceItem, {
+              ...item,
+              invoice_id: savedInvoice.id,
+            }),
+        );
+
+        await manager.save(InvoiceItem, createdItems);
+
+        return savedInvoice;
+      },
+    );
 
     await this.auditService.log({
       user_id: userId,
@@ -974,70 +1839,139 @@ export class InvoicesService {
     return this.findById(saved.id);
   }
 
-  /**
-   * Update draft invoice.
-   * Rule: Posted invoice numbers cannot be edited; only drafts can be updated.
-   */
-  async updateDraft(id: string, dto: UpdateInvoiceDto, userId: string): Promise<Invoice> {
+  // --------------------------------------------------
+  // UPDATE DRAFT
+  // --------------------------------------------------
+
+  async updateDraft(
+    id: string,
+    dto: UpdateInvoiceDto,
+    userId: string,
+  ): Promise<Invoice> {
     const invoice = await this.findById(id);
+
     if (invoice.status !== InvoiceStatus.DRAFT) {
-      throw new BadRequestException('Posted or cancelled invoices cannot be edited. Issued invoices are statutory documents.');
+      throw new BadRequestException(
+        'Posted or cancelled invoices cannot be edited. Issued invoices are statutory documents.',
+      );
     }
 
-    const customer = await this.customerRepository.findOne({ where: { id: dto.customer_id || invoice.customer_id } });
-    if (!customer) throw new BadRequestException('Customer not found');
+    const customer = await this.customerRepository.findOne({
+      where: { id: dto.customer_id || invoice.customer_id },
+    });
+
+    if (!customer) {
+      throw new BadRequestException('Customer not found');
+    }
 
     const companySettings = await this.companyService.getSettings();
-    const placeOfSupply = dto.place_of_supply || invoice.place_of_supply || customer.state;
+
+    const placeOfSupply =
+      dto.place_of_supply ||
+      invoice.place_of_supply ||
+      customer.state;
+
     const isInterState = this.isInterStateSupply(
       placeOfSupply,
       customer.state,
       companySettings.state_code,
     );
-    const activeFy = await this.companyService.getActiveFinancialYear();
-    if (!activeFy) throw new BadRequestException('No active financial year found');
 
-    const invoiceDate = dto.invoice_date ? new Date(dto.invoice_date) : new Date(invoice.invoice_date);
-    const dueDate = dto.due_date ? new Date(dto.due_date) : new Date(invoice.due_date);
+    const activeFy =
+      await this.companyService.getActiveFinancialYear();
+
+    if (!activeFy) {
+      throw new BadRequestException(
+        'No active financial year found',
+      );
+    }
+
+    const invoiceDate = dto.invoice_date
+      ? new Date(dto.invoice_date)
+      : new Date(invoice.invoice_date);
+
+    const dueDate = dto.due_date
+      ? new Date(dto.due_date)
+      : new Date(invoice.due_date);
+
     if (
       Number.isNaN(invoiceDate.getTime()) ||
       Number.isNaN(dueDate.getTime())
     ) {
-      throw new BadRequestException('Due Date must be later than Invoice Date.');
+      throw new BadRequestException(
+        'Due Date must be later than Invoice Date.',
+      );
     }
-    const supplyDate = dto.supply_date ? new Date(dto.supply_date) : invoice.supply_date || invoiceDate;
-    this.validateDateWithinFinancialYear(invoiceDate, 'Invoice Date', activeFy);
-    this.validateDateWithinFinancialYear(dueDate, 'Due Date', activeFy);
-    this.validateDateWithinFinancialYear(supplyDate, 'Supply Date', activeFy);
-    if (this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)) {
-      throw new BadRequestException('Due Date must be later than Invoice Date.');
+
+    const supplyDate = dto.supply_date
+      ? new Date(dto.supply_date)
+      : invoice.supply_date || invoiceDate;
+
+    this.validateDateWithinFinancialYear(
+      invoiceDate,
+      'Invoice Date',
+      activeFy,
+    );
+
+    this.validateDateWithinFinancialYear(
+      dueDate,
+      'Due Date',
+      activeFy,
+    );
+
+    this.validateDateWithinFinancialYear(
+      supplyDate,
+      'Supply Date',
+      activeFy,
+    );
+
+    if (
+      this.toDateOnly(dueDate) <= this.toDateOnly(invoiceDate)
+    ) {
+      throw new BadRequestException(
+        'Due Date must be later than Invoice Date.',
+      );
     }
 
     const existingLineDiscount = (invoice.items || []).reduce(
-      (total, item) => total + (Number(item.discount_amount) || 0),
+      (total, item) =>
+        total + (Number(item.discount_amount) || 0),
       0,
     );
+
     const normalizedDto = {
       ...dto,
-      items: dto.items || (invoice.items || []).map((item) => ({
-        description: item.description,
-        hsn_sac: item.hsn_sac,
-        quantity: item.quantity,
-        unit: item.unit,
-        unit_price: item.unit_price,
-        discount_percent: item.discount_percent,
-        discount_amount: item.discount_amount,
-        tax_rate: item.tax_rate,
-        cess_rate: item.cess_rate,
-      })),
+      items:
+        dto.items ||
+        (invoice.items || []).map((item) => ({
+          description: item.description,
+          hsn_sac: item.hsn_sac,
+          quantity: item.quantity,
+          unit: item.unit,
+          unit_price: item.unit_price,
+          discount_percent: item.discount_percent,
+          discount_amount: item.discount_amount,
+          tax_rate: item.tax_rate,
+          cess_rate: item.cess_rate,
+        })),
       discount_amount:
         dto.discount_amount !== undefined
           ? dto.discount_amount
-          : Math.max(0, Number(invoice.discount_amount) - existingLineDiscount),
+          : Math.max(
+              0,
+              Number(invoice.discount_amount) -
+                existingLineDiscount,
+            ),
       is_reverse_charge:
-        dto.is_reverse_charge !== undefined ? !!dto.is_reverse_charge : invoice.is_reverse_charge,
+        dto.is_reverse_charge !== undefined
+          ? !!dto.is_reverse_charge
+          : invoice.is_reverse_charge,
     };
-    const calculated = await this.calculateTotals(normalizedDto, !!isInterState);
+
+    const calculated = await this.calculateTotals(
+      normalizedDto,
+      !!isInterState,
+    );
 
     invoice.customer_id = customer.id;
     invoice.invoice_date = invoiceDate;
@@ -1056,21 +1990,35 @@ export class InvoicesService {
     invoice.total_amount = calculated.totalAmount;
     invoice.rounding_adjustment = calculated.roundingAdjustment;
     invoice.balance_due = calculated.totalAmount;
-    invoice.notes = dto.notes !== undefined ? dto.notes : invoice.notes;
-    invoice.terms = dto.terms !== undefined ? dto.terms : invoice.terms;
+    invoice.notes =
+      dto.notes !== undefined ? dto.notes : invoice.notes;
+    invoice.terms =
+      dto.terms !== undefined ? dto.terms : invoice.terms;
 
-    const saved = await this.dataSource.transaction(async (manager) => {
-      await manager.delete(InvoiceItem, { invoice_id: invoice.id });
-      const savedInvoice = await manager.save(Invoice, invoice);
-      const createdItems = calculated.itemsToSave.map((item) =>
-        manager.create(InvoiceItem, {
-          ...item,
-          invoice_id: savedInvoice.id,
-        }),
-      );
-      await manager.save(InvoiceItem, createdItems);
-      return savedInvoice;
-    });
+    const saved = await this.dataSource.transaction(
+      async (manager) => {
+        await manager.delete(InvoiceItem, {
+          invoice_id: invoice.id,
+        });
+
+        const savedInvoice = await manager.save(
+          Invoice,
+          invoice,
+        );
+
+        const createdItems = calculated.itemsToSave.map(
+          (item) =>
+            manager.create(InvoiceItem, {
+              ...item,
+              invoice_id: savedInvoice.id,
+            }),
+        );
+
+        await manager.save(InvoiceItem, createdItems);
+
+        return savedInvoice;
+      },
+    );
 
     await this.auditService.log({
       user_id: userId,
@@ -1086,10 +2034,20 @@ export class InvoicesService {
     return this.findById(saved.id);
   }
 
-  async deleteDraft(id: string, userId: string): Promise<{ success: boolean }> {
+  // --------------------------------------------------
+  // DELETE DRAFT
+  // --------------------------------------------------
+
+  async deleteDraft(
+    id: string,
+    userId: string,
+  ): Promise<{ success: boolean }> {
     const invoice = await this.findById(id);
+
     if (invoice.status !== InvoiceStatus.DRAFT) {
-      throw new BadRequestException('Only DRAFT invoices can be deleted');
+      throw new BadRequestException(
+        'Only DRAFT invoices can be deleted',
+      );
     }
 
     await this.auditService.log({
@@ -1097,286 +2055,447 @@ export class InvoicesService {
       action: 'INVOICE_DRAFT_DELETED',
       entity_type: 'INVOICE',
       entity_id: invoice.id,
-      old_values: { invoice_number: invoice.invoice_number, total: invoice.total_amount },
+      old_values: {
+        invoice_number: invoice.invoice_number,
+        total: invoice.total_amount,
+      },
     });
 
-    await this.itemRepository.delete({ invoice_id: invoice.id });
-    await this.invoiceRepository.delete({ id: invoice.id });
+    await this.itemRepository.delete({
+      invoice_id: invoice.id,
+    });
+
+    await this.invoiceRepository.delete({
+      id: invoice.id,
+    });
 
     return { success: true };
   }
 
-  /**
-   * Post Invoice -> Assign official unique statutory financial-year number
-   * and post balanced double-entry Journal Entry into ledger.
-   */
-  async postInvoice(id: string, userId: string): Promise<Invoice> {
+  // --------------------------------------------------
+  // POST INVOICE + NOTIFICATION
+  // --------------------------------------------------
+
+  async postInvoice(
+    id: string,
+    userId: string,
+  ): Promise<Invoice> {
     let invoice = await this.findById(id);
+
     if (invoice.status !== InvoiceStatus.DRAFT) {
-      if (invoice.journal_entry_id && invoice.status !== InvoiceStatus.CANCELLED) {
+      if (
+        invoice.journal_entry_id &&
+        invoice.status !== InvoiceStatus.CANCELLED
+      ) {
         return invoice;
       }
-      throw new BadRequestException('Only DRAFT invoices can be posted');
-    }
 
-    return this.dataSource.transaction(async (manager) => {
-      const activeFy = await manager.findOne(FinancialYear, {
-        where: { status: FinancialYearStatus.ACTIVE },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!activeFy) throw new BadRequestException('No active financial year found');
-
-      const lockedInvoice = await manager.findOne(Invoice, {
-        where: { id },
-        relations: ['customer'],
-        lock: { mode: 'pessimistic_write', tables: ['invoices'] },
-      });
-      if (!lockedInvoice) {
-        throw new NotFoundException('Invoice not found');
-      }
-      if (lockedInvoice.status !== InvoiceStatus.DRAFT) {
-        if (lockedInvoice.journal_entry_id && lockedInvoice.status !== InvoiceStatus.CANCELLED) {
-          return lockedInvoice;
-        }
-        throw new BadRequestException('Only DRAFT invoices can be posted');
-      }
-      invoice = lockedInvoice;
-
-      this.validateDateWithinFinancialYear(invoice.invoice_date, 'Invoice Date', activeFy);
-      this.validateDateWithinFinancialYear(invoice.due_date, 'Due Date', activeFy);
-      this.validateDateWithinFinancialYear(
-        invoice.supply_date || invoice.invoice_date,
-        'Supply Date',
-        activeFy,
+      throw new BadRequestException(
+        'Only DRAFT invoices can be posted',
       );
-
-      // 1. Generate a sequence while holding the active FY row lock.
-      const count = await manager
-        .createQueryBuilder(Invoice, 'inv')
-        .where('inv.status != :status', { status: InvoiceStatus.DRAFT })
-        .andWhere('inv.financial_year_id = :fyId', { fyId: activeFy.id })
-        .getCount();
-
-      const statutoryNumber = `DZT/INV/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
-      invoice.financial_year_id = activeFy.id;
-
-      // 2. Fetch Control Accounts
-      const arAccount = await this.accountingService.getAccountByCode('1100'); // Accounts Receivable
-      const revenueAccount = await this.accountingService.getAccountByCode('4000'); // Service Revenue
-      const cgstAccount = invoice.is_reverse_charge
-        ? null
-        : await this.accountingService.getAccountByCode('2100'); // Output CGST
-      const sgstAccount = invoice.is_reverse_charge
-        ? null
-        : await this.accountingService.getAccountByCode('2101'); // Output SGST
-      const igstAccount = invoice.is_reverse_charge
-        ? null
-        : await this.accountingService.getAccountByCode('2102'); // Output IGST
-      const cessAccount = invoice.is_reverse_charge
-        ? null
-        : await this.accountingService.getAccountByCode('2103'); // Output GST Cess
-
-      if (!arAccount || !revenueAccount) {
-        throw new BadRequestException('Essential chart of accounts (1100, 4000) not configured');
-      }
-
-      // Build balanced journal lines
-      const journalLines: { account_id: string; debit: number; credit: number }[] = [];
-
-      // Debit AR for invoice total
-      journalLines.push({
-        account_id: arAccount.id,
-        debit: Number(invoice.total_amount),
-        credit: 0,
-      });
-
-      // Credit Service Revenue for taxable amount
-      journalLines.push({
-        account_id: revenueAccount.id,
-        debit: 0,
-        credit: invoice.is_reverse_charge
-          ? Number(invoice.total_amount)
-          : Number(invoice.taxable_amount) + Number(invoice.rounding_adjustment || 0),
-      });
-
-      // Credit Output GST
-      if (Number(invoice.cgst_amount) > 0 && cgstAccount) {
-        journalLines.push({
-          account_id: cgstAccount.id,
-          debit: 0,
-          credit: Number(invoice.cgst_amount),
-        });
-      }
-      if (Number(invoice.sgst_amount) > 0 && sgstAccount) {
-        journalLines.push({
-          account_id: sgstAccount.id,
-          debit: 0,
-          credit: Number(invoice.sgst_amount),
-        });
-      }
-      if (Number(invoice.igst_amount) > 0 && igstAccount) {
-        journalLines.push({
-          account_id: igstAccount.id,
-          debit: 0,
-          credit: Number(invoice.igst_amount),
-        });
-      }
-      if (Number(invoice.cess_amount) > 0) {
-        if (!cessAccount) {
-          throw new BadRequestException('Output GST Cess account (2103) is not configured.');
-        }
-        journalLines.push({
-          account_id: cessAccount.id,
-          debit: 0,
-          credit: Number(invoice.cess_amount),
-        });
-      }
-
-      // Post Journal Entry through accounting engine
-      const journalEntry = await this.accountingService.postJournalEntry({
-        narration: `Sales Invoice ${statutoryNumber} to ${invoice.customer?.name || 'Customer'}`,
-        posting_date: invoice.invoice_date,
-        source_type: JournalSourceType.INVOICE,
-        source_id: invoice.id,
-        financial_year_id: invoice.financial_year_id,
-        created_by_id: userId,
-        idempotency_key: `invoice-post:${invoice.id}`,
-        lines: journalLines,
-      }, manager);
-
-      // Update invoice to POSTED
-      const oldDraftNumber = invoice.invoice_number;
-      invoice.invoice_number = statutoryNumber;
-      invoice.status = InvoiceStatus.POSTED;
-      invoice.journal_entry_id = journalEntry?.id || null;
-      await manager.save(invoice);
-
-      await this.auditService.log({
-        user_id: userId,
-        action: 'INVOICE_POSTED',
-        entity_type: 'INVOICE',
-        entity_id: invoice.id,
-        old_values: { invoice_number: oldDraftNumber, status: InvoiceStatus.DRAFT },
-        new_values: {
-          statutory_invoice_number: statutoryNumber,
-          journal_entry_id: journalEntry?.id || null,
-          total_amount: invoice.total_amount,
-        },
-      });
-
-      return invoice;
-    });
-  }
-
-  /**
-   * Cancel Invoice through controlled accounting entries.
-   * Cancelling reverses the journal entry so cancelled invoices do not count as revenue.
-   * Cancellations remain in the audit trail.
-   */
-  async cancelInvoice(id: string, reason: string, userId: string): Promise<Invoice> {
-    const cancellationReason = typeof reason === 'string' ? reason.trim() : '';
-    if (!cancellationReason) {
-      throw new BadRequestException('A cancellation reason is required.');
     }
 
-    return this.dataSource.transaction(async (manager) => {
-      const lockedPaymentIds =
-        await this.receivablesService.lockInvoicePaymentReceiptsForCancellation(
-          id,
-          manager,
+    let postedAuditLogId: string | null = null;
+
+    const postedInvoice = await this.dataSource.transaction(
+      async (manager) => {
+        const activeFy = await manager.findOne(FinancialYear, {
+          where: { status: FinancialYearStatus.ACTIVE },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!activeFy) {
+          throw new BadRequestException(
+            'No active financial year found',
+          );
+        }
+
+        const lockedInvoice = await manager.findOne(Invoice, {
+          where: { id },
+          relations: ['customer'],
+          lock: {
+            mode: 'pessimistic_write',
+            tables: ['invoices'],
+          },
+        });
+
+        if (!lockedInvoice) {
+          throw new NotFoundException('Invoice not found');
+        }
+
+        if (lockedInvoice.status !== InvoiceStatus.DRAFT) {
+          if (
+            lockedInvoice.journal_entry_id &&
+            lockedInvoice.status !== InvoiceStatus.CANCELLED
+          ) {
+            return lockedInvoice;
+          }
+
+          throw new BadRequestException(
+            'Only DRAFT invoices can be posted',
+          );
+        }
+
+        invoice = lockedInvoice;
+
+        this.validateDateWithinFinancialYear(
+          invoice.invoice_date,
+          'Invoice Date',
+          activeFy,
         );
-      const invoice = await manager.findOne(Invoice, {
-        where: { id },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!invoice) {
-        throw new NotFoundException('Invoice not found');
-      }
-      if (invoice.status === InvoiceStatus.CANCELLED) {
-        throw new BadRequestException('Invoice is already cancelled');
-      }
 
-      const previousStatus = invoice.status;
-      if (
-        invoice.status !== InvoiceStatus.DRAFT &&
-        !invoice.journal_entry_id
-      ) {
-        throw new BadRequestException(
-          'Posted invoice does not have a journal entry to reverse.',
-        );
-      }
-
-      const cancellationDate = new Date();
-      const releasedAllocations =
-        await this.receivablesService.releaseInvoiceAllocationsForCancellation(
-          invoice,
-          userId,
-          cancellationDate,
-          manager,
-          lockedPaymentIds,
+        this.validateDateWithinFinancialYear(
+          invoice.due_date,
+          'Due Date',
+          activeFy,
         );
 
-      if (invoice.journal_entry_id) {
-        await this.accountingService.reverseJournalEntry(
-          invoice.journal_entry_id,
-          userId,
-          `Invoice cancelled: ${cancellationReason}`,
-          manager,
+        this.validateDateWithinFinancialYear(
+          invoice.supply_date || invoice.invoice_date,
+          'Supply Date',
+          activeFy,
         );
-      }
 
-      invoice.status = InvoiceStatus.CANCELLED;
-      const saved = await manager.save(Invoice, invoice);
+        // Generate statutory invoice number.
+        const count = await manager
+          .createQueryBuilder(Invoice, 'inv')
+          .where('inv.status != :status', {
+            status: InvoiceStatus.DRAFT,
+          })
+          .andWhere('inv.financial_year_id = :fyId', {
+            fyId: activeFy.id,
+          })
+          .getCount();
 
-      await this.auditService.log(
-        {
+        const statutoryNumber =
+          `DZT/INV/${activeFy.name}/${String(count + 1).padStart(4, '0')}`;
+
+        invoice.financial_year_id = activeFy.id;
+
+        // Fetch accounting control accounts.
+        const arAccount =
+          await this.accountingService.getAccountByCode('1100');
+
+        const revenueAccount =
+          await this.accountingService.getAccountByCode('4000');
+
+        const cgstAccount = invoice.is_reverse_charge
+          ? null
+          : await this.accountingService.getAccountByCode('2100');
+
+        const sgstAccount = invoice.is_reverse_charge
+          ? null
+          : await this.accountingService.getAccountByCode('2101');
+
+        const igstAccount = invoice.is_reverse_charge
+          ? null
+          : await this.accountingService.getAccountByCode('2102');
+
+        const cessAccount = invoice.is_reverse_charge
+          ? null
+          : await this.accountingService.getAccountByCode('2103');
+
+        if (!arAccount || !revenueAccount) {
+          throw new BadRequestException(
+            'Essential chart of accounts (1100, 4000) not configured',
+          );
+        }
+
+        const journalLines: {
+          account_id: string;
+          debit: number;
+          credit: number;
+        }[] = [];
+
+        // Debit Accounts Receivable.
+        journalLines.push({
+          account_id: arAccount.id,
+          debit: Number(invoice.total_amount),
+          credit: 0,
+        });
+
+        // Credit Service Revenue.
+        journalLines.push({
+          account_id: revenueAccount.id,
+          debit: 0,
+          credit: invoice.is_reverse_charge
+            ? Number(invoice.total_amount)
+            : Number(invoice.taxable_amount) +
+              Number(invoice.rounding_adjustment || 0),
+        });
+
+        // Credit Output GST.
+        if (Number(invoice.cgst_amount) > 0 && cgstAccount) {
+          journalLines.push({
+            account_id: cgstAccount.id,
+            debit: 0,
+            credit: Number(invoice.cgst_amount),
+          });
+        }
+
+        if (Number(invoice.sgst_amount) > 0 && sgstAccount) {
+          journalLines.push({
+            account_id: sgstAccount.id,
+            debit: 0,
+            credit: Number(invoice.sgst_amount),
+          });
+        }
+
+        if (Number(invoice.igst_amount) > 0 && igstAccount) {
+          journalLines.push({
+            account_id: igstAccount.id,
+            debit: 0,
+            credit: Number(invoice.igst_amount),
+          });
+        }
+
+        if (Number(invoice.cess_amount) > 0) {
+          if (!cessAccount) {
+            throw new BadRequestException(
+              'Output GST Cess account (2103) is not configured.',
+            );
+          }
+
+          journalLines.push({
+            account_id: cessAccount.id,
+            debit: 0,
+            credit: Number(invoice.cess_amount),
+          });
+        }
+
+        // Post journal entry through accounting engine.
+        const journalEntry =
+          await this.accountingService.postJournalEntry(
+            {
+              narration: `Sales Invoice ${statutoryNumber} to ${invoice.customer?.name || 'Customer'}`,
+              posting_date: invoice.invoice_date,
+              source_type: JournalSourceType.INVOICE,
+              source_id: invoice.id,
+              financial_year_id: invoice.financial_year_id,
+              created_by_id: userId,
+              idempotency_key: `invoice-post:${invoice.id}`,
+              lines: journalLines,
+            },
+            manager,
+          );
+
+        // Update invoice to POSTED.
+        const oldDraftNumber = invoice.invoice_number;
+
+        invoice.invoice_number = statutoryNumber;
+        invoice.status = InvoiceStatus.POSTED;
+        invoice.journal_entry_id = journalEntry?.id || null;
+
+        await manager.save(invoice);
+
+        const auditLog = await this.auditService.log({
           user_id: userId,
-          action: 'INVOICE_CANCELLED',
+          action: 'INVOICE_POSTED',
           entity_type: 'INVOICE',
           entity_id: invoice.id,
           old_values: {
-            status: previousStatus,
-            amount_paid: Number(invoice.amount_paid) || 0,
-            balance_due: Number(invoice.balance_due) || 0,
+            invoice_number: oldDraftNumber,
+            status: InvoiceStatus.DRAFT,
           },
           new_values: {
-            status: InvoiceStatus.CANCELLED,
-            cancellation_reason: cancellationReason,
-            cancellation_date: cancellationDate.toISOString(),
-            cancelled_by_id: userId,
-            released_payment_allocations:
-              releasedAllocations.released_allocations,
-            released_allocation_total: releasedAllocations.released_total,
-            allocation_reclassification_journal_entry_id:
-              releasedAllocations.reclassification_journal_entry_id,
+            statutory_invoice_number: statutoryNumber,
+            journal_entry_id: journalEntry?.id || null,
+            total_amount: invoice.total_amount,
           },
+        });
+
+        postedAuditLogId = auditLog.id;
+
+        return invoice;
+      },
+    );
+
+    // Send notification only after successful transaction commit.
+    // If the invoice was already posted, postedAuditLogId remains null.
+    if (postedAuditLogId) {
+      await this.notificationsService.notifyOtherRoleSafely(
+        userId,
+        {
+          title: 'Invoice Posted',
+          message: `Invoice ${postedInvoice.invoice_number} for ${postedInvoice.customer?.name || 'a customer'} has been posted successfully.`,
+          type: 'INVOICE_POSTED',
+          module: 'invoices',
+          related_record_id: postedInvoice.id,
+          event_key: `audit:${postedAuditLogId}:notification`,
         },
-        manager,
       );
-      return saved;
-    });
+    }
+
+    return postedInvoice;
   }
 
-  /**
-   * Issue Credit Note against invoice through controlled accounting entries.
-   * Standard format: DZT/CN/2026-27/0001
-   * Controlled entries:
-   * Debit: Revenue / Sales Return (4000)
-   * Debit: Output CGST (2100) / SGST (2101) / IGST (2102)
-   * Credit: Accounts Receivable (1100)
-   */
-  async createCreditNote(invoiceId: string, dto: CreateCreditNoteDto, userId: string): Promise<CreditNote> {
-    const invoice = await this.findById(invoiceId);
-    if (invoice.status === InvoiceStatus.DRAFT || invoice.status === InvoiceStatus.CANCELLED) {
-      throw new BadRequestException('Credit notes can only be issued against posted invoices');
-    }
-    if (!dto.reason?.trim() || dto.reason.trim().length < 3) {
-      throw new BadRequestException('A credit note reason of at least 3 characters is required.');
+  // --------------------------------------------------
+  // CANCEL INVOICE + NOTIFICATION
+  // --------------------------------------------------
+
+  async cancelInvoice(
+    id: string,
+    reason: string,
+    userId: string,
+  ): Promise<Invoice> {
+    const cancellationReason =
+      typeof reason === 'string' ? reason.trim() : '';
+
+    if (!cancellationReason) {
+      throw new BadRequestException(
+        'A cancellation reason is required.',
+      );
     }
 
-    const activeFy = await this.companyService.getActiveFinancialYear();
+    let cancellationAuditLogId: string | null = null;
+
+    const cancelledInvoice = await this.dataSource.transaction(
+      async (manager) => {
+        const lockedPaymentIds =
+          await this.receivablesService.lockInvoicePaymentReceiptsForCancellation(
+            id,
+            manager,
+          );
+
+        const invoice = await manager.findOne(Invoice, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!invoice) {
+          throw new NotFoundException('Invoice not found');
+        }
+
+        if (invoice.status === InvoiceStatus.CANCELLED) {
+          throw new BadRequestException(
+            'Invoice is already cancelled',
+          );
+        }
+
+        const previousStatus = invoice.status;
+
+        if (
+          invoice.status !== InvoiceStatus.DRAFT &&
+          !invoice.journal_entry_id
+        ) {
+          throw new BadRequestException(
+            'Posted invoice does not have a journal entry to reverse.',
+          );
+        }
+
+        const cancellationDate = new Date();
+
+        const releasedAllocations =
+          await this.receivablesService.releaseInvoiceAllocationsForCancellation(
+            invoice,
+            userId,
+            cancellationDate,
+            manager,
+            lockedPaymentIds,
+          );
+
+        if (invoice.journal_entry_id) {
+          await this.accountingService.reverseJournalEntry(
+            invoice.journal_entry_id,
+            userId,
+            `Invoice cancelled: ${cancellationReason}`,
+            manager,
+          );
+        }
+
+        invoice.status = InvoiceStatus.CANCELLED;
+
+        const saved = await manager.save(Invoice, invoice);
+
+        const auditLog = await this.auditService.log(
+          {
+            user_id: userId,
+            action: 'INVOICE_CANCELLED',
+            entity_type: 'INVOICE',
+            entity_id: invoice.id,
+            old_values: {
+              status: previousStatus,
+              amount_paid: Number(invoice.amount_paid) || 0,
+              balance_due: Number(invoice.balance_due) || 0,
+            },
+            new_values: {
+              status: InvoiceStatus.CANCELLED,
+              cancellation_reason: cancellationReason,
+              cancellation_date: cancellationDate.toISOString(),
+              cancelled_by_id: userId,
+              released_payment_allocations:
+                releasedAllocations.released_allocations,
+              released_allocation_total:
+                releasedAllocations.released_total,
+              allocation_reclassification_journal_entry_id:
+                releasedAllocations.reclassification_journal_entry_id,
+            },
+          },
+          manager,
+        );
+
+        // Only notify for previously posted invoices.
+        // Draft cancellation does not affect the ledger.
+        if (previousStatus !== InvoiceStatus.DRAFT) {
+          cancellationAuditLogId = auditLog.id;
+        }
+
+        return saved;
+      },
+    );
+
+    // Send notification only after successful transaction commit.
+    if (cancellationAuditLogId) {
+      await this.notificationsService.notifyOtherRoleSafely(
+        userId,
+        {
+          title: 'Invoice Cancelled',
+          message: `Invoice ${cancelledInvoice.invoice_number} has been cancelled.`,
+          type: 'INVOICE_CANCELLED',
+          module: 'invoices',
+          related_record_id: cancelledInvoice.id,
+          event_key: `audit:${cancellationAuditLogId}:notification`,
+        },
+      );
+    }
+
+    return cancelledInvoice;
+  }
+
+  // --------------------------------------------------
+  // CREATE CREDIT NOTE
+  // --------------------------------------------------
+
+  
+  async createCreditNote(
+    invoiceId: string,
+    dto: CreateCreditNoteDto,
+    userId: string,
+  ): Promise<CreditNote> {
+    const invoice = await this.findById(invoiceId);
+
+    if (
+      invoice.status === InvoiceStatus.DRAFT ||
+      invoice.status === InvoiceStatus.CANCELLED
+    ) {
+      throw new BadRequestException(
+        'Credit notes can only be issued against posted invoices',
+      );
+    }
+
+    if (!dto.reason?.trim() || dto.reason.trim().length < 3) {
+      throw new BadRequestException(
+        'A credit note reason of at least 3 characters is required.',
+      );
+    }
+
+    const activeFy =
+      await this.companyService.getActiveFinancialYear();
+
     if (!activeFy) {
-      throw new BadRequestException('No active financial year found');
+      throw new BadRequestException(
+        'No active financial year found',
+      );
     }
 
     const fyName = activeFy.name;
@@ -1388,9 +2507,13 @@ export class InvoicesService {
     const cessAmount = Number(dto.cess_amount || 0);
     const totalAmount = Number(dto.total_amount);
     const creditNoteDate = new Date(dto.credit_note_date);
+
     if (Number.isNaN(creditNoteDate.getTime())) {
-      throw new BadRequestException('A valid credit note date is required.');
+      throw new BadRequestException(
+        'A valid credit note date is required.',
+      );
     }
+
     this.validateDateWithinFinancialYear(
       creditNoteDate,
       'Credit Note Date',
@@ -1398,163 +2521,265 @@ export class InvoicesService {
     );
 
     if (
-      [taxableAmount, cgstAmount, sgstAmount, igstAmount, cessAmount, totalAmount]
-        .some((value) => !Number.isFinite(value) || value < 0) ||
+      [
+        taxableAmount,
+        cgstAmount,
+        sgstAmount,
+        igstAmount,
+        cessAmount,
+        totalAmount,
+      ].some(
+        (value) => !Number.isFinite(value) || value < 0,
+      ) ||
       totalAmount <= 0
     ) {
-      throw new BadRequestException('Credit note amounts must be valid non-negative values and the total must be greater than zero.');
-    }
-    const calculatedTotal = Number(
-      (taxableAmount + cgstAmount + sgstAmount + igstAmount + cessAmount).toFixed(2),
-    );
-    if (Math.round(calculatedTotal * 100) !== Math.round(totalAmount * 100)) {
-      throw new BadRequestException('Credit note total must equal taxable value plus applicable taxes.');
-    }
-    if (totalAmount > Number(invoice.balance_due)) {
       throw new BadRequestException(
-        `Credit note total (â‚¹${totalAmount}) cannot exceed invoice balance due (â‚¹${invoice.balance_due}).`,
+        'Credit note amounts must be valid non-negative values and the total must be greater than zero.',
       );
     }
 
-    console.log('[DEBUG createCreditNote] invoiceId:', invoiceId, 'invoice.id:', invoice?.id);
-    return this.dataSource.transaction(async (manager) => {
-      // 1. Generate sequential Credit Note statutory number
-      const cnCount = await manager
-        .createQueryBuilder(CreditNote, 'cn')
-        .where('cn.financial_year_id = :fyId', { fyId: activeFy.id })
-        .getCount();
+    const calculatedTotal = Number(
+      (
+        taxableAmount +
+        cgstAmount +
+        sgstAmount +
+        igstAmount +
+        cessAmount
+      ).toFixed(2),
+    );
 
-      const creditNoteNumber = `DZT/CN/${fyName}/${String(cnCount + 1).padStart(4, '0')}`;
+    if (
+      Math.round(calculatedTotal * 100) !==
+      Math.round(totalAmount * 100)
+    ) {
+      throw new BadRequestException(
+        'Credit note total must equal taxable value plus applicable taxes.',
+      );
+    }
 
-      // 2. Controlled accounting entries
-      const arAccount = await this.accountingService.getAccountByCode('1100'); // Accounts Receivable
-      const revenueAccount = await this.accountingService.getAccountByCode('4000'); // Service Revenue
-      const cgstAccount = await this.accountingService.getAccountByCode('2100');
-      const sgstAccount = await this.accountingService.getAccountByCode('2101');
-      const igstAccount = await this.accountingService.getAccountByCode('2102');
-      const cessAccount = await this.accountingService.getAccountByCode('2103');
+    if (totalAmount > Number(invoice.balance_due)) {
+      throw new BadRequestException(
+        `Credit note total (₹${totalAmount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
+      );
+    }
 
-      const journalLines: { account_id: string; debit: number; credit: number }[] = [];
+    let creditNoteAuditLogId: string | null = null;
 
-      // Debit Revenue / Sales Return for taxable portion
-      journalLines.push({
-        account_id: revenueAccount.id,
-        debit: taxableAmount,
-        credit: 0,
-      });
+    const savedCreditNote = await this.dataSource.transaction(
+      async (manager) => {
+        const cnCount = await manager
+          .createQueryBuilder(CreditNote, 'cn')
+          .where('cn.financial_year_id = :fyId', {
+            fyId: activeFy.id,
+          })
+          .getCount();
 
-      // Debit GST accounts
-      if (cgstAmount > 0 && cgstAccount) {
+        const creditNoteNumber =
+          `DZT/CN/${fyName}/${String(cnCount + 1).padStart(4, '0')}`;
+
+        const arAccount =
+          await this.accountingService.getAccountByCode('1100');
+
+        const revenueAccount =
+          await this.accountingService.getAccountByCode('4000');
+
+        const cgstAccount =
+          await this.accountingService.getAccountByCode('2100');
+
+        const sgstAccount =
+          await this.accountingService.getAccountByCode('2101');
+
+        const igstAccount =
+          await this.accountingService.getAccountByCode('2102');
+
+        const cessAccount =
+          await this.accountingService.getAccountByCode('2103');
+
+        const journalLines: {
+          account_id: string;
+          debit: number;
+          credit: number;
+        }[] = [];
+
         journalLines.push({
-          account_id: cgstAccount.id,
-          debit: cgstAmount,
+          account_id: revenueAccount.id,
+          debit: taxableAmount,
           credit: 0,
         });
-      }
-      if (sgstAmount > 0 && sgstAccount) {
-        journalLines.push({
-          account_id: sgstAccount.id,
-          debit: sgstAmount,
-          credit: 0,
-        });
-      }
-      if (igstAmount > 0 && igstAccount) {
-        journalLines.push({
-          account_id: igstAccount.id,
-          debit: igstAmount,
-          credit: 0,
-        });
-      }
-      if (cessAmount > 0) {
-        if (!cessAccount) {
-          throw new BadRequestException('Output GST Cess account (2103) is not configured.');
+
+        if (cgstAmount > 0 && cgstAccount) {
+          journalLines.push({
+            account_id: cgstAccount.id,
+            debit: cgstAmount,
+            credit: 0,
+          });
         }
+
+        if (sgstAmount > 0 && sgstAccount) {
+          journalLines.push({
+            account_id: sgstAccount.id,
+            debit: sgstAmount,
+            credit: 0,
+          });
+        }
+
+        if (igstAmount > 0 && igstAccount) {
+          journalLines.push({
+            account_id: igstAccount.id,
+            debit: igstAmount,
+            credit: 0,
+          });
+        }
+
+        if (cessAmount > 0) {
+          if (!cessAccount) {
+            throw new BadRequestException(
+              'Output GST Cess account (2103) is not configured.',
+            );
+          }
+
+          journalLines.push({
+            account_id: cessAccount.id,
+            debit: cessAmount,
+            credit: 0,
+          });
+        }
+
         journalLines.push({
-          account_id: cessAccount.id,
-          debit: cessAmount,
-          credit: 0,
+          account_id: arAccount.id,
+          debit: 0,
+          credit: totalAmount,
         });
-      }
 
-      // Credit Accounts Receivable
-      journalLines.push({
-        account_id: arAccount.id,
-        debit: 0,
-        credit: totalAmount,
-      });
+        const journalEntry =
+          await this.accountingService.postJournalEntry(
+            {
+              narration: `Credit Note ${creditNoteNumber} against ${invoice.invoice_number}: ${dto.reason || 'Sales Adjustment'}`,
+              posting_date: creditNoteDate,
+              source_type: JournalSourceType.CREDIT_NOTE,
+              source_id: invoice.id,
+              financial_year_id: activeFy.id,
+              created_by_id: userId,
+              lines: journalLines,
+            },
+            manager,
+          );
 
-      const journalEntry = await this.accountingService.postJournalEntry({
-        narration: `Credit Note ${creditNoteNumber} against ${invoice.invoice_number}: ${dto.reason || 'Sales Adjustment'}`,
-        posting_date: creditNoteDate,
-        source_type: JournalSourceType.CREDIT_NOTE,
-        source_id: invoice.id,
-        financial_year_id: activeFy.id,
-        created_by_id: userId,
-        lines: journalLines,
-      }, manager);
+        const creditNote = new CreditNote();
 
-      // 3. Save Credit Note
-      const creditNote = new CreditNote();
-      creditNote.credit_note_number = creditNoteNumber;
-      creditNote.invoice_id = invoice.id;
-      creditNote.invoice = { id: invoice.id } as any;
-      creditNote.customer_id = invoice.customer_id;
-      creditNote.customer = { id: invoice.customer_id } as any;
-      creditNote.credit_note_date = creditNoteDate;
-      creditNote.reason = dto.reason || 'Sales Return / Rate Adjustment';
-      creditNote.taxable_amount = taxableAmount;
-      creditNote.cgst_amount = cgstAmount;
-      creditNote.sgst_amount = sgstAmount;
-      creditNote.igst_amount = igstAmount;
-      creditNote.cess_amount = cessAmount;
-      creditNote.total_amount = totalAmount;
-      creditNote.status = 'POSTED';
-      creditNote.financial_year_id = activeFy.id;
-      creditNote.financial_year = { id: activeFy.id } as any;
-      creditNote.journal_entry_id = journalEntry?.id || null;
-      if (journalEntry) creditNote.journal_entry = { id: journalEntry.id } as any;
-      creditNote.created_by_id = userId;
-      creditNote.created_by = { id: userId } as any;
+        creditNote.credit_note_number = creditNoteNumber;
+        creditNote.invoice_id = invoice.id;
+        creditNote.invoice = { id: invoice.id } as any;
+        creditNote.customer_id = invoice.customer_id;
+        creditNote.customer = { id: invoice.customer_id } as any;
+        creditNote.credit_note_date = creditNoteDate;
+        creditNote.reason =
+          dto.reason || 'Sales Return / Rate Adjustment';
+        creditNote.taxable_amount = taxableAmount;
+        creditNote.cgst_amount = cgstAmount;
+        creditNote.sgst_amount = sgstAmount;
+        creditNote.igst_amount = igstAmount;
+        creditNote.cess_amount = cessAmount;
+        creditNote.total_amount = totalAmount;
+        creditNote.status = 'POSTED';
+        creditNote.financial_year_id = activeFy.id;
+        creditNote.financial_year = { id: activeFy.id } as any;
+        creditNote.journal_entry_id = journalEntry?.id || null;
 
-      const savedCn = await manager.save(CreditNote, creditNote);
+        if (journalEntry) {
+          creditNote.journal_entry = {
+            id: journalEntry.id,
+          } as any;
+        }
 
-      // 4. Update Invoice Balance Due using direct update to avoid relation cascade
-      const newBalance = Math.max(0, Number((Number(invoice.balance_due) - totalAmount).toFixed(2)));
-      const newStatus = newBalance <= 0.01 ? InvoiceStatus.PAID : invoice.status;
-      await manager.update(Invoice, invoice.id, {
-        balance_due: newBalance,
-        status: newStatus,
-      });
+        creditNote.created_by_id = userId;
+        creditNote.created_by = { id: userId } as any;
 
-      await this.auditService.log({
-        user_id: userId,
-        action: 'CREDIT_NOTE_ISSUED',
-        entity_type: 'INVOICE',
-        entity_id: invoice.id,
-        new_values: {
-          credit_note_number: creditNoteNumber,
-          credit_note_id: creditNote.id,
-          amount: totalAmount,
-          reason: dto.reason,
+        const savedCn = await manager.save(
+          CreditNote,
+          creditNote,
+        );
+
+        const newBalance = Math.max(
+          0,
+          Number(
+            (Number(invoice.balance_due) - totalAmount).toFixed(2),
+          ),
+        );
+
+        const newStatus =
+          newBalance <= 0.01
+            ? InvoiceStatus.PAID
+            : invoice.status;
+
+        await manager.update(Invoice, invoice.id, {
+          balance_due: newBalance,
+          status: newStatus,
+        });
+
+        const auditLog = await this.auditService.log({
+          user_id: userId,
+          action: 'CREDIT_NOTE_ISSUED',
+          entity_type: 'INVOICE',
+          entity_id: invoice.id,
+          new_values: {
+            credit_note_number: creditNoteNumber,
+            credit_note_id: savedCn.id,
+            amount: totalAmount,
+            reason: dto.reason,
+          },
+        });
+
+        creditNoteAuditLogId = auditLog.id;
+
+        return savedCn;
+      },
+    );
+
+    // Notify only after the transaction commits successfully.
+    if (creditNoteAuditLogId) {
+      await this.notificationsService.notifyOtherRoleSafely(
+        userId,
+        {
+          title: 'Credit Note Posted',
+          message: `Credit Note ${savedCreditNote.credit_note_number} for ${invoice.customer?.name || 'a customer'} has been posted successfully.`,
+          type: 'CREDIT_NOTE_POSTED',
+          module: 'invoices',
+          related_record_id: savedCreditNote.id,
+          event_key: `audit:${creditNoteAuditLogId}:notification`,
         },
-      });
+      );
+    }
 
-      return creditNote;
-    });
+    return savedCreditNote;
   }
-
   async getCreditNotes(invoiceId: string): Promise<CreditNote[]> {
-    return this.creditNoteRepository.find({
-      where: { invoice_id: invoiceId },
-      relations: ['journal_entry'],
-      order: { credit_note_date: 'DESC' },
-    });
-  }
+  // Verify that the invoice exists.
+  await this.findById(invoiceId);
 
-  /**
-   * Record payment directly against this invoice (advance, partial or full payment),
-   * updating receivables and invoice balance.
-   */
+  return this.dataSource
+    .getRepository(CreditNote)
+    .find({
+      where: {
+        invoice_id: invoiceId,
+      },
+      relations: [
+        'customer',
+        'financial_year',
+        'journal_entry',
+        'created_by',
+      ],
+      order: {
+        credit_note_date: 'DESC',
+        created_at: 'DESC',
+      },
+    });
+}
+
+  // --------------------------------------------------
+  // RECORD PAYMENT
+  // --------------------------------------------------
+
   async recordPayment(
     invoiceId: string,
     dto: RecordInvoicePaymentDto,
@@ -1562,23 +2787,43 @@ export class InvoicesService {
     requestIdempotencyKey?: string,
   ) {
     const invoice = await this.findById(invoiceId);
-    if (invoice.status === InvoiceStatus.DRAFT || invoice.status === InvoiceStatus.CANCELLED) {
-      throw new BadRequestException('Payments can only be recorded on posted invoices');
+
+    if (
+      invoice.status === InvoiceStatus.DRAFT ||
+      invoice.status === InvoiceStatus.CANCELLED
+    ) {
+      throw new BadRequestException(
+        'Payments can only be recorded on posted invoices',
+      );
     }
 
     const amount = Number(dto.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 500000) {
-      throw new BadRequestException('Payment amount must be a valid amount between ₹0.01 and ₹5,00,000.');
+
+    if (
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      amount > 500000
+    ) {
+      throw new BadRequestException(
+        'Payment amount must be a valid amount between ₹0.01 and ₹5,00,000.',
+      );
     }
+
     if (amount > Number(invoice.balance_due)) {
       throw new BadRequestException(
         `Payment amount (₹${amount}) cannot exceed invoice balance due (₹${invoice.balance_due}).`,
       );
     }
-    const idempotencyKey = requestIdempotencyKey || dto.idempotency_key;
+
+    const idempotencyKey =
+      requestIdempotencyKey || dto.idempotency_key;
+
     if (!idempotencyKey) {
-      throw new BadRequestException('An idempotency key is required to record an invoice payment.');
+      throw new BadRequestException(
+        'An idempotency key is required to record an invoice payment.',
+      );
     }
+
     const receipt = await this.receivablesService.createReceipt(
       {
         customer_id: invoice.customer_id,
@@ -1616,19 +2861,24 @@ export class InvoicesService {
     });
 
     const updated = await this.findById(invoice.id);
-    return Object.assign(updated, { latest_receipt: receipt });
+
+    return Object.assign(updated, {
+      latest_receipt: receipt,
+    });
   }
 
-  /**
-   * Full change and posting audit history
-   */
+  // --------------------------------------------------
+  // INVOICE HISTORY
+  // --------------------------------------------------
+
   async getInvoiceHistory(id: string) {
     return this.auditService.findByEntity('INVOICE', id);
   }
 
-  /**
-   * Get all payments recorded against this invoice
-   */
+  // --------------------------------------------------
+  // INVOICE PAYMENTS
+  // --------------------------------------------------
+
   async getInvoicePayments(id: string) {
     return this.receivablesService.getPaymentsForInvoice(id);
   }

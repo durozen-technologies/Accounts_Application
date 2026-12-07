@@ -53,7 +53,7 @@ function validateBackup(): void {
     encoding: 'utf8',
     windowsHide: true,
   });
-  if (result.error || result.status !== 0 || !/\bdbname:\s*Account_db\b/i.test(result.stdout || '')) {
+  if (result.error || result.status !== 0 || !/\bdbname:\s*S_Account_db\b/i.test(result.stdout || '')) {
     fail('pg_restore could not validate the deployment backup archive.');
   }
 }
@@ -179,7 +179,7 @@ async function verifyIdentity(queryRunner: QueryRunner): Promise<void> {
   const normalizeHost = (value: string) => value.replace(/\/\d+$/, '').replace(/^\[|\]$/g, '');
   const actualHost = normalizeHost(current.host);
   const hostMatches = actualHost === normalizeHost(options.host) || resolvedHosts.some((entry) => normalizeHost(entry.address) === actualHost);
-  if (!hostMatches || Number(current.port) !== options.port || current.database !== 'Account_db' || current.username !== options.username) {
+  if (!hostMatches || Number(current.port) !== options.port || current.database !== 'S_Account_db' || current.username !== options.username) {
     fail('Connected database identity does not match the explicitly configured deployment target.');
   }
 }

@@ -83,7 +83,7 @@ const dataSource = new DataSource({
     AuditLog,
     Notification,
   ],
-  synchronize: true,
+  synchronize: false,
 });
 
 async function runSeed() {

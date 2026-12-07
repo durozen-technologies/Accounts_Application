@@ -6,6 +6,7 @@ import { VendorsService } from './vendors.service';
 import { VendorsController } from './vendors.controller';
 
 import { AuditModule } from '../audit/audit.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 import { Vendor } from './entities/vendor.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
@@ -29,6 +30,7 @@ import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-not
       VendorDebitNote,
     ]),
     AuditModule,
+    NotificationsModule,
   ],
   controllers: [VendorsController],
   providers: [VendorsService],

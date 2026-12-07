@@ -4,7 +4,7 @@
 
 Primary source: *DUROZEN ACCOUNTS Final Developer-Ready SRS v1.0*, especially sections 2, 3.1, 4.2–4.4, 5, 6, 7, 9.1, and 11. The additional checks in the request (including GSTIN checksum and ₹5 lakh validations) are also included; the SRS itself does not prescribe a ₹5 lakh cap.
 
-This is a snapshot of the implementation before fixes. The worktree already contained uncommitted changes in these modules; those changes were treated as the current implementation and preserved. No application server or database test was run. In particular, the customer verification script and e2e app bootstrap were not run because they can connect to the default local `Account_db`.
+This is a snapshot of the implementation before fixes. The worktree already contained uncommitted changes in these modules; those changes were treated as the current implementation and preserved. No application server or database test was run. In particular, the customer verification script and e2e app bootstrap were not run because they can connect to the default local `S_Account_db`.
 
 ## A. Fully implemented (within the audited scope)
 
@@ -35,7 +35,7 @@ This is a snapshot of the implementation before fixes. The worktree already cont
 
 ## C. Missing requirements / coverage
 
-1. **Automated workflow tests:** there are no focused customer, invoice or receivables unit/integration suites or module test scripts. The customer verification script is a manual DB-connected script, not a safe automated suite. The existing e2e bootstrap imports the live application configuration and must not be run against `Account_db`.
+1. **Automated workflow tests:** there are no focused customer, invoice or receivables unit/integration suites or module test scripts. The customer verification script is a manual DB-connected script, not a safe automated suite. The existing e2e bootstrap imports the live application configuration and must not be run against `S_Account_db`.
 2. **Required cases not covered by automated tests:** customer create/update validation, GSTIN checksum, duplicate/race validation, opening-balance journal and updates, invoice totals after discount/GST, invalid rate/date order/POS, invoice posting idempotency/numbering, outstanding/allocated vs unallocated advances, receipt multi-invoice allocation/retry/duplicate prevention, current-on-due-date ageing, PDF output and end-to-end ledger reconciliation.
 3. **Database migrations:** the backend uses TypeORM `synchronize: true` and no migration files were found. The SRS requires version-controlled schema changes; adding uniqueness/foreign-key constraints without a migration and duplicate-data preflight risks existing data.
 4. **Control-account reconciliation:** customer balances and ageing are reconstructed from customer/invoice/payment tables; no reconciliation verifies the customer subsidiary ledger against posted AR journal lines. Journal lines do not carry a customer dimension.
@@ -71,7 +71,7 @@ This is a snapshot of the implementation before fixes. The worktree already cont
    - Wrong: two distinct receipts can both validate against the same balance; concurrent bank-account updates can overwrite one another. Receipt-number count allocation can also collide.
    - Modify: `receivables.service.ts`, sequence/schema support and associated migration.
    - Change: perform balance reads/checks/updates under pessimistic row locks in one transaction; update account balance atomically from the locked current row; allocate receipt numbers through a serialized financial-year sequence.
-   - Validate/test: run parallel distinct-key receipts against a dedicated temporary PostgreSQL database and verify no overpayment, lost balance, duplicate number, or partial journal. Never run this against `Account_db`.
+   - Validate/test: run parallel distinct-key receipts against a dedicated temporary PostgreSQL database and verify no overpayment, lost balance, duplicate number, or partial journal. Never run this against `S_Account_db`.
 
 ### High
 
@@ -198,7 +198,7 @@ This is a snapshot of the implementation before fixes. The worktree already cont
 
 - **Positive:** `/api/v1` prefix, global DTO transformation/validation, common exception filter/response wrapper, CEO/Accountant guards, transaction use for posting, balanced-journal enforcement, payment idempotency and audit events for invoice/receipt operations.
 - **Gaps:** no OpenAPI documentation found; list endpoints lack pagination/filtering; concurrent sequence generation is count-based; some controller IDs are not UUID-validated; customer/audit lifecycle is incomplete; invoice cancellation authorization is too broad; no customer control-account reconciliation exists.
-- **Schema risk:** `synchronize: true` is enabled in `backend/src/app.module.ts`, while no migration files were found. Do not validate schema changes by launching the app against `Account_db`. Add migration infrastructure and preflight duplicates before introducing unique constraints.
+- **Schema risk:** `synchronize: true` is enabled in `backend/src/app.module.ts`, while no migration files were found. Do not validate schema changes by launching the app against `S_Account_db`. Add migration infrastructure and preflight duplicates before introducing unique constraints.
 - **Error status:** DTO/business errors generally use Nest 400/404/409 and the exception filter maps them consistently. Raw DB uniqueness races can still surface as 500 where not explicitly mapped.
 
 ## G. Frontend findings
@@ -223,7 +223,7 @@ This is a snapshot of the implementation before fixes. The worktree already cont
 | Invoice/payment/receivable consistency | 🧪 Missing | End-to-end isolated database test: invoice journal → receipt journal/allocation → customer/ageing/API state. |
 | PDF/payment voucher generation | 🧪 Missing | PDF response/content smoke tests and representative tax/advance cases. |
 
-No DB integration tests were run. The existing `backend/src/modules/customers/test-customer-verification.ts` and `backend/test/app.e2e-spec.ts` are unsafe to run as-is because the application/test configuration can default to `Account_db`; a test-only database configuration and explicit guard are required first.
+No DB integration tests were run. The existing `backend/src/modules/customers/test-customer-verification.ts` and `backend/test/app.e2e-spec.ts` are unsafe to run as-is because the application/test configuration can default to `S_Account_db`; a test-only database configuration and explicit guard are required first.
 
 ## I. Lint/build/type-check results (before fixes)
 

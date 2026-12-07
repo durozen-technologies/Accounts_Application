@@ -24,7 +24,7 @@
     "migration:run:test": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
     "migration:revert:test": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
     "migration:run:deployment": "ts-node -r dotenv/config src/scripts/run-deployment-migrations.ts",
-    "test:e2e": "set \"APP_TEST_MODE=e2e\" && set \"DB_NAME=Account_db_employee_test\" && vitest run --config vitest.config.e2e.ts"
+    "test:e2e": "set \"APP_TEST_MODE=e2e\" && set \"DB_NAME=S_Account_db_employee_test\" && vitest run --config vitest.config.e2e.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.10",

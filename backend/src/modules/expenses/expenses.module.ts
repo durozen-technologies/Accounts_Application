@@ -17,6 +17,7 @@ import { ExpensesController } from './expenses.controller';
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -30,6 +31,7 @@ import { AuditModule } from '../audit/audit.module';
     AccountingModule,
     CompanyModule,
     AuditModule,
+    NotificationsModule,
   ],
   controllers: [ExpensesController],
   providers: [

@@ -31,6 +31,7 @@ import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { AuditService } from '../audit/audit.service';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 interface AuditActor {
   user_id: string;
@@ -46,6 +47,7 @@ export class CustomersService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   private getAuditSnapshot(customer: Customer) {
@@ -526,7 +528,7 @@ export class CustomersService {
           return saved;
         });
 
-      await this.auditService.log({
+      const auditLog = await this.auditService.log({
         user_id: actor.user_id,
         action: 'CREATE',
         entity_type: 'CUSTOMER',
@@ -534,6 +536,19 @@ export class CustomersService {
         ip_address: actor.ip_address,
         new_values: this.getAuditSnapshot(savedCustomer),
       });
+
+      // Send notification to the other role after successful creation.
+      await this.notificationsService.notifyOtherRoleSafely(
+        actor.user_id,
+        {
+          title: 'New customer created',
+          message: `A new customer, ${savedCustomer.name}, has been added.`,
+          type: 'CUSTOMER_CREATED',
+          module: 'customers',
+          related_record_id: savedCustomer.id,
+          event_key: `audit:${auditLog.id}:notification`,
+        },
+      );
 
       return savedCustomer;
     } catch (error: any) {

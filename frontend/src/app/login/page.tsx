@@ -13,9 +13,12 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 
+const LOCK_STORAGE_KEY = 'durozen_login_lock_until';
+
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
+
   const user = useAuthStore((state) => state.user);
   const { login } = useAuthStore();
 
@@ -33,8 +36,7 @@ function LoginForm() {
   const hasSubmittedLoginRef = useRef(false);
   const lockTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // The global session monitor intentionally skips /login. Check the existing
-  // session here so authenticated users do not remain on the login screen.
+  // Check existing authentication session
   useEffect(() => {
     let active = true;
 
@@ -42,6 +44,7 @@ function LoginForm() {
       if (!active || !authenticated) return;
 
       const authenticatedUser = useAuthStore.getState().user;
+
       router.replace(
         authenticatedUser?.role === 'ACCOUNTANT' ? '/accountant' : '/',
       );
@@ -52,37 +55,32 @@ function LoginForm() {
     };
   }, [router]);
 
+  // Redirect authenticated users based on role
   useEffect(() => {
     if (!user) return;
 
     router.replace(user.role === 'ACCOUNTANT' ? '/accountant' : '/');
   }, [router, user]);
 
-  // Display session expiration message only before an active login attempt.
+  // Display session expiration message
   useEffect(() => {
     if (hasSubmittedLoginRef.current) return;
     if (searchParams.get('session') !== 'expired') return;
+
     let active = true;
+
     void Promise.resolve().then(() => {
       if (active && !hasSubmittedLoginRef.current) {
         setError('Your session has expired. Please log in again.');
       }
     });
+
     return () => {
       active = false;
     };
   }, [searchParams]);
 
-  // Cleanup timers
-  useEffect(() => {
-    return () => {
-      if (errorTimer.current) clearTimeout(errorTimer.current);
-      if (successTimer.current) clearTimeout(successTimer.current);
-      if (lockTimer.current) clearInterval(lockTimer.current);
-    };
-  }, []);
-
-  // Start 60-second lock countdown
+  // Start or restore countdown using the saved expiry time
   const startLockCountdown = (seconds = 60) => {
     if (lockTimer.current) {
       clearInterval(lockTimer.current);
@@ -94,46 +92,91 @@ function LoginForm() {
       errorTimer.current = null;
     }
 
-    setLockRemaining(seconds);
-    setThrottleError(
-      `Too many failed login attempts. Try again in ${seconds} seconds.`,
+    const initialSeconds = Math.max(1, Math.ceil(seconds));
+    const expiryTime = Date.now() + initialSeconds * 1000;
+
+    sessionStorage.setItem(
+      LOCK_STORAGE_KEY,
+      String(expiryTime),
     );
 
-    lockTimer.current = setInterval(() => {
-      setLockRemaining((previous) => {
-        const remaining = previous - 1;
+    setError('');
 
-        if (remaining <= 0) {
-          if (lockTimer.current) {
-            clearInterval(lockTimer.current);
-            lockTimer.current = null;
-          }
+    const updateCountdown = () => {
+      const remaining = Math.max(
+        0,
+        Math.ceil((expiryTime - Date.now()) / 1000),
+      );
 
-          setThrottleError('');
-          return 0;
+      setLockRemaining(remaining);
+
+      if (remaining <= 0) {
+        if (lockTimer.current) {
+          clearInterval(lockTimer.current);
+          lockTimer.current = null;
         }
 
+        sessionStorage.removeItem(LOCK_STORAGE_KEY);
+        setThrottleError('');
+      } else {
         setThrottleError(
           `Too many failed login attempts. Try again in ${remaining} seconds.`,
         );
+      }
+    };
 
-        return remaining;
-      });
-    }, 1000);
+    updateCountdown();
+
+    lockTimer.current = setInterval(updateCountdown, 1000);
   };
 
-  // Display temporary throttle error
-  const showThrottleError = (message: string) => {
-    setThrottleError(message);
+  // Restore countdown after page refresh
+  useEffect(() => {
+    const savedExpiry = sessionStorage.getItem(LOCK_STORAGE_KEY);
 
-    if (errorTimer.current) {
-      clearTimeout(errorTimer.current);
+    if (!savedExpiry) return;
+
+    const expiryTime = Number(savedExpiry);
+
+    if (!Number.isFinite(expiryTime)) {
+      sessionStorage.removeItem(LOCK_STORAGE_KEY);
+      return;
     }
 
-    errorTimer.current = setTimeout(() => {
+    const remaining = Math.ceil(
+      (expiryTime - Date.now()) / 1000,
+    );
+
+    if (remaining > 0) {
+      startLockCountdown(remaining);
+    } else {
+      sessionStorage.removeItem(LOCK_STORAGE_KEY);
+      setLockRemaining(0);
       setThrottleError('');
-      errorTimer.current = null;
-    }, 3000);
+    }
+  }, []);
+
+  // Cleanup timers
+  useEffect(() => {
+    return () => {
+      if (errorTimer.current) clearTimeout(errorTimer.current);
+      if (successTimer.current) clearTimeout(successTimer.current);
+      if (lockTimer.current) clearInterval(lockTimer.current);
+    };
+  }, []);
+
+  // Handle login errors
+  const handleLoginError = (input: LoginErrorInput | string) => {
+    const mapped = mapLoginError(
+      typeof input === 'string' ? { message: input } : input,
+    );
+
+    if (mapped.kind === 'throttle') {
+      startLockCountdown(60);
+      return;
+    }
+
+    setError(mapped.message);
   };
 
   // Successful login
@@ -145,22 +188,12 @@ function LoginForm() {
     }
 
     successTimer.current = setTimeout(() => {
-      router.replace('/');
+      const authenticatedUser = useAuthStore.getState().user;
+
+      router.replace(
+        authenticatedUser?.role === 'ACCOUNTANT' ? '/accountant' : '/',
+      );
     }, 1000);
-  };
-
-  // Handle login errors
-  const handleLoginError = (input: LoginErrorInput | string) => {
-    const mapped = mapLoginError(
-      typeof input === 'string' ? { message: input } : input,
-    );
-
-    if (mapped.kind === 'throttle') {
-      showThrottleError(mapped.message);
-      return;
-    }
-
-    setError(mapped.message);
   };
 
   // Handle login submission
@@ -215,6 +248,8 @@ function LoginForm() {
 
       if (result.success) {
         showSuccess();
+      } else if (result.status === 429) {
+        startLockCountdown(60);
       } else {
         handleLoginError({
           message: result.error || 'Invalid credentials',
@@ -406,7 +441,7 @@ function LoginForm() {
 
           {/* Throttle Message */}
           <div
-            className="h-8 flex items-center justify-center"
+            className="min-h-8 flex items-center justify-center"
             aria-live="polite"
           >
             {throttleError && (

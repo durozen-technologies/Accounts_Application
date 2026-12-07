@@ -1,3 +1,4 @@
+
 import {
   Controller,
   Get,
@@ -10,11 +11,12 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import { ReceivablesService } from './receivables.service';
 import {
-  ReceivablesService,
-} from './receivables.service';
-import { NotificationsService } from '../notifications/notifications.service';
-import { CreateReceiptDto, AllocateAdvanceDto, ReverseReceiptDto } from './dto/receipt.dto';
+  CreateReceiptDto,
+  AllocateAdvanceDto,
+  ReverseReceiptDto,
+} from './dto/receipt.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -27,7 +29,6 @@ import { Role } from '../../shared/enums/role.enum';
 export class ReceivablesController {
   constructor(
     private readonly receivablesService: ReceivablesService,
-    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Get()
@@ -56,19 +57,11 @@ export class ReceivablesController {
     @CurrentUser() user: any,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
-    return this.receivablesService
-      .createReceipt(dto, user.id, idempotencyKey)
-      .then(async (receipt) => {
-        await this.notificationsService.notifyOtherRoleSafely(
-          user.id,
-          {
-            type: 'CUSTOMER_RECEIPT_RECORDED',
-            deduplicate: true,
-            message: `Customer receipt ${receipt.id} has been recorded successfully.`,
-          },
-        );
-        return receipt;
-      });
+    return this.receivablesService.createReceipt(
+      dto,
+      user.id,
+      idempotencyKey,
+    );
   }
 
   @Get(':id/pdf')
@@ -77,11 +70,13 @@ export class ReceivablesController {
     @Res() res: Response,
   ) {
     const pdf = await this.receivablesService.generateReceiptPdf(id);
+
     res.set({
       'Content-Type': 'application/pdf',
       'Content-Disposition': `attachment; filename="${pdf.filename}"`,
       'Content-Length': pdf.buffer.length,
     });
+
     res.end(pdf.buffer);
   }
 
@@ -91,18 +86,7 @@ export class ReceivablesController {
     @Body() dto: AllocateAdvanceDto,
     @CurrentUser() user: any,
   ) {
-    return this.receivablesService
-      .allocateAdvance(id, dto, user.id)
-      .then(async (receipt) => {
-        await this.notificationsService.notifyOtherRoleSafely(
-          user.id,
-          {
-            type: 'CUSTOMER_RECEIPT_ALLOCATED',
-            message: `Customer receipt ${receipt.id} has been allocated.`,
-          },
-        );
-        return receipt;
-      });
+    return this.receivablesService.allocateAdvance(id, dto, user.id);
   }
 
   @Get(':id/history')
@@ -117,18 +101,10 @@ export class ReceivablesController {
     @Body() dto: ReverseReceiptDto,
     @CurrentUser() user: any,
   ) {
-    return this.receivablesService
-      .reverseReceipt(id, dto, user.id)
-      .then(async (receipt) => {
-        await this.notificationsService.notifyOtherRoleSafely(
-          user.id,
-          {
-            type: 'CUSTOMER_RECEIPT_REVERSED',
-            deduplicate: true,
-            message: `Customer receipt ${receipt.id} has been reversed.`,
-          },
-        );
-        return receipt;
-      });
+    return this.receivablesService.reverseReceipt(
+      id,
+      dto,
+      user.id,
+    );
   }
 }

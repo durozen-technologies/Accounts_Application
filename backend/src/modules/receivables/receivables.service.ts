@@ -23,6 +23,7 @@ import { Customer } from '../customers/entities/customer.entity';
 import { AuditService } from '../audit/audit.service';
 import { CreateReceiptDto, AllocateAdvanceDto, ReverseReceiptDto } from './dto/receipt.dto';
 import { PaymentMode } from '../../shared/enums/payment-mode.enum';
+import { NotificationsService } from '../notifications/notifications.service';
 import PDFDocument = require('pdfkit');
 
 @Injectable()
@@ -42,6 +43,7 @@ export class ReceivablesService {
     private readonly companyService: CompanyService,
     private readonly auditService: AuditService,
     private readonly dataSource: DataSource,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   private toDateOnly(value: string | Date | null | undefined): string | null {
@@ -422,21 +424,33 @@ export class ReceivablesService {
       throw error;
     }
 
-    await this.auditService.log({
-      user_id: userId,
-      action: 'CREATE_RECEIPT',
-      entity_type: 'RECEIPT',
-      entity_id: paymentId,
-      new_values: {
-        customer_id: dto.customer_id,
-        amount: totalAmount,
-        unallocated_amount: unallocatedAmount,
-        payment_mode: dto.payment_mode,
-        reference_number: dto.reference_number,
-      },
-    });
+ const auditLog = await this.auditService.log({
+  user_id: userId,
+  action: 'CREATE_RECEIPT',
+  entity_type: 'RECEIPT',
+  entity_id: paymentId,
+  new_values: {
+    customer_id: dto.customer_id,
+    amount: totalAmount,
+    unallocated_amount: unallocatedAmount,
+    payment_mode: dto.payment_mode,
+    reference_number: dto.reference_number,
+  },
+});
 
-    return this.findById(paymentId);
+const createdPayment = await this.findById(paymentId);
+
+await this.notificationsService.notifyOtherRoleSafely(userId, {
+  title: 'Customer Payment Received',
+  message: `Receipt ${createdPayment.receipt_number} for customer ${customer.name} has been posted successfully.`,
+  type: 'CUSTOMER_PAYMENT_POSTED',
+  module: 'receivables',
+  related_record_id: paymentId,
+  event_key: `audit:${auditLog.id}:notification`,
+});
+
+return createdPayment;
+
   }
 
   async allocateAdvance(
@@ -897,16 +911,30 @@ export class ReceivablesService {
       await manager.save(lockedPayment);
     });
 
-    await this.auditService.log({
-      user_id: userId,
-      action: 'REVERSE_RECEIPT',
-      entity_type: 'RECEIPT',
-      entity_id: payment.id,
-      old_values: { status: PaymentStatus.POSTED },
-      new_values: { status: PaymentStatus.REVERSED, reason: dto.reason.trim() },
-    });
+ const auditLog = await this.auditService.log({
+  user_id: userId,
+  action: 'REVERSE_RECEIPT',
+  entity_type: 'RECEIPT',
+  entity_id: payment.id,
+  old_values: { status: PaymentStatus.POSTED },
+  new_values: {
+    status: PaymentStatus.REVERSED,
+    reason: dto.reason.trim(),
+  },
+});
 
-    return this.findById(payment.id);
+await this.notificationsService.notifyOtherRoleSafely(userId, {
+  title: 'Customer Payment Reversed',
+  message: `Receipt ${payment.receipt_number} from ${payment.customer?.name || 'a customer'} has been reversed. Reason: ${dto.reason.trim()}`,
+  type: 'CUSTOMER_PAYMENT_REVERSED',
+  module: 'receivables',
+  related_record_id: payment.id,
+  event_key: `audit:${auditLog.id}:notification`,
+});
+
+return this.findById(payment.id);
+
+  
   }
 
   async generateReceiptPdf(paymentId: string): Promise<{ filename: string; buffer: Buffer }> {

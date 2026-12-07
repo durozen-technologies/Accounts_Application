@@ -27,6 +27,7 @@ import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-note.entity';
 
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 import { CreateVendorDto } from './dto/create-vendor.dto';
 import { UpdateVendorDto } from './dto/update-vendor.dto';
@@ -62,6 +63,8 @@ export class VendorsService {
     private readonly dataSource: DataSource,
 
     private readonly auditService: AuditService,
+
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   // ==========================================
@@ -180,7 +183,7 @@ export class VendorsService {
   }
 
   // ==========================================
-  // CREATE VENDOR + AUDIT
+  // CREATE VENDOR + AUDIT + NOTIFICATION
   // ==========================================
 
   async create(
@@ -235,12 +238,21 @@ export class VendorsService {
       },
     );
 
-    await this.auditService.log({
+    const auditLog = await this.auditService.log({
       user_id: userId,
       action: 'CREATE_VENDOR',
       entity_type: 'VENDOR',
       entity_id: savedVendor.id,
       new_values: this.createAuditSnapshot(savedVendor),
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'New vendor created',
+      message: `A new vendor, ${savedVendor.name}, has been added.`,
+      type: 'VENDOR_CREATED',
+      module: 'vendors',
+      related_record_id: savedVendor.id,
+      event_key: `audit:${auditLog.id}:notification`,
     });
 
     return savedVendor;

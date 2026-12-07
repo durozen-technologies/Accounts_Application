@@ -107,7 +107,7 @@ This document records the branch consolidation, merge conflicts, build/lint/test
 ## 6. Local Setup & Verification Commands
 
 1. Copy `.example.env` to `.env` at the repo root and set `DB_PASSWORD`, a 32+ char `JWT_SECRET`, and a Base64-encoded 32-byte `EMPLOYEE_DATA_ENCRYPTION_KEY`.
-2. Ensure PostgreSQL database `Account_db` exists, run migrations or entity sync, and seed initial data:
+2. Ensure PostgreSQL database `S_Account_db` exists, run migrations or entity sync, and seed initial data:
    ```bash
    npm install
    npm --workspace=backend run seed

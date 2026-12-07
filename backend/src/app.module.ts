@@ -66,7 +66,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
         port: Number(configService.get<string>('DB_PORT', '5432')),
         username: configService.get<string>('DB_USER', 'postgres'),
         password: configService.get<string>('DB_PASSWORD', ''),
-        database: configService.get<string>('DB_NAME', 'Account_db'),
+        database: configService.get<string>('DB_NAME', 'S_Account_db'),
         autoLoadEntities: true,
         synchronize: false,
         retryAttempts: 5,
@@ -87,7 +87,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
 //     port: Number(configService.get<string>('DB_PORT', '5432')),
 //     username: configService.get<string>('DB_USER', 'postgres'),
 //     password: configService.get<string>('DB_PASSWORD', ''),
-//     database: configService.get<string>('DB_NAME', 'Account_db'),
+//     database: configService.get<string>('DB_NAME', 'S_Account_db'),
 
 //     ssl:
 //       configService.get<string>('DB_SSL', 'false') === 'true'

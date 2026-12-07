@@ -14,9 +14,11 @@ import { PayrollService } from './payroll.service';
 import { PayrollController } from './payroll.controller';
 import { SalaryAdvancesService } from './salary-advances.service';
 import { SalaryAdvancesController } from './salary-advances.controller';
+
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -29,10 +31,10 @@ import { AuditModule } from '../audit/audit.module';
       Employee,
       CashBankAccount,
     ]),
-
     AccountingModule,
     CompanyModule,
     AuditModule,
+    NotificationsModule,
   ],
   // Register the static advances path before PayrollController's dynamic :id route.
   controllers: [SalaryAdvancesController, PayrollController],

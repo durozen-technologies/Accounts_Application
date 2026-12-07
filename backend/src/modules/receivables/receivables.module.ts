@@ -1,3 +1,4 @@
+
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CustomerPayment } from './entities/customer-payment.entity';
@@ -10,6 +11,7 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { Customer } from '../customers/entities/customer.entity';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -23,6 +25,7 @@ import { Customer } from '../customers/entities/customer.entity';
     AccountingModule,
     CompanyModule,
     AuditModule,
+    NotificationsModule,
   ],
   controllers: [ReceivablesController],
   providers: [ReceivablesService],

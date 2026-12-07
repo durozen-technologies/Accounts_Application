@@ -26,38 +26,9 @@ export class AddCustomerPaymentFields1795402000000
         }),
       );
     }
-
-    if (
-      !(await queryRunner.hasColumn(
-        'customer_payments',
-        'idempotency_key',
-      ))
-    ) {
-      await queryRunner.addColumn(
-        'customer_payments',
-        new TableColumn({
-          name: 'idempotency_key',
-          type: 'varchar',
-          isUnique: true,
-          isNullable: true,
-        }),
-      );
-    }
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    if (
-      await queryRunner.hasColumn(
-        'customer_payments',
-        'idempotency_key',
-      )
-    ) {
-      await queryRunner.dropColumn(
-        'customer_payments',
-        'idempotency_key',
-      );
-    }
-
     if (
       await queryRunner.hasColumn(
         'customer_payments',
