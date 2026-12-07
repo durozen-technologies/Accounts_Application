@@ -33,41 +33,53 @@ export class SalaryAdvancesService {
     dto: CreateSalaryAdvanceDto,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     const expectedFinalMonth = this.validateTerms(dto);
+    const saved = await this.dataSource.transaction(async (manager) => {
+      const employee = await manager.findOne(Employee, {
+        where: { id: dto.employee_id },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    const employee = await this.employeeRepository.findOne({
-      where: { id: dto.employee_id },
+      if (!employee) {
+        throw new NotFoundException('Employee not found');
+      }
+      if (employee.status !== EmployeeStatus.ACTIVE) {
+        throw new BadRequestException(
+          'Salary advances can only be requested for active employees',
+        );
+      }
+
+      const pendingAdvance = await manager.findOne(EmployeeSalaryAdvance, {
+        where: {
+          employee_id: employee.id,
+          status: SalaryAdvanceStatus.PENDING_APPROVAL,
+        },
+      });
+      if (pendingAdvance) {
+        throw new ConflictException(
+          'An active pending salary advance request already exists for this employee',
+        );
+      }
+
+      const advance = manager.create(EmployeeSalaryAdvance, {
+        employee_id: employee.id,
+        advance_amount: centsToNumber(
+          amountToCents(dto.advance_amount),
+        ),
+        reason: dto.reason.trim(),
+        request_date: new Date(`${dto.request_date}T00:00:00.000Z`),
+        recovery_start_month: dto.recovery_start_month,
+        monthly_recovery_amount: centsToNumber(
+          amountToCents(dto.monthly_recovery_amount),
+        ),
+        number_of_instalments: dto.number_of_instalments,
+        expected_final_recovery_month: expectedFinalMonth,
+        recovered_amount: 0,
+        outstanding_balance: dto.advance_amount,
+        status: SalaryAdvanceStatus.PENDING_APPROVAL,
+      });
+
+      return manager.save(advance);
     });
-
-    if (!employee) {
-      throw new NotFoundException('Employee not found');
-    }
-
-    // Only active employees can request salary advances.
-    if (employee.status !== EmployeeStatus.ACTIVE) {
-      throw new BadRequestException(
-        'Salary advances can only be requested for active employees',
-      );
-    }
-
-    const advance = this.advanceRepository.create({
-      employee_id: employee.id,
-      advance_amount: centsToNumber(
-        amountToCents(dto.advance_amount),
-      ),
-      reason: dto.reason.trim(),
-      request_date: new Date(`${dto.request_date}T00:00:00.000Z`),
-      recovery_start_month: dto.recovery_start_month,
-      monthly_recovery_amount: centsToNumber(
-        amountToCents(dto.monthly_recovery_amount),
-      ),
-      number_of_instalments: dto.number_of_instalments,
-      expected_final_recovery_month: expectedFinalMonth,
-      recovered_amount: 0,
-      outstanding_balance: dto.advance_amount,
-      status: SalaryAdvanceStatus.PENDING_APPROVAL,
-    });
-
-    const saved = await this.advanceRepository.save(advance);
     return this.findById(saved.id);
   }
 
@@ -197,6 +209,31 @@ export class SalaryAdvancesService {
   }
 
   private validateTerms(dto: CreateSalaryAdvanceDto): string {
+    const requestDate = dto.request_date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(requestDate)) {
+      throw new BadRequestException(
+        'request_date must use YYYY-MM-DD format',
+      );
+    }
+    const parsedRequestDate = new Date(`${requestDate}T00:00:00.000Z`);
+    if (
+      Number.isNaN(parsedRequestDate.getTime()) ||
+      parsedRequestDate.toISOString().slice(0, 10) !== requestDate
+    ) {
+      throw new BadRequestException('request_date must be a valid date');
+    }
+    const today = new Date();
+    const todayDate = [
+      today.getUTCFullYear(),
+      String(today.getUTCMonth() + 1).padStart(2, '0'),
+      String(today.getUTCDate()).padStart(2, '0'),
+    ].join('-');
+    if (requestDate > todayDate) {
+      throw new BadRequestException(
+        'request_date cannot be in the future',
+      );
+    }
+
     const advanceCents = amountToCents(dto.advance_amount);
     const monthlyCents = amountToCents(dto.monthly_recovery_amount);
     const instalments = dto.number_of_instalments;
@@ -231,6 +268,13 @@ export class SalaryAdvancesService {
     if (!startMatch || Number(startMatch[1]) < 1) {
       throw new BadRequestException(
         'recovery_start_month must use a valid YYYY-MM value',
+      );
+    }
+
+    const requestMonth = dto.request_date.slice(0, 7);
+    if (dto.recovery_start_month <= requestMonth) {
+      throw new BadRequestException(
+        'recovery_start_month must be after the request month',
       );
     }
 

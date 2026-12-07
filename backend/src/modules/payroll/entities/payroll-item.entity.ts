@@ -27,6 +27,18 @@ export class PayrollItem extends BaseEntity {
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   gross_earnings: number;
 
+  @Column({ type: 'int', nullable: true })
+  active_days: number | null;
+
+  @Column({ type: 'int', nullable: true })
+  paid_inactive_days: number | null;
+
+  @Column({ type: 'int', nullable: true })
+  unpaid_inactive_days: number | null;
+
+  @Column('numeric', { precision: 18, scale: 2, nullable: true })
+  unpaid_salary_deduction: number | null;
+
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   pf_deduction: number;
 

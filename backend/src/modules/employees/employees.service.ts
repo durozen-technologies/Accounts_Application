@@ -5,6 +5,7 @@ import {
   ConflictException,
   BadRequestException,
   InternalServerErrorException,
+  Optional,
 } from '@nestjs/common';
 
 import { InjectRepository } from '@nestjs/typeorm';
@@ -15,16 +16,159 @@ import {
   Repository,
 } from 'typeorm';
 import { Employee } from './entities/employee.entity';
+import { EmployeeInactivePeriod } from './entities/employee-inactive-period.entity';
 import { EmployeeDataEncryptionService } from './employee-data-encryption.service';
 import { EmployeeStatus } from '../../shared/enums/employee-status.enum';
 import { EmployeeListResponse } from './dto/employee-list-response.dto';
 import { EmployeeDetailsResponse } from './dto/employee-details-response.dto';
+import { EmployeeSensitiveDetailsResponse } from './dto/employee-sensitive-details-response.dto';
+import { EmployeeEmploymentStatusDto } from './dto/employee-employment-status.dto';
+import {
+  InactivePeriodHistoryInputDto,
+  ResolveEmploymentHistoryDto,
+} from './dto/resolve-employment-history.dto';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 const EMPLOYEE_CODE_SEQUENCE = 'public.employees_employee_code_seq';
 const EMPLOYEE_CODE_LOCK_KEYS = [1162696780, 1162696784] as const;
 const MAX_POSTGRES_BIGINT = 9223372036854775807n;
+
+function dateOnly(value: Date | string): string {
+  if (typeof value === 'string') return value.slice(0, 10);
+  return value.toISOString().slice(0, 10);
+}
+
+function addDateDays(value: string, days: number): string {
+  const date = new Date(`${value}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function isValidDateOnly(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)) &&
+    new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) === value;
+}
+
+function validatePeriodDates(
+  periods: InactivePeriodHistoryInputDto[],
+  joiningDate: string,
+  status: EmployeeStatus,
+  terminationDate: string | null,
+): EmployeeInactivePeriod[] {
+  const normalized = [...periods].sort((left, right) =>
+    left.inactive_from_date.localeCompare(right.inactive_from_date),
+  );
+  let previousReactivation: string | null = null;
+  const resolved: EmployeeInactivePeriod[] = [];
+
+  for (let index = 0; index < normalized.length; index += 1) {
+    const period = normalized[index];
+    const from = period.inactive_from_date;
+    const last = index === normalized.length - 1;
+    let to = period.inactive_to_date ?? null;
+    const reactivation = period.reactivation_date ?? null;
+
+    if (!isValidDateOnly(from) || from < joiningDate) {
+      throw new BadRequestException(
+        'Inactive periods must start on or after the employee joining date',
+      );
+    }
+    if (previousReactivation && from <= previousReactivation) {
+      throw new BadRequestException(
+        'Inactive periods must not overlap or start before reactivation',
+      );
+    }
+    if (reactivation) {
+      if (!isValidDateOnly(reactivation) || reactivation <= from) {
+        throw new BadRequestException(
+          'Reactivation date must be after the inactive start date',
+        );
+      }
+      const expectedTo = addDateDays(reactivation, -1);
+      if (to && to !== expectedTo) {
+        throw new BadRequestException(
+          'Inactive end date must be the day before the reactivation date',
+        );
+      }
+      to = expectedTo;
+      previousReactivation = reactivation;
+    } else if (status === EmployeeStatus.INACTIVE && last && !to) {
+      previousReactivation = null;
+    } else if (status === EmployeeStatus.TERMINATED && last && !to) {
+      if (!terminationDate || terminationDate < from) {
+        throw new BadRequestException(
+          'A terminated employee requires an effective date on or after the inactive start date',
+        );
+      }
+      to = terminationDate;
+    } else if (!to) {
+      throw new BadRequestException(
+        'Closed inactive periods require an end date and reactivation date',
+      );
+    }
+
+    if (to && (!isValidDateOnly(to) || to < from)) {
+      throw new BadRequestException(
+        'Inactive end date must be on or after the inactive start date',
+      );
+    }
+    if (
+      status === EmployeeStatus.TERMINATED &&
+      last &&
+      !reactivation &&
+      to !== terminationDate
+    ) {
+      throw new BadRequestException(
+        'The final inactive period for a terminated employee must end on the termination effective date',
+      );
+    }
+    if (terminationDate && to && to > terminationDate) {
+      throw new BadRequestException(
+        'Inactive periods cannot extend beyond the termination effective date',
+      );
+    }
+
+    resolved.push(
+      Object.assign(new EmployeeInactivePeriod(), {
+        inactive_from: new Date(`${from}T00:00:00.000Z`),
+        inactive_to: to ? new Date(`${to}T00:00:00.000Z`) : null,
+        reactivation_date: reactivation
+          ? new Date(`${reactivation}T00:00:00.000Z`)
+          : null,
+        inactive_type: period.inactive_type,
+        reason: period.reason.trim(),
+      }),
+    );
+  }
+
+  if (status === EmployeeStatus.ACTIVE && resolved.some((period) => !period.reactivation_date)) {
+    throw new BadRequestException(
+      'Every inactive period for an active employee must have a reactivation date',
+    );
+  }
+  if (status === EmployeeStatus.INACTIVE) {
+    const openPeriods = resolved.filter(
+      (period) => !period.inactive_to && !period.reactivation_date,
+    );
+    if (
+      openPeriods.length !== 1 ||
+      resolved[resolved.length - 1] !== openPeriods[0]
+    ) {
+      throw new BadRequestException(
+        'An inactive employee requires exactly one open final inactive period',
+      );
+    }
+  }
+  if (status === EmployeeStatus.TERMINATED && !terminationDate) {
+    throw new BadRequestException(
+      'A termination effective date is required for a terminated employee',
+    );
+  }
+
+  return resolved;
+}
 
 const SENSITIVE_EMPLOYEE_FIELDS = [
   'pan',
@@ -105,6 +249,9 @@ export class EmployeesService {
     private readonly employeeDataEncryptionService: EmployeeDataEncryptionService,
     private readonly auditService: AuditService,
     private readonly notificationsService: NotificationsService,
+    @Optional()
+    @InjectRepository(EmployeeInactivePeriod)
+    private readonly inactivePeriodRepository?: Repository<EmployeeInactivePeriod>,
   ) {}
 
   // Fields permitted in employee audit snapshots.
@@ -192,6 +339,371 @@ export class EmployeesService {
       incentives: employee.incentives,
       deductions: employee.deductions,
     };
+  }
+
+  async findSensitiveDetailsById(
+    id: string,
+    userId: string,
+  ): Promise<EmployeeSensitiveDetailsResponse> {
+    const employee = await this.findById(id);
+    let sensitiveDetails: EmployeeSensitiveDetailsResponse;
+
+    try {
+      sensitiveDetails = {
+        pan: this.decryptSensitiveField(employee.pan),
+        uan: this.decryptSensitiveField(employee.uan),
+        esi_number: this.decryptSensitiveField(employee.esi_number),
+        bank_name: this.decryptSensitiveField(employee.bank_name),
+        bank_account_number: this.decryptSensitiveField(
+          employee.bank_account_number,
+        ),
+        bank_ifsc: this.decryptSensitiveField(employee.bank_ifsc),
+      };
+    } catch {
+      throw new InternalServerErrorException(
+        'Employee sensitive details could not be retrieved',
+      );
+    }
+
+    await this.auditService.log({
+      user_id: userId,
+      action: 'VIEW_EMPLOYEE_SENSITIVE_DETAILS',
+      entity_type: 'EMPLOYEE',
+      entity_id: employee.id,
+      new_values: {
+        employee_code: employee.employee_code,
+        fields_viewed: [...SENSITIVE_EMPLOYEE_FIELDS],
+      },
+    });
+
+    return sensitiveDetails;
+  }
+
+  private decryptSensitiveField(
+    value: string | null | undefined,
+  ): string | null {
+    if (value === null || value === undefined || value.trim() === '') {
+      return null;
+    }
+
+    // Older cloned databases can contain plaintext values; only this guarded endpoint exposes them.
+    if (!value.startsWith('enc:')) {
+      return value;
+    }
+
+    return this.employeeDataEncryptionService.decrypt(value);
+  }
+
+  async findEmploymentHistory(id: string) {
+    const employee = await this.findById(id);
+    if (!this.inactivePeriodRepository) {
+      throw new InternalServerErrorException(
+        'Employment history storage is unavailable',
+      );
+    }
+    const periods = await this.inactivePeriodRepository.find({
+      where: { employee_id: id },
+      order: { inactive_from: 'ASC' },
+    });
+
+    return {
+      employee_id: employee.id,
+      joining_date: dateOnly(employee.joining_date),
+      status: employee.status,
+      employment_history_complete: employee.employment_history_complete,
+      termination_effective_date: employee.termination_effective_date
+        ? dateOnly(employee.termination_effective_date)
+        : null,
+      inactive_periods: periods.map((period) => ({
+        id: period.id,
+        inactive_from: dateOnly(period.inactive_from),
+        inactive_to: period.inactive_to ? dateOnly(period.inactive_to) : null,
+        reactivation_date: period.reactivation_date
+          ? dateOnly(period.reactivation_date)
+          : null,
+        inactive_type: period.inactive_type,
+        reason: period.reason,
+      })),
+    };
+  }
+
+  async resolveEmploymentHistory(
+    id: string,
+    data: ResolveEmploymentHistoryDto,
+    userId: string,
+  ) {
+    const result = await this.dataSource.transaction(async (manager) => {
+      const employee = await manager.findOne(Employee, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!employee) throw new NotFoundException('Employee not found');
+      if (employee.employment_history_complete) {
+        throw new ConflictException(
+          'Employment history has already been resolved and cannot be replaced',
+        );
+      }
+
+      const existingPeriods = await manager.find(EmployeeInactivePeriod, {
+        where: { employee_id: id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (existingPeriods.length > 0) {
+        throw new ConflictException(
+          'Employment history already contains records and cannot be replaced',
+        );
+      }
+
+      const terminationDate = data.termination_effective_date ?? null;
+      if (
+        employee.status === EmployeeStatus.TERMINATED &&
+        !terminationDate
+      ) {
+        throw new BadRequestException(
+          'A termination effective date is required to resolve this employee history',
+        );
+      }
+      if (
+        employee.status !== EmployeeStatus.TERMINATED &&
+        terminationDate
+      ) {
+        throw new BadRequestException(
+          'A termination effective date is only allowed for a terminated employee',
+        );
+      }
+      if (
+        terminationDate &&
+        (!isValidDateOnly(terminationDate) ||
+          terminationDate < dateOnly(employee.joining_date))
+      ) {
+        throw new BadRequestException(
+          'Termination effective date must be on or after the joining date',
+        );
+      }
+
+      const periods = validatePeriodDates(
+        data.inactive_periods ?? [],
+        dateOnly(employee.joining_date),
+        employee.status,
+        terminationDate,
+      );
+      const savedPeriods = periods.map((period) =>
+        manager.create(EmployeeInactivePeriod, {
+          ...period,
+          employee_id: id,
+          created_by_id: userId,
+        }),
+      );
+      if (savedPeriods.length > 0) {
+        await manager.save(EmployeeInactivePeriod, savedPeriods);
+      }
+
+      employee.employment_history_complete = true;
+      employee.termination_effective_date = terminationDate
+        ? new Date(`${terminationDate}T00:00:00.000Z`)
+        : null;
+      await manager.save(Employee, employee);
+      const auditLog = await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'RESOLVE_EMPLOYEE_EMPLOYMENT_HISTORY',
+          entity_type: 'EMPLOYEE',
+          entity_id: employee.id,
+          new_values: {
+            inactive_period_count: savedPeriods.length,
+            termination_effective_date: terminationDate,
+          },
+        },
+        manager,
+      );
+      return { employee, auditLogId: auditLog.id };
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Employee history resolved',
+      message: 'Legacy employment history has been recorded.',
+      type: 'EMPLOYEE_HISTORY_RESOLVED',
+      module: 'employees',
+      related_record_id: result.employee.id,
+      event_key: `audit:${result.auditLogId}:notification`,
+    });
+
+    return this.findEmploymentHistory(id);
+  }
+
+  async updateEmploymentStatus(
+    id: string,
+    data: EmployeeEmploymentStatusDto,
+    userId: string,
+  ): Promise<Employee> {
+    const result = await this.dataSource.transaction(async (manager) => {
+      const employee = await manager.findOne(Employee, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!employee) throw new NotFoundException('Employee not found');
+      if (!employee.employment_history_complete) {
+        throw new ConflictException(
+          'Resolve the employee history before changing employment status',
+        );
+      }
+      if (employee.status === EmployeeStatus.TERMINATED) {
+        throw new ConflictException(
+          'Terminated employees cannot be reactivated or changed through normal status actions',
+        );
+      }
+
+      const periods = await manager.find(EmployeeInactivePeriod, {
+        where: { employee_id: id },
+        order: { inactive_from: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
+      });
+      const joiningDate = dateOnly(employee.joining_date);
+
+      if (data.status === EmployeeStatus.INACTIVE) {
+        if (employee.status !== EmployeeStatus.ACTIVE) {
+          throw new ConflictException(
+            'Only an active employee can be marked inactive',
+          );
+        }
+        const inactiveFrom = data.inactive_from_date!;
+        if (!isValidDateOnly(inactiveFrom) || inactiveFrom < joiningDate) {
+          throw new BadRequestException(
+            'Inactive from date must be on or after the joining date',
+          );
+        }
+        const lastPeriod = periods[periods.length - 1];
+        if (
+          lastPeriod &&
+          (!lastPeriod.reactivation_date ||
+            inactiveFrom <= dateOnly(lastPeriod.reactivation_date))
+        ) {
+          throw new BadRequestException(
+            'The new inactive period must start after the previous reactivation date',
+          );
+        }
+
+        const period = manager.create(EmployeeInactivePeriod, {
+          employee_id: id,
+          inactive_from: new Date(`${inactiveFrom}T00:00:00.000Z`),
+          inactive_to: null,
+          reactivation_date: null,
+          inactive_type: data.inactive_type,
+          reason: data.reason!.trim(),
+          created_by_id: userId,
+        });
+        await manager.save(EmployeeInactivePeriod, period);
+        employee.status = EmployeeStatus.INACTIVE;
+      } else if (data.status === EmployeeStatus.ACTIVE) {
+        if (employee.status !== EmployeeStatus.INACTIVE) {
+          throw new ConflictException(
+            'Only an inactive employee can be reactivated',
+          );
+        }
+        const openPeriods = periods.filter(
+          (period) => !period.inactive_to && !period.reactivation_date,
+        );
+        if (
+          openPeriods.length !== 1 ||
+          periods[periods.length - 1] !== openPeriods[0]
+        ) {
+          throw new ConflictException(
+            'The employee has no single open inactive period to reactivate',
+          );
+        }
+        const period = openPeriods[0];
+        const reactivationDate = data.reactivation_date!;
+        const inactiveFrom = dateOnly(period.inactive_from);
+        if (
+          !isValidDateOnly(reactivationDate) ||
+          reactivationDate <= inactiveFrom
+        ) {
+          throw new BadRequestException(
+            'Reactivation date must be after the inactive start date',
+          );
+        }
+        period.inactive_to = new Date(
+          `${addDateDays(reactivationDate, -1)}T00:00:00.000Z`,
+        );
+        period.reactivation_date = new Date(
+          `${reactivationDate}T00:00:00.000Z`,
+        );
+        await manager.save(EmployeeInactivePeriod, period);
+        employee.status = EmployeeStatus.ACTIVE;
+      } else {
+        const terminationDate = data.termination_effective_date!;
+        if (
+          !isValidDateOnly(terminationDate) ||
+          terminationDate < joiningDate
+        ) {
+          throw new BadRequestException(
+            'Termination effective date must be on or after the joining date',
+          );
+        }
+        const lastPeriod = periods[periods.length - 1];
+        if (lastPeriod) {
+          const lastDate = lastPeriod.reactivation_date
+            ? dateOnly(lastPeriod.reactivation_date)
+            : lastPeriod.inactive_to
+              ? dateOnly(lastPeriod.inactive_to)
+              : dateOnly(lastPeriod.inactive_from);
+          if (terminationDate < lastDate) {
+            throw new BadRequestException(
+              'Termination effective date cannot precede the latest employment status change',
+            );
+          }
+          if (!lastPeriod.reactivation_date && !lastPeriod.inactive_to) {
+            lastPeriod.inactive_to = new Date(
+              `${terminationDate}T00:00:00.000Z`,
+            );
+            await manager.save(EmployeeInactivePeriod, lastPeriod);
+          }
+        }
+        employee.status = EmployeeStatus.TERMINATED;
+        employee.termination_effective_date = new Date(
+          `${terminationDate}T00:00:00.000Z`,
+        );
+      }
+
+      const updatedEmployee = await manager.save(Employee, employee);
+      const effectiveDate =
+        data.status === EmployeeStatus.INACTIVE
+          ? data.inactive_from_date
+          : data.status === EmployeeStatus.ACTIVE
+            ? data.reactivation_date
+            : data.termination_effective_date;
+      const auditLog = await this.auditService.log(
+        {
+          user_id: userId,
+          action: `EMPLOYEE_${data.status}`,
+          entity_type: 'EMPLOYEE',
+          entity_id: id,
+          new_values: {
+            status: data.status,
+            effective_date: effectiveDate,
+            ...(data.status === EmployeeStatus.INACTIVE
+              ? {
+                  inactive_type: data.inactive_type,
+                  reason: data.reason!.trim(),
+                }
+              : {}),
+          },
+        },
+        manager,
+      );
+      return { employee: updatedEmployee, auditLogId: auditLog.id };
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Employee employment status updated',
+      message: 'An employee employment status was updated.',
+      type: 'EMPLOYEE_STATUS_UPDATED',
+      module: 'employees',
+      related_record_id: result.employee.id,
+      event_key: `audit:${result.auditLogId}:notification`,
+    });
+
+    return result.employee;
   }
 
   private encryptSensitiveFields(data: Partial<Employee>): Partial<Employee> {
@@ -393,6 +905,8 @@ export class EmployeesService {
       const employee = queryRunner.manager.create(Employee, {
         ...encryptedData,
         employee_code: employeeCode,
+        employment_history_complete: data.status === EmployeeStatus.ACTIVE,
+        termination_effective_date: null,
       });
 
       const savedEmployee = await queryRunner.manager.save(Employee, employee);
@@ -494,6 +1008,14 @@ export class EmployeesService {
             'At least one employee field must be provided',
           );
         }
+        if (
+          updatePatch.status !== undefined &&
+          updatePatch.status !== employee.status
+        ) {
+          throw new BadRequestException(
+            'Employment status changes require the employment status workflow',
+          );
+        }
 
         if (
           updatePatch.employee_code !== undefined &&
@@ -511,6 +1033,27 @@ export class EmployeesService {
         }
 
         const oldStatus = employee.status;
+        if (updatePatch.joining_date !== undefined) {
+          const joiningDate = dateOnly(updatePatch.joining_date);
+          if (employee.termination_effective_date &&
+              joiningDate > dateOnly(employee.termination_effective_date)) {
+            throw new BadRequestException(
+              'Joining date cannot be after the termination effective date',
+            );
+          }
+          const history = await manager.find(EmployeeInactivePeriod, {
+            where: { employee_id: id },
+          });
+          if (
+            history.some(
+              (period) => joiningDate > dateOnly(period.inactive_from),
+            )
+          ) {
+            throw new BadRequestException(
+              'Joining date cannot be after an existing inactive period',
+            );
+          }
+        }
         const bankNameValue =
           updatePatch.bank_name !== undefined
             ? updatePatch.bank_name

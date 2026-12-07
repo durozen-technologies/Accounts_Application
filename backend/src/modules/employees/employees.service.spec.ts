@@ -1,9 +1,16 @@
-import { ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { QueryFailedError, QueryRunner } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { Employee } from './entities/employee.entity';
+import { EmployeeInactivePeriod } from './entities/employee-inactive-period.entity';
 import { EmployeesService } from './employees.service';
 import { EmployeeStatus } from '../../shared/enums/employee-status.enum';
+import { InactivePeriodType } from './inactive-period-type.enum';
 
 type HarnessOptions = {
   maxSuffix?: bigint;
@@ -169,10 +176,16 @@ function createHarness(options: HarnessOptions = {}) {
 
 function createUpdateHarness(
   employee: Employee,
-  options: { affected?: number; updateError?: Error } = {},
+  options: {
+    affected?: number;
+    updateError?: Error;
+    inactivePeriods?: EmployeeInactivePeriod[];
+    auditError?: Error;
+  } = {},
 ) {
   const encryptionService = createEncryptionServiceMock();
   const affected = options.affected ?? 1;
+  const inactivePeriods = [...(options.inactivePeriods ?? [])];
   const employeeRepository = {
     findOne: vi.fn(async () => employee),
     save: vi.fn(async (savedEmployee: Employee) => {
@@ -188,21 +201,58 @@ function createUpdateHarness(
         findOptions: { where: Record<string, unknown> },
       ) => (findOptions.where.id === employee.id ? employee : null),
     ),
-    save: vi.fn(async (_entity: unknown, savedEmployee: Employee) =>
-      employeeRepository.save(savedEmployee),
+    find: vi.fn(async () => inactivePeriods),
+    create: vi.fn(
+      (
+        entity: typeof Employee | typeof EmployeeInactivePeriod,
+        values: Record<string, unknown>,
+      ) => Object.assign(new entity(), values),
     ),
+    save: vi.fn(async (entity: unknown, value: any) => {
+      if (value instanceof Employee) {
+        return employeeRepository.save(value);
+      }
+      if (Array.isArray(value)) {
+        inactivePeriods.push(...value);
+        return value;
+      }
+      if (!inactivePeriods.includes(value)) inactivePeriods.push(value);
+      return value;
+    }),
   };
   const dataSource = {
     transaction: vi.fn(
       async <T>(callback: (transactionManager: typeof manager) => Promise<T>) =>
-        callback(manager),
+        {
+          const employeeBefore = { ...employee };
+          const periodsBefore = inactivePeriods.map((period) =>
+            Object.assign(new EmployeeInactivePeriod(), period),
+          );
+          try {
+            return await callback(manager);
+          } catch (error) {
+            Object.assign(employee, employeeBefore);
+            inactivePeriods.splice(
+              0,
+              inactivePeriods.length,
+              ...periodsBefore,
+            );
+            throw error;
+          }
+        },
     ),
   };
   const auditService = {
-    log: vi.fn().mockResolvedValue({ id: 'audit-log-id' }),
+    log: vi.fn(async () => {
+      if (options.auditError) throw options.auditError;
+      return { id: 'audit-log-id' };
+    }),
   };
   const notificationsService = {
     notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined),
+  };
+  const inactivePeriodRepository = {
+    find: vi.fn(async () => inactivePeriods),
   };
   const service = new EmployeesService(
     employeeRepository as never,
@@ -210,6 +260,7 @@ function createUpdateHarness(
     encryptionService as never,
     auditService as never,
     notificationsService as never,
+    inactivePeriodRepository as never,
   );
   return {
     service,
@@ -219,6 +270,7 @@ function createUpdateHarness(
     manager,
     auditService,
     notificationsService,
+    inactivePeriodRepository,
   };
 }
 
@@ -304,6 +356,207 @@ describe('EmployeesService read response redaction', () => {
 
     expectSensitiveFieldsExcluded(response);
     expect(encryptionService.decrypt).not.toHaveBeenCalled();
+  });
+
+  it('decrypts only the six requested fields and audits the view without values', async () => {
+    const encryptedValues = {
+      pan: 'enc:pan',
+      uan: 'enc:uan',
+      esi_number: 'enc:esi',
+      bank_name: 'enc:bank-name',
+      bank_account_number: 'enc:bank-account',
+      bank_ifsc: 'enc:ifsc',
+    };
+    const plaintextValues = {
+      pan: 'TESTPAN123',
+      uan: 'TEST-UAN',
+      esi_number: 'TEST-ESI',
+      bank_name: 'Test Bank',
+      bank_account_number: 'TEST-ACCOUNT',
+      bank_ifsc: 'TESTIFSC',
+    };
+    const plaintextByCiphertext: Record<string, string> = {
+      'enc:pan': plaintextValues.pan,
+      'enc:uan': plaintextValues.uan,
+      'enc:esi': plaintextValues.esi_number,
+      'enc:bank-name': plaintextValues.bank_name,
+      'enc:bank-account': plaintextValues.bank_account_number,
+      'enc:ifsc': plaintextValues.bank_ifsc,
+    };
+    const employee = Object.assign(
+      employeeWithSensitiveData(),
+      encryptedValues,
+    );
+    const employeeRepository = {
+      findOne: vi.fn().mockResolvedValue(employee),
+    };
+    const encryptionService = {
+      decrypt: vi.fn((value: string) => plaintextByCiphertext[value]),
+    };
+    const auditService = {
+      log: vi.fn(async (_input: Record<string, unknown>) => ({
+        id: 'audit-log-id',
+      })),
+    };
+    const service = new EmployeesService(
+      employeeRepository as never,
+      {} as never,
+      encryptionService as never,
+      auditService as never,
+      { notifyOtherRoleSafely: vi.fn() } as never,
+    );
+
+    const result = await service.findSensitiveDetailsById(
+      employee.id,
+      'actor-user-id',
+    );
+
+    expect(result).toEqual(plaintextValues);
+    expect(Object.keys(result)).toEqual(sensitiveFields);
+    expect(encryptionService.decrypt).toHaveBeenCalledTimes(6);
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: 'actor-user-id',
+        action: 'VIEW_EMPLOYEE_SENSITIVE_DETAILS',
+        entity_type: 'EMPLOYEE',
+        entity_id: employee.id,
+        new_values: {
+          employee_code: employee.employee_code,
+          fields_viewed: sensitiveFields,
+        },
+      }),
+    );
+    const auditPayload = JSON.stringify(auditService.log.mock.calls[0][0]);
+    for (const value of Object.values(plaintextValues)) {
+      expect(auditPayload).not.toContain(value);
+    }
+  });
+
+  it('returns legacy plaintext fields and decrypts encrypted fields in the same response', async () => {
+    const employee = Object.assign(employeeWithSensitiveData(), {
+      pan: 'legacy-pan-value',
+      uan: 'enc:v1:encrypted-uan',
+      esi_number: null,
+      bank_name: 'legacy-bank-name',
+      bank_account_number: 'enc:v1:encrypted-account',
+      bank_ifsc: '',
+    });
+    const employeeRepository = {
+      findOne: vi.fn().mockResolvedValue(employee),
+    };
+    const encryptionService = {
+      decrypt: vi.fn((value: string) => {
+        if (value === 'enc:v1:encrypted-uan') return 'decrypted-uan';
+        if (value === 'enc:v1:encrypted-account') return 'decrypted-account';
+        throw new Error('unexpected encrypted value');
+      }),
+    };
+    const service = new EmployeesService(
+      employeeRepository as never,
+      {} as never,
+      encryptionService as never,
+      { log: vi.fn().mockResolvedValue({ id: 'audit-log-id' }) } as never,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    const result = await service.findSensitiveDetailsById(
+      employee.id,
+      'actor-user-id',
+    );
+
+    expect(result).toEqual({
+      pan: 'legacy-pan-value',
+      uan: 'decrypted-uan',
+      esi_number: null,
+      bank_name: 'legacy-bank-name',
+      bank_account_number: 'decrypted-account',
+      bank_ifsc: null,
+    });
+    expect(encryptionService.decrypt).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns not found without decrypting when the employee does not exist', async () => {
+    const employeeRepository = {
+      findOne: vi.fn().mockResolvedValue(null),
+    };
+    const encryptionService = createEncryptionServiceMock();
+    const auditService = { log: vi.fn() };
+    const service = new EmployeesService(
+      employeeRepository as never,
+      {} as never,
+      encryptionService as never,
+      auditService as never,
+      { notifyOtherRoleSafely: vi.fn() } as never,
+    );
+
+    await expect(
+      service.findSensitiveDetailsById('missing-id', 'actor-user-id'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(encryptionService.decrypt).not.toHaveBeenCalled();
+    expect(auditService.log).not.toHaveBeenCalled();
+  });
+
+  it('hides ciphertext and decryption errors from the response', async () => {
+    const employee = Object.assign(employeeWithSensitiveData(), {
+      pan: 'enc:unreadable-ciphertext',
+    });
+    const employeeRepository = {
+      findOne: vi.fn().mockResolvedValue(employee),
+    };
+    const encryptionService = {
+      decrypt: vi.fn(() => {
+        throw new Error('ciphertext-specific failure');
+      }),
+    };
+    const auditService = { log: vi.fn() };
+    const service = new EmployeesService(
+      employeeRepository as never,
+      {} as never,
+      encryptionService as never,
+      auditService as never,
+      { notifyOtherRoleSafely: vi.fn() } as never,
+    );
+
+    const error = await service
+      .findSensitiveDetailsById(employee.id, 'actor-user-id')
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(InternalServerErrorException);
+    expect((error as Error).message).toContain(
+      'Employee sensitive details could not be retrieved',
+    );
+    expect((error as Error).message).not.toContain('ciphertext');
+    expect(auditService.log).not.toHaveBeenCalled();
+  });
+
+  it('does not expose malformed encrypted envelopes as plaintext', async () => {
+    const employee = Object.assign(employeeWithSensitiveData(), {
+      pan: 'enc:v2:unsupported-envelope',
+    });
+    const employeeRepository = {
+      findOne: vi.fn().mockResolvedValue(employee),
+    };
+    const encryptionService = {
+      decrypt: vi.fn(() => {
+        throw new Error('unsupported envelope details');
+      }),
+    };
+    const auditService = { log: vi.fn() };
+    const service = new EmployeesService(
+      employeeRepository as never,
+      {} as never,
+      encryptionService as never,
+      auditService as never,
+      { notifyOtherRoleSafely: vi.fn() } as never,
+    );
+
+    await expect(
+      service.findSensitiveDetailsById(employee.id, 'actor-user-id'),
+    ).rejects.toThrow('Employee sensitive details could not be retrieved');
+    expect(encryptionService.decrypt).toHaveBeenCalledWith(
+      'enc:v2:unsupported-envelope',
+    );
+    expect(auditService.log).not.toHaveBeenCalled();
   });
 });
 
@@ -862,7 +1115,7 @@ describe('EmployeesService.update', () => {
     ).not.toHaveBeenCalled();
   });
 
-  it('audits deactivation with the authenticated actor and notifies the other role', async () => {
+  it('requires employment status changes to use the dated workflow', async () => {
     const employee = Object.assign(new Employee(), {
       id: 'employee-id',
       employee_code: 'EMP-0001',
@@ -872,36 +1125,15 @@ describe('EmployeesService.update', () => {
     const { service, auditService, notificationsService } =
       createUpdateHarness(employee);
 
-    await service.update(
-      'employee-id',
-      { status: EmployeeStatus.INACTIVE },
-      'actor-user-id',
-    );
-
-    expect(auditService.log).toHaveBeenCalledWith(
-      expect.objectContaining({
-        user_id: 'actor-user-id',
-        action: 'EMPLOYEE_DEACTIVATED',
-        entity_type: 'EMPLOYEE',
-        entity_id: 'employee-id',
-        old_values: expect.objectContaining({
-          status: EmployeeStatus.ACTIVE,
-        }),
-        new_values: expect.objectContaining({
-          status: EmployeeStatus.INACTIVE,
-        }),
-      }),
-      expect.any(Object),
-    );
-    expect(notificationsService.notifyOtherRoleSafely).toHaveBeenCalledWith(
-      'actor-user-id',
-      expect.objectContaining({
-        type: 'EMPLOYEE_DEACTIVATED',
-        module: 'employees',
-        related_record_id: 'employee-id',
-        event_key: 'audit:audit-log-id:notification',
-      }),
-    );
+    await expect(
+      service.update(
+        'employee-id',
+        { status: EmployeeStatus.INACTIVE },
+        'actor-user-id',
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(auditService.log).not.toHaveBeenCalled();
+    expect(notificationsService.notifyOtherRoleSafely).not.toHaveBeenCalled();
   });
 
   it('preserves a requested employee_code update', async () => {
@@ -1030,5 +1262,257 @@ describe('EmployeesService.update', () => {
 
     expect(employeeRepository.save).toHaveBeenCalledOnce();
     expect(result).toBe(originalEmployee);
+  });
+});
+
+describe('EmployeesService employment history', () => {
+  const activeEmployee = (overrides: Partial<Employee> = {}) =>
+    Object.assign(new Employee(), {
+      id: 'employee-id',
+      employee_code: 'EMP-0001',
+      name: 'Test Employee',
+      joining_date: new Date('2026-01-01T00:00:00.000Z'),
+      status: EmployeeStatus.ACTIVE,
+      employment_history_complete: true,
+      termination_effective_date: null,
+      ...overrides,
+    });
+
+  it.each([
+    [InactivePeriodType.PAID, 'Paid leave'],
+    [InactivePeriodType.UNPAID, 'Unpaid leave'],
+  ])('records an ACTIVE to INACTIVE %s period with a reason', async (type, reason) => {
+    const employee = activeEmployee();
+    const { service, auditService, manager } = createUpdateHarness(employee);
+
+    await service.updateEmploymentStatus(
+      employee.id,
+      {
+        status: EmployeeStatus.INACTIVE,
+        inactive_from_date: '2026-02-01',
+        inactive_type: type,
+        reason,
+      },
+      'actor-user-id',
+    );
+
+    expect(employee.status).toBe(EmployeeStatus.INACTIVE);
+    expect(manager.save).toHaveBeenCalledWith(
+      EmployeeInactivePeriod,
+      expect.objectContaining({
+        employee_id: employee.id,
+        inactive_from: new Date('2026-02-01T00:00:00.000Z'),
+        inactive_to: null,
+        reactivation_date: null,
+        inactive_type: type,
+        reason,
+      }),
+    );
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: 'actor-user-id',
+        action: 'EMPLOYEE_INACTIVE',
+        entity_id: employee.id,
+      }),
+      expect.any(Object),
+    );
+  });
+
+  it('closes the open inactive period on reactivation and preserves its history', async () => {
+    const employee = activeEmployee({ status: EmployeeStatus.INACTIVE });
+    const openPeriod = Object.assign(new EmployeeInactivePeriod(), {
+      id: 'inactive-period-1',
+      employee_id: employee.id,
+      inactive_from: new Date('2026-02-01T00:00:00.000Z'),
+      inactive_to: null,
+      reactivation_date: null,
+      inactive_type: InactivePeriodType.UNPAID,
+      reason: 'Leave',
+    });
+    const { service } = createUpdateHarness(employee, {
+      inactivePeriods: [openPeriod],
+    });
+
+    await service.updateEmploymentStatus(
+      employee.id,
+      {
+        status: EmployeeStatus.ACTIVE,
+        reactivation_date: '2026-02-10',
+      },
+      'actor-user-id',
+    );
+
+    expect(employee.status).toBe(EmployeeStatus.ACTIVE);
+    expect(openPeriod.inactive_to).toEqual(
+      new Date('2026-02-09T00:00:00.000Z'),
+    );
+    expect(openPeriod.reactivation_date).toEqual(
+      new Date('2026-02-10T00:00:00.000Z'),
+    );
+  });
+
+  it('allows multiple non-overlapping inactive/reactivated periods', async () => {
+    const employee = activeEmployee();
+    const { service, inactivePeriodRepository } = createUpdateHarness(employee);
+
+    await service.updateEmploymentStatus(
+      employee.id,
+      {
+        status: EmployeeStatus.INACTIVE,
+        inactive_from_date: '2026-02-01',
+        inactive_type: InactivePeriodType.PAID,
+        reason: 'First period',
+      },
+      'actor-user-id',
+    );
+    await service.updateEmploymentStatus(
+      employee.id,
+      {
+        status: EmployeeStatus.ACTIVE,
+        reactivation_date: '2026-02-10',
+      },
+      'actor-user-id',
+    );
+    await service.updateEmploymentStatus(
+      employee.id,
+      {
+        status: EmployeeStatus.INACTIVE,
+        inactive_from_date: '2026-02-15',
+        inactive_type: InactivePeriodType.UNPAID,
+        reason: 'Second period',
+      },
+      'actor-user-id',
+    );
+
+    const history = await service.findEmploymentHistory(employee.id);
+    expect(employee.status).toBe(EmployeeStatus.INACTIVE);
+    expect(history.inactive_periods).toHaveLength(2);
+    expect(history.inactive_periods[0]).toMatchObject({
+      inactive_from: '2026-02-01',
+      inactive_to: '2026-02-09',
+      reactivation_date: '2026-02-10',
+    });
+    expect(history.inactive_periods[1]).toMatchObject({
+      inactive_from: '2026-02-15',
+      inactive_to: null,
+    });
+    expect(inactivePeriodRepository.find).toHaveBeenCalled();
+  });
+
+  it('rejects overlapping inactive periods and reactivation before the start date', async () => {
+    const previousPeriod = Object.assign(new EmployeeInactivePeriod(), {
+      id: 'inactive-period-1',
+      employee_id: 'employee-id',
+      inactive_from: new Date('2026-01-10T00:00:00.000Z'),
+      inactive_to: new Date('2026-01-19T00:00:00.000Z'),
+      reactivation_date: new Date('2026-01-20T00:00:00.000Z'),
+      inactive_type: InactivePeriodType.PAID,
+      reason: 'Previous leave',
+    });
+    const employee = activeEmployee();
+    const { service } = createUpdateHarness(employee, {
+      inactivePeriods: [previousPeriod],
+    });
+
+    await expect(
+      service.updateEmploymentStatus(
+        employee.id,
+        {
+          status: EmployeeStatus.INACTIVE,
+          inactive_from_date: '2026-01-20',
+          inactive_type: InactivePeriodType.UNPAID,
+          reason: 'Overlap',
+        },
+        'actor-user-id',
+      ),
+    ).rejects.toThrow('must start after the previous reactivation date');
+
+    const inactiveEmployee = activeEmployee({
+      status: EmployeeStatus.INACTIVE,
+    });
+    const openPeriod = Object.assign(new EmployeeInactivePeriod(), {
+      employee_id: inactiveEmployee.id,
+      inactive_from: new Date('2026-02-01T00:00:00.000Z'),
+      inactive_to: null,
+      reactivation_date: null,
+      inactive_type: InactivePeriodType.PAID,
+      reason: 'Leave',
+    });
+    const inactiveHarness = createUpdateHarness(inactiveEmployee, {
+      inactivePeriods: [openPeriod],
+    });
+    await expect(
+      inactiveHarness.service.updateEmploymentStatus(
+        inactiveEmployee.id,
+        {
+          status: EmployeeStatus.ACTIVE,
+          reactivation_date: '2026-01-31',
+        },
+        'actor-user-id',
+      ),
+    ).rejects.toThrow('Reactivation date must be after the inactive start date');
+  });
+
+  it('rolls back status and history changes when transactional auditing fails', async () => {
+    const employee = activeEmployee();
+    const { service, notificationsService, auditService } =
+      createUpdateHarness(employee, {
+        auditError: new Error('audit storage unavailable'),
+      });
+
+    await expect(
+      service.updateEmploymentStatus(
+        employee.id,
+        {
+          status: EmployeeStatus.INACTIVE,
+          inactive_from_date: '2026-02-01',
+          inactive_type: InactivePeriodType.UNPAID,
+          reason: 'Leave',
+        },
+        'actor-user-id',
+      ),
+    ).rejects.toThrow('audit storage unavailable');
+
+    const history = await service.findEmploymentHistory(employee.id);
+    expect(employee.status).toBe(EmployeeStatus.ACTIVE);
+    expect(history.inactive_periods).toEqual([]);
+    expect(notificationsService.notifyOtherRoleSafely).not.toHaveBeenCalled();
+    expect(auditService.log).toHaveBeenCalledOnce();
+  });
+
+  it('does not allow normal reactivation of a terminated employee', async () => {
+    const employee = activeEmployee({
+      status: EmployeeStatus.TERMINATED,
+      termination_effective_date: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    const { service } = createUpdateHarness(employee);
+
+    await expect(
+      service.updateEmploymentStatus(
+        employee.id,
+        {
+          status: EmployeeStatus.ACTIVE,
+          reactivation_date: '2026-03-01',
+        },
+        'actor-user-id',
+      ),
+    ).rejects.toThrow('Terminated employees cannot be reactivated');
+  });
+
+  it('allows explicit verification of an empty legacy history without fabricating records', async () => {
+    const employee = activeEmployee({
+      employment_history_complete: false,
+    });
+    const { service } = createUpdateHarness(employee);
+
+    const history = await service.resolveEmploymentHistory(
+      employee.id,
+      { inactive_periods: [] },
+      'actor-user-id',
+    );
+
+    expect(history.employment_history_complete).toBe(true);
+    expect(history.inactive_periods).toEqual([]);
+    expect(employee.employment_history_complete).toBe(true);
   });
 });

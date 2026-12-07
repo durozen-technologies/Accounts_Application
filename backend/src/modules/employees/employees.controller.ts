@@ -16,6 +16,9 @@ import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 
 import { EmployeeDetailsResponse } from './dto/employee-details-response.dto';
+import { EmployeeSensitiveDetailsResponse } from './dto/employee-sensitive-details-response.dto';
+import { EmployeeEmploymentStatusDto } from './dto/employee-employment-status.dto';
+import { ResolveEmploymentHistoryDto } from './dto/resolve-employment-history.dto';
 
 import { Employee } from './entities/employee.entity';
 
@@ -56,6 +59,42 @@ export class EmployeesController {
   @Get()
   findAll() {
     return this.employeesService.findAll();
+  }
+
+  @Get(':id/sensitive-details')
+  findSensitiveDetails(
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string },
+  ): Promise<EmployeeSensitiveDetailsResponse> {
+    return this.employeesService.findSensitiveDetailsById(id, user.id);
+  }
+
+  @Get(':id/employment-history')
+  findEmploymentHistory(@Param('id') id: string) {
+    return this.employeesService.findEmploymentHistory(id);
+  }
+
+  @Post(':id/employment-history/resolve')
+  resolveEmploymentHistory(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+    @Body() dto: ResolveEmploymentHistoryDto,
+  ) {
+    return this.employeesService.resolveEmploymentHistory(id, dto, user.id);
+  }
+
+  @Put(':id/employment-status')
+  async updateEmploymentStatus(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+    @Body() dto: EmployeeEmploymentStatusDto,
+  ): Promise<EmployeeDetailsResponse> {
+    const employee = await this.employeesService.updateEmploymentStatus(
+      id,
+      dto,
+      user.id,
+    );
+    return this.toSafeResponse(employee);
   }
 
   @Post()

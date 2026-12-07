@@ -1,4 +1,12 @@
-import { Controller, Get, Post, Param, Body, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Param,
+  Body,
+  UseGuards,
+  Query,
+} from '@nestjs/common';
 import { PayrollService } from './payroll.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -17,6 +25,26 @@ export class PayrollController {
   @Get()
   findAll() {
     return this.payrollService.findAll();
+  }
+
+  @Get('eligibility')
+  getPayrollEligibility(
+    @Query('month') month: string,
+    @Query('year') year: string,
+  ) {
+    return this.payrollService.getPayrollEligibility(
+      Number(month),
+      Number(year),
+    );
+  }
+
+  @Post('draft')
+  async saveDraft(
+    @Body('month') month: number,
+    @Body('year') year: number,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.payrollService.saveDraft(Number(month), Number(year), user.id);
   }
 
   @Post('calculate')
@@ -52,6 +80,7 @@ export class PayrollController {
     @Body('item_id') itemId: string,
     @Body('bank_account_id') bankAccountId: string,
     @Body('payment_mode') paymentMode: any,
+    @Body('amount') amount: number | string | undefined,
     @CurrentUser() user: { id: string },
   ) {
     return this.payrollService.recordSalaryPayment(
@@ -59,6 +88,7 @@ export class PayrollController {
       bankAccountId,
       paymentMode,
       user.id,
+      amount,
     );
   }
 

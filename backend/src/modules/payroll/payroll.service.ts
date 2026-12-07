@@ -23,6 +23,8 @@ import { SalaryPayment } from './entities/salary-payment.entity';
 import { EmployeeSalaryAdvance } from './entities/employee-salary-advance.entity';
 import { EmployeeSalaryAdvanceRecoveryAllocation } from './entities/employee-salary-advance-recovery-allocation.entity';
 import { Employee } from '../employees/entities/employee.entity';
+import { EmployeeInactivePeriod } from '../employees/entities/employee-inactive-period.entity';
+import { InactivePeriodType } from '../employees/inactive-period-type.enum';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 
 import { AccountingService } from '../accounting/accounting.service';
@@ -45,6 +47,194 @@ import {
   toPayrollRunResponse,
 } from './dto/payroll-response.dto';
 
+type EmployeeEligibility = {
+  employee: Employee;
+  activeDays: number;
+  paidInactiveDays: number;
+  unpaidInactiveDays: number;
+  payableDays: number;
+  employmentDays: number;
+  calendarDays: number;
+};
+
+type BlockedEmployeeEligibility = {
+  employee: Employee;
+  reason: string;
+};
+
+function dateOnly(value: Date | string): string {
+  if (typeof value === 'string') return value.slice(0, 10);
+  return value.toISOString().slice(0, 10);
+}
+
+function daysBetweenInclusive(start: string, end: string): number {
+  const startTime = Date.parse(`${start}T00:00:00.000Z`);
+  const endTime = Date.parse(`${end}T00:00:00.000Z`);
+  return Math.floor((endTime - startTime) / 86_400_000) + 1;
+}
+
+function buildEmployeeEligibility(
+  employees: Employee[],
+  periods: EmployeeInactivePeriod[],
+  month: number,
+  year: number,
+): {
+  eligible: EmployeeEligibility[];
+  blocked: BlockedEmployeeEligibility[];
+} {
+  const monthStart = `${year}-${String(month).padStart(2, '0')}-01`;
+  const monthEnd = new Date(Date.UTC(year, month, 0))
+    .toISOString()
+    .slice(0, 10);
+  const calendarDays = daysBetweenInclusive(monthStart, monthEnd);
+  const periodsByEmployee = new Map<string, EmployeeInactivePeriod[]>();
+  for (const period of periods) {
+    const employeePeriods = periodsByEmployee.get(period.employee_id) ?? [];
+    employeePeriods.push(period);
+    periodsByEmployee.set(period.employee_id, employeePeriods);
+  }
+
+  const eligible: EmployeeEligibility[] = [];
+  const blocked: BlockedEmployeeEligibility[] = [];
+  for (const employee of employees) {
+    const joiningDate = dateOnly(employee.joining_date);
+    const terminationDate = employee.termination_effective_date
+      ? dateOnly(employee.termination_effective_date)
+      : null;
+    if (joiningDate > monthEnd || (terminationDate && terminationDate < monthStart)) {
+      continue;
+    }
+
+    const employeePeriods = (periodsByEmployee.get(employee.id) ?? []).sort(
+      (left, right) =>
+        dateOnly(left.inactive_from).localeCompare(dateOnly(right.inactive_from)),
+    );
+    if (!employee.employment_history_complete) {
+      blocked.push({
+        employee,
+        reason: 'Legacy employment history has not been resolved',
+      });
+      continue;
+    }
+    if (
+      employee.status === EmployeeStatus.TERMINATED &&
+      !terminationDate
+    ) {
+      blocked.push({
+        employee,
+        reason: 'Termination effective date is missing',
+      });
+      continue;
+    }
+    if (
+      employee.status !== EmployeeStatus.TERMINATED &&
+      terminationDate
+    ) {
+      blocked.push({
+        employee,
+        reason: 'Termination date conflicts with the current employee status',
+      });
+      continue;
+    }
+
+    let invalidHistory = false;
+    let previousEnd: string | null = null;
+    for (let index = 0; index < employeePeriods.length; index += 1) {
+      const period = employeePeriods[index];
+      const start = dateOnly(period.inactive_from);
+      const end = period.inactive_to ? dateOnly(period.inactive_to) : null;
+      const reactivation = period.reactivation_date
+        ? dateOnly(period.reactivation_date)
+        : null;
+      if (
+        start < joiningDate ||
+        (end && end < start) ||
+        (reactivation && (!end || reactivation <= start)) ||
+        (reactivation &&
+          daysBetweenInclusive(end, reactivation) !== 2) ||
+        (previousEnd && start <= previousEnd) ||
+        (terminationDate && start > terminationDate) ||
+        (terminationDate && end && end > terminationDate) ||
+        (!reactivation && !end && index !== employeePeriods.length - 1) ||
+        (!reactivation && end && employee.status !== EmployeeStatus.TERMINATED)
+      ) {
+        invalidHistory = true;
+        break;
+      }
+      previousEnd = reactivation ?? end;
+    }
+    const openPeriods = employeePeriods.filter(
+      (period) => !period.inactive_to && !period.reactivation_date,
+    );
+    if (
+      (employee.status === EmployeeStatus.INACTIVE &&
+        (openPeriods.length !== 1 ||
+          employeePeriods[employeePeriods.length - 1] !== openPeriods[0])) ||
+      (employee.status !== EmployeeStatus.INACTIVE && openPeriods.length > 0) ||
+      invalidHistory
+    ) {
+      blocked.push({
+        employee,
+        reason: 'Employment status history is inconsistent',
+      });
+      continue;
+    }
+
+    const employmentStart =
+      joiningDate > monthStart ? joiningDate : monthStart;
+    const employmentEnd =
+      terminationDate && terminationDate < monthEnd
+        ? terminationDate
+        : monthEnd;
+    if (employmentEnd < employmentStart) continue;
+
+    const employmentDays = daysBetweenInclusive(
+      employmentStart,
+      employmentEnd,
+    );
+    let paidInactiveDays = 0;
+    let unpaidInactiveDays = 0;
+    for (const period of employeePeriods) {
+      const periodStart = dateOnly(period.inactive_from);
+      const periodEnd = period.inactive_to
+        ? dateOnly(period.inactive_to)
+        : monthEnd;
+      const overlapStart =
+        periodStart > employmentStart ? periodStart : employmentStart;
+      const overlapEnd = periodEnd < employmentEnd ? periodEnd : employmentEnd;
+      if (overlapEnd >= overlapStart) {
+        const inactiveDays = daysBetweenInclusive(overlapStart, overlapEnd);
+        if (period.inactive_type === InactivePeriodType.PAID) {
+          paidInactiveDays += inactiveDays;
+        } else {
+          unpaidInactiveDays += inactiveDays;
+        }
+      }
+    }
+
+    const activeDays = employmentDays - paidInactiveDays - unpaidInactiveDays;
+    const payableDays = activeDays + paidInactiveDays;
+    if (payableDays === 0) continue;
+
+    eligible.push({
+      employee,
+      activeDays,
+      paidInactiveDays,
+      unpaidInactiveDays,
+      payableDays,
+      employmentDays,
+      calendarDays,
+    });
+  }
+
+  return { eligible, blocked };
+}
+
+function prorateCents(monthlyCents: bigint, payableDays: number, days: number) {
+  return (monthlyCents * BigInt(payableDays) * 2n + BigInt(days)) /
+    (2n * BigInt(days));
+}
+
 @Injectable()
 export class PayrollService {
   constructor(
@@ -59,6 +249,8 @@ export class PayrollService {
 
     @InjectRepository(Employee)
     private readonly employeeRepository: Repository<Employee>,
+    @InjectRepository(EmployeeInactivePeriod)
+    private readonly inactivePeriodRepository: Repository<EmployeeInactivePeriod>,
     @InjectRepository(EmployeeSalaryAdvance)
     private readonly advanceRepository: Repository<EmployeeSalaryAdvance>,
     @InjectRepository(CashBankAccount)
@@ -101,6 +293,54 @@ export class PayrollService {
     };
   }
 
+  private validatePayrollPeriod(month: number, year: number): void {
+    if (!Number.isInteger(month) || month < 1 || month > 12) {
+      throw new BadRequestException(
+        'Payroll month must be an integer between 1 and 12',
+      );
+    }
+    if (!Number.isInteger(year) || year < 1 || year > 9999) {
+      throw new BadRequestException(
+        'Payroll year must be a valid four-digit year',
+      );
+    }
+  }
+
+  private async loadEmployeeEligibility(month: number, year: number) {
+    const employees = await this.employeeRepository.find({
+      order: { name: 'ASC' },
+    });
+    const employeeIds = employees.map((employee) => employee.id);
+    const periods =
+      employeeIds.length > 0
+        ? await this.inactivePeriodRepository.find({
+            where: { employee_id: In(employeeIds) },
+            order: { inactive_from: 'ASC' },
+          })
+        : [];
+    return buildEmployeeEligibility(employees, periods, month, year);
+  }
+
+  private assertPayrollEligibility(
+    eligibility: ReturnType<typeof buildEmployeeEligibility>,
+    month: number,
+    year: number,
+  ): void {
+    if (eligibility.blocked.length > 0) {
+      const blockedEmployees = eligibility.blocked
+        .map(({ employee }) => employee.employee_code)
+        .join(', ');
+      throw new ConflictException(
+        `Payroll for ${month}/${year} is blocked until employment history is resolved for: ${blockedEmployees}.`,
+      );
+    }
+    if (eligibility.eligible.length === 0) {
+      throw new BadRequestException(
+        `No employees are eligible for payroll in ${month}/${year}`,
+      );
+    }
+  }
+
   private async runPayrollTransaction<T>(
     userId: string,
     operation: string,
@@ -125,6 +365,30 @@ export class PayrollService {
     }
   }
 
+  private async attachPaymentBalances(
+    run: PayrollRun,
+  ): Promise<PayrollRunResponse> {
+    const response = toPayrollRunResponse(run);
+    for (const item of response.items) {
+      const payments = await this.paymentRepository.find({
+        where: { payroll_item_id: item.id },
+      });
+      const alreadyPaidCents = payments.reduce(
+        (total, payment) =>
+          total + amountToCents(payment.amount, true),
+        0n,
+      );
+      const netCents = amountToCents(item.net_pay, true);
+      const remainingCents =
+        netCents > alreadyPaidCents ? netCents - alreadyPaidCents : 0n;
+      Object.assign(item, {
+        already_paid_amount: centsToNumber(alreadyPaidCents),
+        remaining_payable: centsToNumber(remainingCents),
+      });
+    }
+    return response;
+  }
+
   async findAll(): Promise<PayrollRunResponse[]> {
     const runs = await this.runRepository.find({
       relations: ['items', 'items.employee'],
@@ -133,7 +397,53 @@ export class PayrollService {
         payroll_month: 'DESC',
       },
     });
-    return runs.map(toPayrollRunResponse);
+    return Promise.all(runs.map((run) => this.attachPaymentBalances(run)));
+  }
+
+  async getPayrollEligibility(month: number, year: number) {
+    this.validatePayrollPeriod(month, year);
+    const result = await this.loadEmployeeEligibility(month, year);
+
+    return {
+      month,
+      year,
+      eligible_employees: result.eligible.map(
+        ({
+          employee,
+          activeDays,
+          paidInactiveDays,
+          unpaidInactiveDays,
+          payableDays,
+          employmentDays,
+          calendarDays,
+        }) => ({
+          id: employee.id,
+          employee_code: employee.employee_code,
+          name: employee.name,
+          department: employee.department,
+          designation: employee.designation,
+          status: employee.status,
+          joining_date: dateOnly(employee.joining_date),
+          basic_salary: employee.basic_salary,
+          hra: employee.hra,
+          allowances: employee.allowances,
+          incentives: employee.incentives,
+          deductions: employee.deductions,
+          employment_days: employmentDays,
+          active_days: activeDays,
+          paid_inactive_days: paidInactiveDays,
+          unpaid_inactive_days: unpaidInactiveDays,
+          payable_days: payableDays,
+          calendar_days: calendarDays,
+        }),
+      ),
+      blocked_employees: result.blocked.map(({ employee, reason }) => ({
+        id: employee.id,
+        employee_code: employee.employee_code,
+        name: employee.name,
+        reason,
+      })),
+    };
   }
 
   private async findByIdEntity(id: string): Promise<PayrollRun> {
@@ -150,7 +460,84 @@ export class PayrollService {
   }
 
   async findById(id: string): Promise<PayrollRunResponse> {
-    return toPayrollRunResponse(await this.findByIdEntity(id));
+    return this.attachPaymentBalances(await this.findByIdEntity(id));
+  }
+
+  async saveDraft(
+    month: number,
+    year: number,
+    userId: string,
+  ): Promise<PayrollRunResponse> {
+    this.validatePayrollPeriod(month, year);
+
+    const existing = await this.runRepository.findOne({
+      where: {
+        payroll_month: month,
+        payroll_year: year,
+      },
+    });
+
+    if (existing) {
+      if (existing.status === PayrollStatus.DRAFT) {
+        return this.findById(existing.id);
+      }
+
+      throw new ConflictException(
+        `A payroll run for ${month}/${year} already exists with status ${existing.status}; Save Draft cannot replace it.`,
+      );
+    }
+
+    const activeFy = await this.companyService.getActiveFinancialYear();
+    if (!activeFy) {
+      throw new BadRequestException('No active financial year found');
+    }
+
+    const runId = await this.runPayrollTransaction(
+      userId,
+      'draft creation',
+      null,
+      async (manager) => {
+        const run = manager.create(PayrollRun, {
+          payroll_month: month,
+          payroll_year: year,
+          total_gross: 0,
+          total_deductions: 0,
+          total_net_pay: 0,
+          status: PayrollStatus.DRAFT,
+          financial_year_id: activeFy.id,
+          created_by_id: userId,
+          items: [],
+        });
+        const savedRun = await manager.save(run);
+
+        await this.auditService.log(
+          {
+            user_id: userId,
+            action: 'CREATE_PAYROLL_DRAFT',
+            entity_type: 'PAYROLL_RUN',
+            entity_id: savedRun.id,
+            old_values: null,
+            new_values: {
+              description: 'Payroll draft created without calculation.',
+              ...this.createPayrollAuditSnapshot(savedRun),
+            },
+          },
+          manager,
+        );
+
+        return savedRun.id;
+      },
+    );
+
+    const draft = await this.findById(runId);
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'Payroll draft saved',
+      message: `Payroll draft for ${month}/${year} is ready to calculate.`,
+      type: 'PAYROLL_DRAFT_SAVED',
+      module: 'payroll',
+      related_record_id: draft.id,
+    });
+    return draft;
   }
 
   // Approve a calculated payroll run
@@ -229,6 +616,8 @@ export class PayrollService {
     year: number,
     userId: string,
   ): Promise<PayrollRunResponse> {
+    this.validatePayrollPeriod(month, year);
+
     const activeFy = await this.companyService.getActiveFinancialYear();
     if (!activeFy) throw new BadRequestException('No active financial year found');
 
@@ -238,27 +627,30 @@ export class PayrollService {
         payroll_year: year,
       },
     });
+    const recalculableStatuses = [
+      PayrollStatus.DRAFT,
+      PayrollStatus.CALCULATED,
+      PayrollStatus.APPROVED,
+    ];
     if (
       existing &&
-      existing.status !== PayrollStatus.DRAFT &&
-      existing.status !== PayrollStatus.CALCULATED
+      !recalculableStatuses.includes(existing.status)
     ) {
-      throw new ConflictException(`Payroll for ${month}/${year} is already ${existing.status}`);
-    }
-
-    const employees = await this.employeeRepository.find({
-      where: {
-        status: EmployeeStatus.ACTIVE,
-      },
-    });
-
-    if (employees.length === 0) {
-      throw new BadRequestException(
-        'No active employees found to process payroll',
+      throw new ConflictException(
+        `Payroll for ${month}/${year} is ${existing.status} and cannot be recalculated.`,
       );
     }
 
-    const employeeIds = new Set(employees.map((employee) => employee.id));
+    const initialEligibility = await this.loadEmployeeEligibility(month, year);
+    this.assertPayrollEligibility(initialEligibility, month, year);
+    let employees = initialEligibility.eligible.map((entry) => entry.employee);
+    let eligibilityByEmployee = new Map(
+      initialEligibility.eligible.map((entry) => [
+        entry.employee.id,
+        entry,
+      ]),
+    );
+    let employeeIds = new Set(employees.map((employee) => employee.id));
     const payrollMonth = `${year}-${String(month).padStart(2, '0')}`;
     const calculationResult = await this.runPayrollTransaction(
       userId,
@@ -266,6 +658,7 @@ export class PayrollService {
       existing?.id ?? null,
       async (manager) => {
       let run: PayrollRun;
+      let existingItems: PayrollItem[] = [];
       if (existing) {
         const lockedRun = await manager
           .createQueryBuilder(PayrollRun, 'run')
@@ -274,14 +667,44 @@ export class PayrollService {
           .getOne();
         if (!lockedRun) throw new NotFoundException('Payroll run not found');
         if (
-          lockedRun.status !== PayrollStatus.DRAFT &&
-          lockedRun.status !== PayrollStatus.CALCULATED
+          !recalculableStatuses.includes(lockedRun.status)
         ) {
           throw new ConflictException(
-            `Payroll for ${month}/${year} is already ${lockedRun.status}`,
+            `Payroll for ${month}/${year} is ${lockedRun.status} and cannot be recalculated.`,
           );
         }
+        if (lockedRun.journal_entry_id) {
+          throw new ConflictException(
+            `Payroll for ${month}/${year} has a posted journal entry and cannot be recalculated.`,
+          );
+        }
+
         run = lockedRun;
+        existingItems = await manager.find(PayrollItem, {
+          where: { payroll_run_id: run.id },
+        });
+        if (
+          existingItems.some(
+            (item) => item.payment_status === SalaryPaymentStatus.PAID,
+          )
+        ) {
+          throw new ConflictException(
+            `Payroll for ${month}/${year} contains employee items marked PAID and cannot be recalculated.`,
+          );
+        }
+        if (existingItems.length > 0) {
+          const salaryPayments = await manager.find(SalaryPayment, {
+            where: {
+              payroll_item_id: In(existingItems.map((item) => item.id)),
+            },
+          });
+          if (salaryPayments.length > 0) {
+            throw new ConflictException(
+              `Payroll for ${month}/${year} has recorded salary payments and cannot be recalculated.`,
+            );
+          }
+        }
+        run.items = existingItems;
       } else {
         run = manager.create(PayrollRun, {
           payroll_month: month,
@@ -296,6 +719,35 @@ export class PayrollService {
         );
         run = await manager.save(run);
       }
+
+      const lockedEmployees = await manager.find(Employee, {
+        where: { id: In([...employeeIds]) },
+        lock: { mode: 'pessimistic_read' },
+      });
+      const lockedPeriods =
+        lockedEmployees.length > 0
+          ? await manager.find(EmployeeInactivePeriod, {
+              where: {
+                employee_id: In(lockedEmployees.map((employee) => employee.id)),
+              },
+              lock: { mode: 'pessimistic_read' },
+            })
+          : [];
+      const lockedEligibility = buildEmployeeEligibility(
+        lockedEmployees,
+        lockedPeriods,
+        month,
+        year,
+      );
+      this.assertPayrollEligibility(lockedEligibility, month, year);
+      employees = lockedEligibility.eligible.map((entry) => entry.employee);
+      eligibilityByEmployee = new Map(
+        lockedEligibility.eligible.map((entry) => [
+          entry.employee.id,
+          entry,
+        ]),
+      );
+      employeeIds = new Set(employees.map((employee) => employee.id));
 
       const oldSnapshot = existing
         ? this.createPayrollAuditSnapshot(run)
@@ -398,17 +850,64 @@ export class PayrollService {
       >();
 
       for (const emp of employees) {
-        const basicCents = amountToCents(emp.basic_salary ?? 0, true);
-        const hraCents = amountToCents(emp.hra ?? 0, true);
-        const allowancesCents = amountToCents(emp.allowances ?? 0, true);
-        const incentivesCents = 0n;
+        const eligibility = eligibilityByEmployee.get(emp.id);
+        if (!eligibility) {
+          throw new InternalServerErrorException(
+            'Payroll eligibility changed during calculation',
+          );
+        }
+        const monthlyBasicCents = amountToCents(
+          emp.basic_salary ?? 0,
+          true,
+        );
+        const monthlyHraCents = amountToCents(emp.hra ?? 0, true);
+        const monthlyAllowancesCents = amountToCents(
+          emp.allowances ?? 0,
+          true,
+        );
+        const monthlyIncentivesCents = amountToCents(
+          emp.incentives ?? 0,
+          true,
+        );
+        const basicCents = prorateCents(
+          monthlyBasicCents,
+          eligibility.payableDays,
+          eligibility.calendarDays,
+        );
+        const hraCents = prorateCents(
+          monthlyHraCents,
+          eligibility.payableDays,
+          eligibility.calendarDays,
+        );
+        const allowancesCents = prorateCents(
+          monthlyAllowancesCents,
+          eligibility.payableDays,
+          eligibility.calendarDays,
+        );
+        const incentivesCents = prorateCents(
+          monthlyIncentivesCents,
+          eligibility.payableDays,
+          eligibility.calendarDays,
+        );
         const grossCents =
           basicCents + hraCents + allowancesCents + incentivesCents;
+        const monthlyGrossCents =
+          monthlyBasicCents +
+          monthlyHraCents +
+          monthlyAllowancesCents +
+          monthlyIncentivesCents;
+        // This is a breakdown of the proration already reflected in gross, not an extra deduction.
+        const unpaidSalaryDeductionCents = prorateCents(
+          monthlyGrossCents,
+          eligibility.unpaidInactiveDays,
+          eligibility.calendarDays,
+        );
 
-        const pfCents = (basicCents * 12n + 50n) / 100n;
+        const pfCents = 0n;
         const tdsCents = 0n;
         const esiCents = 0n;
-        const employeeDeductionsCents = 0n;
+        const employeeDeductionsCents =
+          amountToCents(emp.deductions ?? 0, true);
         const existingDeductionsCents =
           employeeDeductionsCents + pfCents + tdsCents + esiCents;
         const availableNetCents =
@@ -487,6 +986,12 @@ export class PayrollService {
           allowances: centsToNumber(allowancesCents),
           incentives: centsToNumber(incentivesCents),
           gross_earnings: centsToNumber(grossCents),
+          active_days: eligibility.activeDays,
+          paid_inactive_days: eligibility.paidInactiveDays,
+          unpaid_inactive_days: eligibility.unpaidInactiveDays,
+          unpaid_salary_deduction: centsToNumber(
+            unpaidSalaryDeductionCents,
+          ),
           pf_deduction: centsToNumber(pfCents),
           esi_deduction: centsToNumber(esiCents),
           tds_deduction: centsToNumber(tdsCents),
@@ -500,6 +1005,7 @@ export class PayrollService {
       }
 
       const savedItems = await manager.save(items);
+      run.items = savedItems;
       const allocationRows = savedItems.flatMap((item) =>
         (allocationsByEmployee.get(item.employee_id) ?? []).map(
           (allocation) =>
@@ -599,16 +1105,11 @@ export class PayrollService {
 
       const oldSnapshot = this.createPayrollAuditSnapshot(run);
 
-      if (run.status === PayrollStatus.POSTED) {
-        throw new BadRequestException('Payroll is already posted');
-      }
-
       if (
-        run.status !== PayrollStatus.APPROVED &&
-        run.status !== PayrollStatus.CALCULATED
+        run.status !== PayrollStatus.APPROVED
       ) {
         throw new ConflictException(
-          `Only calculated or approved payroll can be posted. Current status: ${run.status}`,
+          `Only approved payroll can be posted. Current status: ${run.status}`,
         );
       }
 
@@ -894,6 +1395,7 @@ export class PayrollService {
     bankAccountId: string,
     paymentMode: any,
     userId: string,
+    requestedAmount?: number | string,
   ): Promise<SalaryPayment> {
     const item = await this.itemRepository.findOne({
       where: {
@@ -916,6 +1418,16 @@ export class PayrollService {
     ) {
       throw new BadRequestException(
         'Salary is already paid for this employee',
+      );
+    }
+
+    if (
+      item.payroll_run.status !== PayrollStatus.POSTED &&
+      item.payroll_run.status !== PayrollStatus.PARTIALLY_PAID &&
+      item.payroll_run.status !== PayrollStatus.PAID
+    ) {
+      throw new BadRequestException(
+        'Salary payments can only be recorded for posted payroll',
       );
     }
 
@@ -947,8 +1459,82 @@ export class PayrollService {
       'salary payment',
       item.payroll_run_id,
       async (manager) => {
-        const netAmount = Number(item.net_pay);
-        const oldPaymentStatus = item.payment_status;
+        const lockedItem = await manager.findOne(PayrollItem, {
+          where: { id: item.id },
+          relations: ['payroll_run', 'employee'],
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!lockedItem) {
+          throw new NotFoundException('Payroll item not found');
+        }
+        if (lockedItem.payment_status === SalaryPaymentStatus.PAID) {
+          throw new BadRequestException(
+            'Salary is already paid for this employee',
+          );
+        }
+
+        const lockedRun = await manager.findOne(PayrollRun, {
+          where: { id: lockedItem.payroll_run_id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!lockedRun) {
+          throw new NotFoundException('Payroll run not found');
+        }
+        if (
+          lockedRun.status !== PayrollStatus.POSTED &&
+          lockedRun.status !== PayrollStatus.PARTIALLY_PAID &&
+          lockedRun.status !== PayrollStatus.PAID
+        ) {
+          throw new BadRequestException(
+            'Salary payments can only be recorded for posted payroll',
+          );
+        }
+
+        const lockedBankAccount = await manager.findOne(CashBankAccount, {
+          where: { id: bankAccountId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!lockedBankAccount) {
+          throw new BadRequestException('Bank account not found');
+        }
+        if (!lockedBankAccount.ledger_account_id) {
+          throw new BadRequestException(
+            'Selected account is not linked to a ledger account',
+          );
+        }
+
+        const netCents = amountToCents(lockedItem.net_pay, true);
+        const existingPayments = await manager.find(SalaryPayment, {
+          where: { payroll_item_id: lockedItem.id },
+        });
+        const alreadyPaidCents = existingPayments.reduce(
+          (total, payment) =>
+            total + amountToCents(payment.amount, true),
+          0n,
+        );
+        const remainingCents = netCents - alreadyPaidCents;
+        if (remainingCents <= 0n) {
+          throw new ConflictException(
+            'Payroll item has no remaining salary payable',
+          );
+        }
+
+        const paymentCents =
+          requestedAmount === undefined
+            ? remainingCents
+            : amountToCents(requestedAmount, true);
+        if (paymentCents <= 0n) {
+          throw new BadRequestException(
+            'Salary payment amount must be greater than zero',
+          );
+        }
+        if (paymentCents > remainingCents) {
+          throw new BadRequestException(
+            'Salary payment amount cannot exceed the remaining payable',
+          );
+        }
+        const netAmount = Number(centsToNumber(paymentCents));
+        const oldPaymentStatus = lockedItem.payment_status;
 
         // Create salary payment record
 
@@ -957,7 +1543,7 @@ export class PayrollService {
           amount: netAmount,
           payment_date: new Date(),
           payment_mode: paymentMode,
-          account_id: bankAccount.id,
+          account_id: lockedBankAccount.id,
         });
 
         const saved = await manager.save(payment);
@@ -968,12 +1554,12 @@ export class PayrollService {
 
         const journalEntry =
           await this.accountingService.postJournalEntry({
-            narration: `Salary payment to ${item.employee.name} for ${item.payroll_run.payroll_month}/${item.payroll_run.payroll_year}`,
+            narration: `Salary payment to ${lockedItem.employee.name} for ${lockedItem.payroll_run.payroll_month}/${lockedItem.payroll_run.payroll_year}`,
             posting_date: new Date(),
             source_type: JournalSourceType.PAYROLL,
             source_id: saved.id,
             financial_year_id:
-              item.payroll_run.financial_year_id,
+              lockedItem.payroll_run.financial_year_id,
             created_by_id: userId,
             lines: [
               {
@@ -982,7 +1568,7 @@ export class PayrollService {
                 credit: 0,
               },
               {
-                account_id: bankAccount.ledger_account_id,
+                account_id: lockedBankAccount.ledger_account_id,
                 debit: 0,
                 credit: netAmount,
               },
@@ -995,21 +1581,45 @@ export class PayrollService {
 
         // Mark item as PAID
 
-        item.payment_status = SalaryPaymentStatus.PAID;
-        item.payment_date = new Date();
+        const paidCents = alreadyPaidCents + paymentCents;
+        lockedItem.payment_status =
+          paidCents === netCents
+            ? SalaryPaymentStatus.PAID
+            : SalaryPaymentStatus.PENDING;
+        if (paidCents === netCents) {
+          lockedItem.payment_date = new Date();
+        }
 
-        await manager.save(item);
+        await manager.save(lockedItem);
+
+        const payrollItems = await manager.find(PayrollItem, {
+          where: { payroll_run_id: lockedItem.payroll_run_id },
+        });
+        const allPaid = payrollItems.every(
+          (payrollItem) =>
+            payrollItem.payment_status === SalaryPaymentStatus.PAID,
+        );
+        const anyPaid = payrollItems.some(
+          (payrollItem) =>
+            payrollItem.payment_status === SalaryPaymentStatus.PAID,
+        );
+        if (allPaid) {
+          lockedRun.status = PayrollStatus.PAID;
+        } else if (anyPaid || paidCents < netCents) {
+          lockedRun.status = PayrollStatus.PARTIALLY_PAID;
+        }
+        await manager.save(lockedRun);
 
         // Update bank account balance
 
-        bankAccount.current_balance = Number(
+        lockedBankAccount.current_balance = Number(
           (
-            Number(bankAccount.current_balance) -
+            Number(lockedBankAccount.current_balance) -
             netAmount
           ).toFixed(2),
         );
 
-        await manager.save(bankAccount);
+        await manager.save(lockedBankAccount);
 
         const auditLog = await this.auditService.log(
           {
@@ -1018,15 +1628,15 @@ export class PayrollService {
             entity_type: 'SALARY_PAYMENT',
             entity_id: saved.id,
             old_values: {
-              payroll_item_id: item.id,
-              employee_id: item.employee_id,
-              payroll_run_id: item.payroll_run_id,
+              payroll_item_id: lockedItem.id,
+              employee_id: lockedItem.employee_id,
+              payroll_run_id: lockedItem.payroll_run_id,
               payment_status: oldPaymentStatus,
             },
             new_values: {
               description: 'Salary payment recorded.',
-              ...this.createSalaryPaymentAuditSnapshot(saved, item),
-              payment_status: item.payment_status,
+              ...this.createSalaryPaymentAuditSnapshot(saved, lockedItem),
+              payment_status: lockedItem.payment_status,
             },
           },
           manager,
@@ -1035,6 +1645,9 @@ export class PayrollService {
         return {
           payment: saved,
           auditLogId: auditLog.id,
+          paymentStatus: lockedItem.payment_status,
+          alreadyPaidAmount: centsToNumber(paidCents),
+          remainingAmount: centsToNumber(netCents - paidCents),
         };
       },
     );
@@ -1048,7 +1661,11 @@ export class PayrollService {
       event_key: `audit:${result.auditLogId}:notification`,
     });
 
-    return result.payment;
+    return Object.assign(result.payment, {
+      payment_status: result.paymentStatus,
+      already_paid_amount: result.alreadyPaidAmount,
+      remaining_amount: result.remainingAmount,
+    });
   }
 
   // ============================================

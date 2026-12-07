@@ -60,10 +60,32 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
       ) => transitionQueryBuilder,
     ),
     findOne: vi.fn(
-      async (_entity: typeof Employee, options: { where: { id: string } }) =>
-        options.where.id === employeeId ? employee : null,
+      async (
+        entity: typeof Employee | typeof EmployeeSalaryAdvance,
+        options: { where: { id?: string; employee_id?: string; status?: SalaryAdvanceStatus } },
+      ) => {
+        if (entity === Employee) {
+          return options.where.id === employeeId ? employee : null;
+        }
+        if (
+          entity === EmployeeSalaryAdvance &&
+          saved &&
+          saved.status === SalaryAdvanceStatus.PENDING_APPROVAL
+        ) {
+          return saved;
+        }
+        return null;
+      },
+    ),
+    create: vi.fn(
+      (
+        _entity: typeof EmployeeSalaryAdvance,
+        values: Partial<EmployeeSalaryAdvance>,
+      ) => Object.assign(new EmployeeSalaryAdvance(), values),
     ),
     save: vi.fn(async (advance: EmployeeSalaryAdvance) => {
+      if (!advance.id) advance.id = advanceId;
+      advance.employee = employee;
       saved = advance;
       return advance;
     }),
@@ -156,7 +178,7 @@ async function expectOneConflict(results: PromiseSettledResult<unknown>[]) {
 
 describe('SalaryAdvancesService', () => {
   it('creates a pending agreement with derived final month and initial balances', async () => {
-    const { service, advanceRepository } = createHarness();
+    const { service, transactionManager } = createHarness();
 
     const result = await service.create(validDto());
 
@@ -170,7 +192,30 @@ describe('SalaryAdvancesService', () => {
       employee_code: 'EMP-0001',
     });
     expect(result.employee).not.toHaveProperty('bank_account_number');
-    expect(advanceRepository.save).toHaveBeenCalledOnce();
+    expect(transactionManager.save).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalid request dates', async () => {
+    const { service } = createHarness();
+    await expect(
+      service.create(validDto({ request_date: '2026-02-30' })),
+    ).rejects.toThrow('request_date must be a valid date');
+  });
+
+  it('rejects future request dates', async () => {
+    const { service } = createHarness();
+    await expect(
+      service.create(validDto({ request_date: '2099-12-31' })),
+    ).rejects.toThrow('request_date cannot be in the future');
+  });
+
+  it('rejects recovery in the request month or earlier', async () => {
+    const { service } = createHarness();
+    await expect(
+      service.create(validDto({ recovery_start_month: '2026-11' })),
+    ).rejects.toThrow(
+      'recovery_start_month must be after the request month',
+    );
   });
 
   it.each([
@@ -212,8 +257,8 @@ describe('SalaryAdvancesService', () => {
       amount: 500,
       monthly: 500,
       count: 1,
-      start: '2026-01',
-      finalMonth: '2026-01',
+      start: '2026-12',
+      finalMonth: '2026-12',
       finalAmount: 500,
     },
     {
@@ -221,8 +266,8 @@ describe('SalaryAdvancesService', () => {
       amount: 1000,
       monthly: 250,
       count: 4,
-      start: '2026-02',
-      finalMonth: '2026-05',
+      start: '2026-12',
+      finalMonth: '2027-03',
       finalAmount: 250,
     },
     {
