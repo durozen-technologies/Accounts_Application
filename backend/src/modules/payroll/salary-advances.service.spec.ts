@@ -126,6 +126,7 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
   const service = new SalaryAdvancesService(
     advanceRepository as never,
     dataSource as never,
+    { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as never,
   );
 
   const createSavedAgreement = () => {

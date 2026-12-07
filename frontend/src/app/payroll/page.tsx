@@ -705,6 +705,11 @@ type JsPdfConstructor = new (options?: {
 }) => PdfDocument;
 type AutoTableFn = (doc: PdfDocument, options: AutoTableUserOptions) => void;
 
+function getLocalDateInputValue(): string {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
 interface PayrollRunItem {
   id: string;
   payroll_run_id: string;
@@ -715,6 +720,13 @@ interface PayrollRunItem {
   gross_earnings: number | string;
   pf_deduction: number | string;
   total_deductions?: number | string;
+  already_paid_amount?: number | string;
+  remaining_payable?: number | string;
+  active_days?: number;
+  paid_inactive_days?: number;
+  unpaid_inactive_days?: number;
+  unpaid_salary_deduction?: number | string;
+  advance_recovery?: number | string;
   net_pay: number | string;
   payment_status: string;
   employee?: {
@@ -763,7 +775,7 @@ export default function PayrollPage() {
   const [payrollRuns, setPayrollRuns] = useState<PayrollRunRecord[]>([]);
   const [employees, setEmployees] = useState<PayrollEmployeeRecord[]>([]);
   const [bankAccounts, setBankAccounts] = useState<PayrollBankAccount[]>([]);
-  const [, setLoading] = useState(true);
+  const [loading, setLoading] = useState(true);
   const [isSavingPayrollDraft, setIsSavingPayrollDraft] = useState(false);
   const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<PayrollRunRecord | null>(null);
@@ -988,7 +1000,13 @@ export default function PayrollPage() {
   }, []);
 
   useEffect(() => {
-    void loadPayrollEligibility();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadPayrollEligibility();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadPayrollEligibility]);
 
   useEffect(() => {
@@ -1004,9 +1022,16 @@ export default function PayrollPage() {
   useEffect(() => {
     if (!canViewSensitiveEmployeeDetails) {
       sensitiveEmployeeDetailsRequestId.current += 1;
-      setEmployeeSensitiveDetails(null);
-      setEmployeeSensitiveDetailsLoading(false);
-      setEmployeeSensitiveDetailsError(null);
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setEmployeeSensitiveDetails(null);
+        setEmployeeSensitiveDetailsLoading(false);
+        setEmployeeSensitiveDetailsError(null);
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [canViewSensitiveEmployeeDetails]);
 
@@ -1062,8 +1087,8 @@ export default function PayrollPage() {
       alert(
         `Payroll draft for ${periodLabel} ${existingRun ? 'reopened' : 'saved'} successfully. Click Calculate Payroll to continue.`,
       );
-    } catch (err: any) {
-      alert(err.response?.data?.error?.message || 'Failed to save payroll draft');
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, 'Failed to save payroll draft'));
     } finally {
       setIsSavingPayrollDraft(false);
     }
@@ -2742,7 +2767,7 @@ export default function PayrollPage() {
                             Close this view and click Calculate Payroll to continue.
                           </td>
                         </tr>
-                      ) : (selectedRun.items || []).map((itm: any) => {
+                      ) : (selectedRun.items || []).map((itm) => {
                         const alreadyPaid = Number(
                           itm.already_paid_amount ?? 0,
                         );
@@ -4341,7 +4366,7 @@ export default function PayrollPage() {
               )}
               {employeeStatusAction.status === 'TERMINATED' && (
                 <p className="text-xs text-[#758195]">
-                  The termination effective date is treated as the employee's last payable employment date.
+                  The termination effective date is treated as the employee&apos;s last payable employment date.
                 </p>
               )}
               <div className="flex justify-end gap-2">

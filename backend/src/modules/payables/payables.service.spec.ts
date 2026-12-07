@@ -36,7 +36,7 @@ function createService(overrides: any = {}) {
     ...(overrides.accountingService || {}),
   };
   const auditService = {
-    log: vi.fn().mockResolvedValue(undefined),
+    log: vi.fn().mockResolvedValue({ id: 'audit-1' }),
   };
 
   return new PayablesService(
@@ -49,6 +49,7 @@ function createService(overrides: any = {}) {
     companyService as any,
     accountingService as any,
     auditService as any,
+    { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
   );
 }
 
@@ -178,7 +179,8 @@ describe('PayablesService payment validation', () => {
         getAccountByCode: vi.fn().mockResolvedValue({ id: 'ap-1' }),
         postJournalEntry: vi.fn().mockResolvedValue({ id: 'j-1' }),
       } as any,
-      { log: vi.fn().mockResolvedValue(undefined) } as any,
+      { log: vi.fn().mockResolvedValue({ id: 'audit-1' }) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     await service.createPayment(
@@ -294,7 +296,8 @@ describe('PayablesService payment validation', () => {
         getAccountByCode: vi.fn().mockResolvedValue({ id: 'ap-1' }),
         postJournalEntry: vi.fn().mockRejectedValue(new Error('journal failure')),
       } as any,
-      { log: vi.fn() } as any,
+      { log: vi.fn().mockResolvedValue({ id: 'audit-1' }) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     await expect(service.createPayment({

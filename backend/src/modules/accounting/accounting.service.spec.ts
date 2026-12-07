@@ -516,9 +516,13 @@ describe('AccountingService journal reversal', () => {
   it('creates a posted reversal with swapped lines and reciprocal linkage', async () => {
     const original = originalJournal();
     const { manager, reversalLines, savedEntries } = reversalManager(original, fy);
-    const service = new AccountingService({} as any, {} as any, {} as any, {
-      transaction: vi.fn(async (callback: any) => callback(manager)),
-    } as any);
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (callback: any) => callback(manager)) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
+    );
 
     const reversal = await service.reverseJournalEntry('original-id', 'user-1', 'Correction', '2026-03-31');
 
@@ -537,9 +541,13 @@ describe('AccountingService journal reversal', () => {
   it('rejects a second reversal attempt', async () => {
     const original = originalJournal({ status: JournalStatus.REVERSED, reversed_by_id: 'existing-reversal' });
     const { manager } = reversalManager(original, fy);
-    const service = new AccountingService({} as any, {} as any, {} as any, {
-      transaction: vi.fn(async (callback: any) => callback(manager)),
-    } as any);
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (callback: any) => callback(manager)) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
+    );
 
     await expect(service.reverseJournalEntry('original-id', 'user-1', 'Duplicate', '2026-03-31'))
       .rejects.toThrow('Only posted journal entries can be reversed');
@@ -548,9 +556,13 @@ describe('AccountingService journal reversal', () => {
   it('rejects a reversal date outside the original financial year', async () => {
     const original = originalJournal();
     const { manager } = reversalManager(original, fy);
-    const service = new AccountingService({} as any, {} as any, {} as any, {
-      transaction: vi.fn(async (callback: any) => callback(manager)),
-    } as any);
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (callback: any) => callback(manager)) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
+    );
 
     await expect(service.reverseJournalEntry('original-id', 'user-1', 'Late', '2026-04-01'))
       .rejects.toThrow('Reversal posting date is outside the original financial year');
@@ -676,6 +688,7 @@ describe('AccountingService journal reversal', () => {
       {} as any,
       {} as any,
       { transaction: vi.fn(async (cb: any) => cb({ getRepository: () => repo })) } as any,
+      { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as any,
       auditService as any,
     );
 

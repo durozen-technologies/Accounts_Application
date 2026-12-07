@@ -15,7 +15,7 @@ const EMPLOYEE_SENSITIVE_FIELDS = [
 const BATCH_SIZE = 100;
 const STATEMENT_TIMEOUT_MS = 30_000;
 const CURSOR_NAME = 'employee_sensitive_data_migration_cursor';
-const TARGET_DATABASE = 'S_Account_db';
+const TARGET_DATABASES = new Set(['S_Account_db', 'Account_db', 'account_db']);
 const TARGET_POSTGRES_PORT = 5432;
 
 type SensitiveEmployeeField = (typeof EMPLOYEE_SENSITIVE_FIELDS)[number];
