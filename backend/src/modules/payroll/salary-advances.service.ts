@@ -49,10 +49,21 @@ export class SalaryAdvancesService {
       if (!employee) {
         throw new NotFoundException('Employee not found');
       }
-
       if (employee.status !== EmployeeStatus.ACTIVE) {
         throw new BadRequestException(
           'Salary advances can only be requested for active employees',
+        );
+      }
+
+      const pendingAdvance = await manager.findOne(EmployeeSalaryAdvance, {
+        where: {
+          employee_id: employee.id,
+          status: SalaryAdvanceStatus.PENDING_APPROVAL,
+        },
+      });
+      if (pendingAdvance) {
+        throw new ConflictException(
+          'An active pending salary advance request already exists for this employee',
         );
       }
 
@@ -319,7 +330,6 @@ export class SalaryAdvancesService {
     if (dto.request_date > getBusinessDate()) {
       throw new BadRequestException('request_date cannot be in the future');
     }
-
     const advanceCents = amountToCents(dto.advance_amount);
     const monthlyCents = amountToCents(dto.monthly_recovery_amount);
     const instalments = dto.number_of_instalments;

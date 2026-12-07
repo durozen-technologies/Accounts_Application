@@ -1,4 +1,4 @@
-import { vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { EmployeeDataEncryptionService } from './employee-data-encryption.service';
 
 const ENCRYPTION_KEY_ENV = 'EMPLOYEE_DATA_ENCRYPTION_KEY';

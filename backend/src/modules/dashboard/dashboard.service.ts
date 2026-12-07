@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { MoreThan, Repository, SelectQueryBuilder } from 'typeorm';
+import { In, MoreThan, Repository, SelectQueryBuilder } from 'typeorm';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
@@ -23,6 +23,10 @@ interface AgeingDocument {
 import { AccountType } from '../../shared/enums/account-type.enum';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { PayablesService } from '../payables/payables.service';
+import { Expense } from '../expenses/entities/expense.entity';
+import { ExpenseStatus } from '../../shared/enums/expense-status.enum';
+import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { AuditLog } from '../audit/entities/audit-log.entity';
 
 type TrendGranularity = 'day' | 'week' | 'month';
 
@@ -80,6 +84,12 @@ export class DashboardService {
     @Optional()
     @InjectRepository(FinancialYear)
     private readonly financialYearRepository?: Repository<FinancialYear>,
+    @Optional()
+    @InjectRepository(Expense)
+    private readonly expenseRepository?: Repository<Expense>,
+    @Optional()
+    @InjectRepository(AuditLog)
+    private readonly auditLogRepository?: Repository<AuditLog>,
   ) {}
 
   private validateSummaryDateRange(startDate?: string, endDate?: string): void {
@@ -171,31 +181,39 @@ export class DashboardService {
 
     // 1. Receivables Ageing
 
-    const receivablesReport = financialYearId
-      ? await this.getReceivablesAgeing(financialYearId)
-      : await this.receivablesService.getAgeingReport().then((report) => ({
-          current: report.current ?? 0,
-          days_1_30: report.days1_30 ?? 0,
-          days_31_60: report.days31_60 ?? 0,
-          days_61_90: report.days61_90 ?? 0,
-          above_90: report.above90 ?? 0,
-          total: report.total_outstanding,
-        }));
+    const receivablesReport =
+      typeof this.invoiceRepository?.createQueryBuilder === 'function'
+        ? await this.getReceivablesAgeing(
+            financialYearId,
+            effectiveEndDate,
+          )
+        : await this.receivablesService.getAgeingReport().then((report) => ({
+            current: report.current ?? 0,
+            days_1_30: report.days1_30 ?? 0,
+            days_31_60: report.days31_60 ?? 0,
+            days_61_90: report.days61_90 ?? 0,
+            above_90: report.above90 ?? 0,
+            total: report.total_outstanding,
+          }));
 
     const receivables = receivablesReport.total;
 
     // 2. Payables Ageing
 
-    const payablesReport = financialYearId
-      ? await this.getPayablesAgeing(financialYearId)
-      : await this.payablesService.getAgeingReport().then((report) => ({
-          current: report.current ?? 0,
-          days_1_30: report.days_1_30 ?? 0,
-          days_31_60: report.days_31_60 ?? 0,
-          days_61_90: report.days_61_90 ?? 0,
-          above_90: report.above_90 ?? 0,
-          total: report.total_payable,
-        }));
+    const payablesReport =
+      typeof this.billRepository?.createQueryBuilder === 'function'
+        ? await this.getPayablesAgeing(
+            financialYearId,
+            effectiveEndDate,
+          )
+        : await this.payablesService.getAgeingReport().then((report) => ({
+            current: report.current ?? 0,
+            days_1_30: report.days_1_30 ?? 0,
+            days_31_60: report.days_31_60 ?? 0,
+            days_61_90: report.days_61_90 ?? 0,
+            above_90: report.above_90 ?? 0,
+            total: report.total_payable,
+          }));
 
     const payables = payablesReport.total;
 
@@ -203,7 +221,9 @@ export class DashboardService {
     // These represent current overall balances.
 
     const bankAccounts =
-      await this.bankAccountRepository.find();
+      await this.bankAccountRepository.find({
+        where: { is_active: true } as never,
+      });
 
     let cashBalance = 0;
     let bankBalance = 0;
@@ -319,7 +339,7 @@ export class DashboardService {
 
     let netGstPayable: number | undefined;
 
-    if (role === Role.CEO) {
+    if (role === Role.CEO || role === Role.ACCOUNTANT) {
       const gstReport =
         await this.gstService.getGstr3bReport(
           effectiveStartDate,
@@ -359,7 +379,13 @@ export class DashboardService {
           'entry.financial_year_id = :financialYearId',
           { financialYearId },
         );
+        query.andWhere(
+          '(entry.idempotency_key IS NULL OR entry.idempotency_key != :closingKey)',
+          { closingKey: `FY_CLOSE_${financialYearId}` },
+        );
       }
+
+      query.andWhere('entry.reversal_of_id IS NULL');
 
       // Salary payable is a balance, so the selected
       // period's start date is not used here.
@@ -447,9 +473,81 @@ export class DashboardService {
   }
 
   private dateOnly(value: Date | string): string {
-    return value instanceof Date
-      ? value.toISOString().slice(0, 10)
-      : String(value).slice(0, 10);
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime())
+        ? ''
+        : value.toISOString().slice(0, 10);
+    }
+
+    const stringValue = String(value);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(stringValue)) {
+      return stringValue;
+    }
+    if (/^\d{4}-\d{2}-\d{2}T/.test(stringValue)) {
+      const date = new Date(stringValue);
+      return Number.isNaN(date.getTime())
+        ? ''
+        : date.toISOString().slice(0, 10);
+    }
+    return '';
+  }
+
+  private safeObject(value: unknown): Record<string, any> | null {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, any>
+      : null;
+  }
+
+  private safeArray(value: unknown): unknown[] {
+    return Array.isArray(value) ? value : [];
+  }
+
+  private safePositiveAmount(value: unknown): number {
+    const amount = typeof value === 'number'
+      ? value
+      : typeof value === 'string'
+        ? Number(value)
+        : 0;
+    return Number.isFinite(amount) && amount > 0
+      ? amount
+      : 0;
+  }
+
+  private parseCancellationDate(
+    explicitValue: unknown,
+    createdAt: Date | string,
+  ): string | null {
+    if (typeof explicitValue === 'string') {
+      const dateOnly = this.dateOnly(explicitValue);
+      if (dateOnly) return dateOnly;
+    }
+    return this.dateOnly(createdAt) || null;
+  }
+
+  private async loadRelevantCancellationAudits(
+    entityIds: string[],
+    action: string,
+    entityType: string,
+  ): Promise<Map<string, AuditLog>> {
+    const result = new Map<string, AuditLog>();
+    if (!this.auditLogRepository || entityIds.length === 0) return result;
+
+    const uniqueIds = Array.from(new Set(entityIds));
+    const audits = await this.auditLogRepository.find({
+      where: {
+        action,
+        entity_type: entityType,
+        entity_id: In(uniqueIds),
+      },
+      order: { created_at: 'DESC' },
+    });
+    for (const audit of audits) {
+      if (audit.entity_id && !result.has(audit.entity_id)) {
+        result.set(audit.entity_id, audit);
+      }
+    }
+
+    return result;
   }
 
   // ==========================================
@@ -458,16 +556,27 @@ export class DashboardService {
 
   async getReceivablesAgeing(
     financialYearId?: string,
+    endDate?: string,
   ) {
     const query = this.invoiceRepository
       .createQueryBuilder('invoice')
-      .where('invoice.status IN (:...statuses)', {
-        statuses: [
-          InvoiceStatus.POSTED,
-          InvoiceStatus.PARTIALLY_PAID,
-        ],
+      .leftJoinAndSelect(
+        'invoice.payment_allocations',
+        'allocation',
+      )
+      .leftJoinAndSelect(
+        'allocation.payment',
+        'payment',
+      )
+      .leftJoinAndSelect(
+        'invoice.credit_notes',
+        'credit_note',
+      )
+      .where('invoice.invoice_date <= :asOfDate', {
+        asOfDate: endDate || this.dateOnly(new Date()),
       });
 
+    const asOfDate = endDate || this.dateOnly(new Date());
     if (financialYearId) {
       query.andWhere(
         'invoice.financial_year_id = :financialYearId',
@@ -476,8 +585,189 @@ export class DashboardService {
     }
 
     const invoices = await query.getMany();
+    const cancellationAudits =
+      await this.loadRelevantCancellationAudits(
+        invoices.map((invoice) => invoice.id),
+        'INVOICE_CANCELLED',
+        'INVOICE',
+      );
+    const ageingDocuments =
+      this.calculateHistoricalInvoiceAgeing(
+        invoices,
+        asOfDate,
+        cancellationAudits,
+      );
 
-    return this.calculateAgeing(invoices);
+    return this.calculateAgeing(ageingDocuments, asOfDate);
+  }
+
+  private calculateHistoricalInvoiceAgeing(
+    invoices: Invoice[],
+    asOfDate: string,
+    cancellationAudits: Map<string, AuditLog> = new Map(),
+  ): AgeingDocument[] {
+    return invoices
+      .filter((invoice) =>
+        invoice.status !== InvoiceStatus.DRAFT,
+      )
+      .map((invoice) => {
+        if (invoice.status === InvoiceStatus.CANCELLED) {
+          return this.calculateCancelledInvoiceBalance(
+            invoice,
+            asOfDate,
+            cancellationAudits.get(invoice.id),
+          );
+        }
+        return this.calculateHistoricalInvoiceBalance(invoice, asOfDate);
+      })
+      .filter((document) => document.balance_due > 0);
+  }
+
+  private calculateCancelledInvoiceBalance(
+    invoice: Invoice & {
+      payment_allocations?: Array<{
+        allocation_id?: string;
+        id?: string;
+        allocated_amount: number;
+        payment_id?: string;
+        payment?: { status: PaymentStatus; payment_date: Date | string };
+      }>;
+      credit_notes?: Array<{
+        status: string;
+        credit_note_date: Date | string;
+        total_amount: number;
+      }>;
+    },
+    asOfDate: string,
+    auditLog?: AuditLog,
+  ): AgeingDocument {
+    if (!auditLog) {
+      return { due_date: invoice.due_date, balance_due: 0 };
+    }
+
+    const cancellationDate =
+      this.parseCancellationDate(
+        this.safeObject(auditLog.new_values)?.cancellation_date,
+        auditLog.created_at,
+      );
+    if (!cancellationDate || cancellationDate <= asOfDate) {
+      return { due_date: invoice.due_date, balance_due: 0 };
+    }
+
+    const oldValues = this.safeObject(auditLog.old_values);
+    const oldBalance = this.safePositiveAmount(oldValues?.balance_due);
+    if (oldBalance <= 0) {
+      return { due_date: invoice.due_date, balance_due: 0 };
+    }
+
+    let balance = oldBalance;
+    const releasedAllocations =
+      this.safeArray(
+        this.safeObject(auditLog.new_values)?.released_payment_allocations,
+      );
+    const allocationsById = new Map(
+      (invoice.payment_allocations || []).map((allocation) => [
+        String(allocation.id || ''),
+        allocation,
+      ]),
+    );
+    const allocationsByPaymentId = new Map(
+      (invoice.payment_allocations || []).map((allocation) => [
+        String(allocation.payment_id || ''),
+        allocation,
+      ]),
+    );
+    const seenAllocationIds = new Set<string>();
+
+    for (const released of releasedAllocations) {
+      const releasedObject = this.safeObject(released);
+      if (!releasedObject) continue;
+
+      const allocationId =
+        typeof releasedObject.allocation_id === 'string'
+          ? releasedObject.allocation_id
+          : '';
+      if (allocationId && seenAllocationIds.has(allocationId)) continue;
+      if (allocationId) seenAllocationIds.add(allocationId);
+
+      const paymentId =
+        typeof releasedObject.payment_id === 'string'
+          ? releasedObject.payment_id
+          : '';
+      const allocation =
+        allocationsById.get(allocationId) ||
+        allocationsByPaymentId.get(paymentId);
+      const paymentDate =
+        allocation?.payment
+          ? this.dateOnly(allocation.payment.payment_date)
+          : '';
+
+      if (
+        allocation &&
+        allocation.payment &&
+        allocation.payment.status === PaymentStatus.POSTED &&
+        paymentDate &&
+        paymentDate > asOfDate
+      ) {
+        balance += this.safePositiveAmount(releasedObject.allocated_amount);
+      }
+    }
+
+    for (const creditNote of invoice.credit_notes || []) {
+      if (
+        creditNote.status === 'POSTED' &&
+        this.dateOnly(creditNote.credit_note_date) > asOfDate
+      ) {
+        balance += this.safePositiveAmount(creditNote.total_amount);
+      }
+    }
+
+    return {
+      due_date: invoice.due_date,
+      balance_due: Math.max(0, Number(balance.toFixed(2))),
+    };
+  }
+
+  private calculateHistoricalInvoiceBalance(
+    invoice: Invoice & {
+      payment_allocations?: Array<{
+        allocated_amount: number;
+        payment?: { status: PaymentStatus; payment_date: Date | string };
+      }>;
+      credit_notes?: Array<{
+        status: string;
+        credit_note_date: Date | string;
+        total_amount: number;
+      }>;
+    },
+    asOfDate: string,
+  ): AgeingDocument {
+    let balance = Number(invoice.balance_due) || 0;
+
+    for (const allocation of invoice.payment_allocations || []) {
+      const payment = allocation.payment;
+      if (
+        payment &&
+        payment.status === PaymentStatus.POSTED &&
+        this.dateOnly(payment.payment_date) > asOfDate
+      ) {
+        balance += Number(allocation.allocated_amount) || 0;
+      }
+    }
+
+    for (const creditNote of invoice.credit_notes || []) {
+      if (
+        creditNote.status === 'POSTED' &&
+        this.dateOnly(creditNote.credit_note_date) > asOfDate
+      ) {
+        balance += Number(creditNote.total_amount) || 0;
+      }
+    }
+
+    return {
+      due_date: invoice.due_date,
+      balance_due: Math.max(0, Number(balance.toFixed(2))),
+    };
   }
 
   // ==========================================
@@ -486,16 +776,23 @@ export class DashboardService {
 
   async getPayablesAgeing(
     financialYearId?: string,
+    endDate?: string,
   ) {
     const query = this.billRepository
       .createQueryBuilder('bill')
-      .where('bill.status IN (:...statuses)', {
-        statuses: [
-          BillStatus.POSTED,
-          BillStatus.PARTIALLY_PAID,
-        ],
+      .leftJoinAndSelect(
+        'bill.payment_allocations',
+        'allocation',
+      )
+      .leftJoinAndSelect(
+        'allocation.payment',
+        'payment',
+      )
+      .where('bill.bill_date <= :asOfDate', {
+        asOfDate: endDate || this.dateOnly(new Date()),
       });
 
+    const asOfDate = endDate || this.dateOnly(new Date());
     if (financialYearId) {
       query.andWhere(
         'bill.financial_year_id = :financialYearId',
@@ -504,8 +801,94 @@ export class DashboardService {
     }
 
     const bills = await query.getMany();
+    const cancellationAudits =
+      await this.loadRelevantCancellationAudits(
+        bills.map((bill) => bill.id),
+        'CANCEL_VENDOR_BILL',
+        'VENDOR_BILL',
+      );
+    const ageingDocuments =
+      this.calculateHistoricalBillAgeing(
+        bills,
+        asOfDate,
+        cancellationAudits,
+      );
 
-    return this.calculateAgeing(bills);
+    return this.calculateAgeing(ageingDocuments, asOfDate);
+  }
+
+  private calculateHistoricalBillAgeing(
+    bills: VendorBill[],
+    asOfDate: string,
+    cancellationAudits: Map<string, AuditLog> = new Map(),
+  ): AgeingDocument[] {
+    return bills
+      .filter((bill) =>
+        bill.status !== BillStatus.DRAFT,
+      )
+      .map((bill) => {
+        if (bill.status === BillStatus.CANCELLED) {
+          return this.calculateCancelledBillBalance(
+            bill,
+            asOfDate,
+            cancellationAudits.get(bill.id),
+          );
+        }
+        return this.calculateHistoricalBillBalance(bill, asOfDate);
+      })
+      .filter((document) => document.balance_due > 0);
+  }
+
+  private calculateCancelledBillBalance(
+    bill: VendorBill,
+    asOfDate: string,
+    auditLog?: AuditLog,
+  ): AgeingDocument {
+    if (!auditLog) {
+      return { due_date: bill.due_date, balance_due: 0 };
+    }
+
+    const cancellationDate =
+      this.dateOnly(auditLog.created_at);
+    if (!cancellationDate || cancellationDate <= asOfDate) {
+      return { due_date: bill.due_date, balance_due: 0 };
+    }
+
+    const oldValues = this.safeObject(auditLog.old_values);
+    const oldBalance = this.safePositiveAmount(oldValues?.balance_due);
+
+    return {
+      due_date: bill.due_date,
+      balance_due: oldBalance,
+    };
+  }
+
+  private calculateHistoricalBillBalance(
+    bill: VendorBill & {
+      payment_allocations?: Array<{
+        allocated_amount: number;
+        payment?: { status: PaymentStatus; payment_date: Date | string };
+      }>;
+    },
+    asOfDate: string,
+  ): AgeingDocument {
+    let balance = Number(bill.balance_due) || 0;
+
+    for (const allocation of bill.payment_allocations || []) {
+      const payment = allocation.payment;
+      if (
+        payment &&
+        payment.status === PaymentStatus.POSTED &&
+        this.dateOnly(payment.payment_date) > asOfDate
+      ) {
+        balance += Number(allocation.allocated_amount) || 0;
+      }
+    }
+
+    return {
+      due_date: bill.due_date,
+      balance_due: Math.max(0, Number(balance.toFixed(2))),
+    };
   }
 
   // ==========================================
@@ -514,14 +897,12 @@ export class DashboardService {
 
   private calculateAgeing(
     documents: AgeingDocument[],
+    asOfDate?: string,
   ) {
-    const today = new Date();
-
-    const todayUtc = Date.UTC(
-      today.getFullYear(),
-      today.getMonth(),
-      today.getDate(),
-    );
+    const parsedAsOfDate = asOfDate || this.dateOnly(new Date());
+    const [asOfYear, asOfMonth, asOfDay] =
+      parsedAsOfDate.split('-').map(Number);
+    const asOfUtc = Date.UTC(asOfYear, asOfMonth - 1, asOfDay);
 
     let current = 0;
     let days1To30 = 0;
@@ -543,7 +924,7 @@ export class DashboardService {
       );
 
       const daysPastDue = Math.floor(
-        (todayUtc - dueUtc) /
+        (asOfUtc - dueUtc) /
           (1000 * 60 * 60 * 24),
       );
 
@@ -776,7 +1157,11 @@ export class DashboardService {
   }
 
   // Income vs expense trend with a period appropriate to the selected range.
-  async getIncomeExpensesTrend(startDate?: string, endDate?: string) {
+  async getIncomeExpensesTrend(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
     const validated = this.validateTrendDateRange(startDate, endDate);
     const granularity = this.getTrendGranularity(
       validated.startDate,
@@ -808,12 +1193,6 @@ export class DashboardService {
         .andWhere('account.account_type IN (:...accountTypes)', {
           accountTypes: [AccountType.INCOME, AccountType.EXPENSE],
         })
-        .andWhere('entry.posting_date >= :startDate', {
-          startDate: validated.startDate,
-        })
-        .andWhere('entry.posting_date <= :endDate', {
-          endDate: validated.endDate,
-        })
         .select(periodExpression, 'period')
         .addSelect(
           `SUM(CASE WHEN account.account_type = '${AccountType.INCOME}' THEN line.credit - line.debit ELSE 0 END)`,
@@ -824,6 +1203,13 @@ export class DashboardService {
           'expense',
         )
         .groupBy(periodExpression);
+
+      this.applyJournalFilters(
+        query,
+        validated.startDate,
+        validated.endDate,
+        financialYearId,
+      );
 
       const rows = await query.getRawMany<{
         period: string;
@@ -859,6 +1245,63 @@ export class DashboardService {
         profit: Number((revenue - expenses).toFixed(2)),
       };
     });
+  }
+
+  async getExpenseCategoryDistribution(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ): Promise<Array<{ category_id: string | null; category_name: string; amount: number }>> {
+    if (!this.expenseRepository) {
+      throw new NotFoundException(
+        'Expense repository is not configured for dashboard reporting',
+      );
+    }
+
+    this.validateSummaryDateRange(startDate, endDate);
+
+    const query = this.expenseRepository
+      .createQueryBuilder('expense')
+      .leftJoinAndSelect('expense.category', 'category')
+      .where('expense.status = :status', {
+        status: ExpenseStatus.POSTED,
+      });
+
+    if (startDate) {
+      query.andWhere('expense.expense_date >= :startDate', { startDate });
+    }
+    if (endDate) {
+      query.andWhere('expense.expense_date <= :endDate', { endDate });
+    }
+    if (financialYearId) {
+      query.andWhere(
+        'expense.financial_year_id = :financialYearId',
+        { financialYearId },
+      );
+    }
+
+    const expenses = await query.getMany();
+    const totals = new Map<string, { category_id: string | null; category_name: string; amount: number }>();
+
+    for (const expense of expenses) {
+      const categoryId = expense.category_id || null;
+      const categoryName = expense.category?.name || 'Uncategorized';
+      const key = categoryId || 'uncategorized';
+      const existing = totals.get(key) || {
+        category_id: categoryId,
+        category_name: categoryName,
+        amount: 0,
+      };
+      existing.amount += Number(expense.total_amount) || 0;
+      totals.set(key, existing);
+    }
+
+    return Array.from(totals.values())
+      .map((item) => ({
+        ...item,
+        amount: Number(item.amount.toFixed(2)),
+      }))
+      .sort((a, b) => b.amount - a.amount);
   }
 
   // Recent 10 transactions

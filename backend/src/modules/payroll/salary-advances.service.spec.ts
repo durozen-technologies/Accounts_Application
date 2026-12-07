@@ -67,13 +67,24 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
     ),
     findOne: vi.fn(
       async (
-        _entity: typeof Employee,
-        options: { where: { id: string }; lock?: { mode: string } },
-      ) =>
-        options.where.id === employeeId ? employee : null,
+        entity: typeof Employee | typeof EmployeeSalaryAdvance,
+        options: { where: { id?: string; employee_id?: string; status?: SalaryAdvanceStatus }; lock?: { mode: string } },
+      ) => {
+        if (entity === Employee) {
+          return options.where.id === employeeId ? employee : null;
+        }
+        if (
+          entity === EmployeeSalaryAdvance &&
+          saved &&
+          saved.status === SalaryAdvanceStatus.PENDING_APPROVAL
+        ) {
+          return saved;
+        }
+        return null;
+      },
     ),
     save: vi.fn(async (advance: EmployeeSalaryAdvance) => {
-      advance.id = advanceId;
+      if (!advance.id) advance.id = advanceId;
       advance.employee = employee;
       saved = advance;
       return advance;

@@ -147,13 +147,20 @@ function LoginForm() {
       (expiryTime - Date.now()) / 1000,
     );
 
-    if (remaining > 0) {
-      startLockCountdown(remaining);
-    } else {
-      sessionStorage.removeItem(LOCK_STORAGE_KEY);
-      setLockRemaining(0);
-      setThrottleError('');
-    }
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      if (remaining > 0) {
+        startLockCountdown(remaining);
+      } else {
+        sessionStorage.removeItem(LOCK_STORAGE_KEY);
+        setLockRemaining(0);
+        setThrottleError('');
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Cleanup timers

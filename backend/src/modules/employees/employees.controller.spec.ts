@@ -1,8 +1,19 @@
+import { ForbiddenException, RequestMethod } from '@nestjs/common';
+import {
+  GUARDS_METADATA,
+  METHOD_METADATA,
+  PATH_METADATA,
+} from '@nestjs/common/constants';
+import { Reflector } from '@nestjs/core';
 import { describe, expect, it, vi } from 'vitest';
 import { Employee } from './entities/employee.entity';
 import { EmployeesService } from './employees.service';
 import { EmployeesController } from './employees.controller';
 import { EmployeeStatus } from '../../shared/enums/employee-status.enum';
+import { Role } from '../../shared/enums/role.enum';
+import { ROLES_KEY } from '../auth/decorators/roles.decorator';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../auth/guards/roles.guard';
 
 const salaryFields = {
   basic_salary: 50000,
@@ -32,6 +43,23 @@ function createController() {
   const employeesService = {
     create: vi.fn().mockResolvedValue(employee),
     update: vi.fn().mockResolvedValue(employee),
+    findEmploymentHistory: vi.fn().mockResolvedValue({
+      employee_id: employee.id,
+      inactive_periods: [],
+    }),
+    resolveEmploymentHistory: vi.fn().mockResolvedValue({
+      employee_id: employee.id,
+      inactive_periods: [],
+    }),
+    updateEmploymentStatus: vi.fn().mockResolvedValue(employee),
+    findSensitiveDetailsById: vi.fn().mockResolvedValue({
+      pan: 'PAN-SENSITIVE',
+      uan: 'UAN-SENSITIVE',
+      esi_number: 'ESI-SENSITIVE',
+      bank_name: 'Sensitive Bank',
+      bank_account_number: 'ACCOUNT-SENSITIVE',
+      bank_ifsc: 'IFSC-SENSITIVE',
+    }),
   } as unknown as EmployeesService;
 
   return {
@@ -93,6 +121,130 @@ describe('EmployeesController salary response mapping', () => {
       'employee-id',
       expect.objectContaining({ incentives: 2500 }),
       'actor-user-id',
+    );
+  });
+
+  it('returns full sensitive details only from the dedicated endpoint', async () => {
+    const { controller, employeesService } = createController();
+
+    const response = await controller.findSensitiveDetails(
+      'employee-id',
+      { id: 'actor-user-id' },
+    );
+
+    expect(response).toEqual({
+      pan: 'PAN-SENSITIVE',
+      uan: 'UAN-SENSITIVE',
+      esi_number: 'ESI-SENSITIVE',
+      bank_name: 'Sensitive Bank',
+      bank_account_number: 'ACCOUNT-SENSITIVE',
+      bank_ifsc: 'IFSC-SENSITIVE',
+    });
+    expect(employeesService.findSensitiveDetailsById).toHaveBeenCalledWith(
+      'employee-id',
+      'actor-user-id',
+    );
+  });
+});
+
+describe('EmployeesController sensitive details authorization', () => {
+  const handler = EmployeesController.prototype.findSensitiveDetails;
+  const reflector = new Reflector();
+  const guard = new RolesGuard(reflector);
+
+  function executionContext(role?: string) {
+    return {
+      getHandler: () => handler,
+      getClass: () => EmployeesController,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          user: role ? { role } : undefined,
+        }),
+      }),
+    } as never;
+  }
+
+  it('registers the dedicated GET route behind JWT and CEO/ACCOUNTANT guards', () => {
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe(
+      ':id/sensitive-details',
+    );
+    expect(Reflect.getMetadata(METHOD_METADATA, handler)).toBe(
+      RequestMethod.GET,
+    );
+    expect(Reflect.getMetadata(GUARDS_METADATA, EmployeesController)).toEqual([
+      JwtAuthGuard,
+      RolesGuard,
+    ]);
+    expect(Reflect.getMetadata(ROLES_KEY, EmployeesController)).toEqual([
+      Role.CEO,
+      Role.ACCOUNTANT,
+    ]);
+  });
+
+  describe('EmployeesController employment history authorization', () => {
+    it('uses the guarded employee API for history and status actions', () => {
+      const statusHandler = EmployeesController.prototype.updateEmploymentStatus;
+      const historyHandler = EmployeesController.prototype.resolveEmploymentHistory;
+      const reflector = new Reflector();
+
+      expect(Reflect.getMetadata(PATH_METADATA, statusHandler)).toBe(
+        ':id/employment-status',
+      );
+      expect(Reflect.getMetadata(METHOD_METADATA, statusHandler)).toBe(
+        RequestMethod.PUT,
+      );
+      expect(Reflect.getMetadata(PATH_METADATA, historyHandler)).toBe(
+        ':id/employment-history/resolve',
+      );
+      expect(Reflect.getMetadata(METHOD_METADATA, historyHandler)).toBe(
+        RequestMethod.POST,
+      );
+      expect(reflector.get(ROLES_KEY, EmployeesController)).toEqual([
+        Role.CEO,
+        Role.ACCOUNTANT,
+      ]);
+      expect(Reflect.getMetadata(GUARDS_METADATA, EmployeesController)).toEqual([
+        JwtAuthGuard,
+        RolesGuard,
+      ]);
+    });
+
+    it('passes the authenticated actor to employment history mutations', async () => {
+      const { controller, employeesService } = createController();
+      const dto = {
+        status: EmployeeStatus.INACTIVE,
+        inactive_from_date: '2026-02-01',
+        inactive_type: 'UNPAID',
+        reason: 'Leave',
+      };
+
+      await controller.updateEmploymentStatus(
+        { id: 'actor-user-id' },
+        'employee-id',
+        dto,
+      );
+
+      expect(employeesService.updateEmploymentStatus).toHaveBeenCalledWith(
+        'employee-id',
+        dto,
+        'actor-user-id',
+      );
+    });
+  });
+
+  it.each([Role.CEO, Role.ACCOUNTANT])(
+    'allows %s to pass the sensitive-details role guard',
+    (role) => {
+      expect(guard.canActivate(executionContext(role))).toBe(true);
+    },
+  );
+
+  it('returns HTTP 403 for other or missing roles', () => {
+    expect(() => guard.canActivate(executionContext('ADMIN'))).toThrow(
+      ForbiddenException,
+    );
+    expect(() => guard.canActivate(executionContext())).toThrow(
+      ForbiddenException,
     );
   });
 });

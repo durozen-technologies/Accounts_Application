@@ -8,6 +8,7 @@ import { SalaryPayment } from './entities/salary-payment.entity';
 import { EmployeeSalaryAdvance } from './entities/employee-salary-advance.entity';
 import { EmployeeSalaryAdvanceRecoveryAllocation } from './entities/employee-salary-advance-recovery-allocation.entity';
 import { Employee } from '../employees/entities/employee.entity';
+import { EmployeeInactivePeriod } from '../employees/entities/employee-inactive-period.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 
 import { PayrollService } from './payroll.service';
@@ -29,6 +30,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
       EmployeeSalaryAdvance,
       EmployeeSalaryAdvanceRecoveryAllocation,
       Employee,
+      EmployeeInactivePeriod,
       CashBankAccount,
     ]),
     AccountingModule,

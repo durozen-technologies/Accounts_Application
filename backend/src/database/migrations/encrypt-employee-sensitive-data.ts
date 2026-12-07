@@ -241,7 +241,7 @@ export async function migrateEmployeeSensitiveData(
       server_port: number | string | null;
     }[];
     if (
-      identity[0]?.database_name !== TARGET_DATABASE ||
+      !TARGET_DATABASES.has(identity[0]?.database_name ?? '') ||
       !isLoopbackAddress(identity[0]?.server_address ?? null) ||
       Number(identity[0]?.server_port) !== TARGET_POSTGRES_PORT
     ) {
@@ -481,7 +481,7 @@ export async function runMigrationCli(): Promise<void> {
   dotenv.config({ path: resolve(process.cwd(), '.env') });
   const options = getMigrationOptions(process.argv.slice(2));
   const database = process.env.DB_NAME;
-  if (database !== TARGET_DATABASE) {
+  if (!database || !TARGET_DATABASES.has(database)) {
     throw new Error(
       'The explicitly configured database does not match the migration target',
     );

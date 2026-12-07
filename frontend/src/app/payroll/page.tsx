@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import EmployeeSensitiveFields, {
@@ -10,6 +10,7 @@ import { formatINR, formatDate } from '../../lib/format';
 import type { jsPDF as JsPdfType } from 'jspdf';
 import type { UserOptions as AutoTableUserOptions } from 'jspdf-autotable';
 import api, { getApiErrorMessage } from '../../lib/api';
+import { useAuthStore } from '../../store/auth.store';
 import {
   Users,
   Play,
@@ -21,6 +22,7 @@ import {
   X,
   CreditCard,
   Printer,
+  EyeOff,
 } from 'lucide-react';
 
 const emptySensitiveEmployeeFields = (): SensitiveEmployeeFields => ({
@@ -38,6 +40,7 @@ type EmployeeEditRecord = {
   department: string;
   designation: string;
   joining_date: string | Date;
+  status: 'ACTIVE' | 'INACTIVE' | 'TERMINATED';
   basic_salary: number | string;
   hra: number | string;
   allowances: number | string;
@@ -56,6 +59,43 @@ const EMPLOYEE_STATUS_OPTIONS: EmployeeEmploymentStatus[] = [
   'TERMINATED',
 ];
 
+const PAYROLL_STATUS_LABELS: Record<string, string> = {
+  DRAFT: 'Draft',
+  CALCULATED: 'Calculated',
+  APPROVED: 'Approved',
+  POSTED: 'Posted',
+  PARTIALLY_PAID: 'Partially Paid',
+  PAID: 'Paid',
+  REVERSED: 'Reversed',
+  PENDING: 'Pending',
+  NOT_STARTED: 'Not started',
+};
+
+const PAYROLL_STATUS_CLASSES: Record<string, string> = {
+  DRAFT: 'bg-[#f1f3f6] text-[#657184] border border-[#cbd2dc]',
+  CALCULATED: 'bg-[#eaf2ff] text-[#3566a8] border border-[#8cb2e8]/40',
+  APPROVED: 'bg-[#f1ebff] text-[#7450a5] border border-[#b69ae0]/40',
+  POSTED: 'bg-[#e6f4f7] text-[#137c8b] border border-[#80c3ce]/40',
+  PARTIALLY_PAID: 'bg-[#fff4df] text-[#a66e10] border border-[#d49422]/40',
+  PAID: 'bg-[#edf6f4] text-[#16815f] border border-[#1b9e76]/30',
+  REVERSED: 'bg-[#fff0f1] text-[#b84855] border border-[#d75a67]/30',
+  PENDING: 'bg-[#f1f3f6] text-[#657184] border border-[#cbd2dc]',
+  NOT_STARTED: 'bg-[#f1f3f6] text-[#657184] border border-[#cbd2dc]',
+};
+
+function payrollStatusLabel(status: string): string {
+  return PAYROLL_STATUS_LABELS[status] ?? status.replaceAll('_', ' ');
+}
+
+function payrollStatusClasses(status: string): string {
+  return PAYROLL_STATUS_CLASSES[status] ?? PAYROLL_STATUS_CLASSES.DRAFT;
+}
+
+function payrollRunPaymentStatus(status: string): string {
+  if (status === 'PAID' || status === 'PARTIALLY_PAID') return status;
+  return status === 'POSTED' ? 'PENDING' : 'NOT_STARTED';
+}
+
 type EmployeeDetailsRecord = {
   employee_code: string | null;
   name: string;
@@ -69,6 +109,117 @@ type EmployeeDetailsRecord = {
   incentives: number | string | null;
   deductions: number | string | null;
 };
+
+type EmployeeInactivePeriod = {
+  id: string;
+  inactive_from: string;
+  inactive_to: string | null;
+  reactivation_date: string | null;
+  inactive_type: 'PAID' | 'UNPAID';
+  reason: string;
+};
+
+type EmployeeEmploymentHistory = {
+  employee_id: string;
+  joining_date: string;
+  status: EmployeeEmploymentStatus;
+  employment_history_complete: boolean;
+  termination_effective_date: string | null;
+  inactive_periods: EmployeeInactivePeriod[];
+};
+
+type PayrollEligibilityEmployee = {
+  id: string;
+  employee_code: string;
+  name: string;
+  status: EmployeeEmploymentStatus;
+  joining_date: string;
+  basic_salary: number | string;
+  hra: number | string;
+  allowances: number | string;
+  incentives: number | string;
+  deductions: number | string;
+  employment_days: number;
+  active_days: number;
+  paid_inactive_days: number;
+  unpaid_inactive_days: number;
+  payable_days: number;
+  calendar_days: number;
+};
+
+type PayrollEligibility = {
+  month: number;
+  year: number;
+  eligible_employees: PayrollEligibilityEmployee[];
+  blocked_employees: {
+    id: string;
+    employee_code: string;
+    name: string;
+    reason: string;
+  }[];
+};
+
+function sensitiveEmployeeDetailsErrorMessage(error: unknown): string {
+  const status =
+    typeof error === 'object' &&
+    error !== null &&
+    'response' in error &&
+    typeof error.response === 'object' &&
+    error.response !== null &&
+    'status' in error.response
+      ? error.response.status
+      : undefined;
+
+  if (status === 401) {
+    return 'Your session has expired. Sign in again to view sensitive details.';
+  }
+  if (status === 403) {
+    return 'Your account is not authorized to view sensitive details.';
+  }
+  if (status === 404) {
+    return 'This employee could not be found.';
+  }
+  return 'Sensitive details are unavailable. Please try again or contact your administrator.';
+}
+
+type SensitiveEmployeeDetails = {
+  pan: string | null;
+  uan: string | null;
+  esi_number: string | null;
+  bank_name: string | null;
+  bank_account_number: string | null;
+  bank_ifsc: string | null;
+};
+
+const SENSITIVE_EMPLOYEE_DETAIL_FIELDS: {
+  field: keyof SensitiveEmployeeDetails;
+  label: string;
+}[] = [
+  { field: 'pan', label: 'PAN' },
+  { field: 'uan', label: 'UAN' },
+  { field: 'esi_number', label: 'ESI Number' },
+  { field: 'bank_name', label: 'Bank Name' },
+  { field: 'bank_account_number', label: 'Bank Account Number' },
+  { field: 'bank_ifsc', label: 'Bank IFSC' },
+];
+
+function isSensitiveEmployeeDetailsRecord(
+  value: unknown,
+): value is SensitiveEmployeeDetails {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+
+  const record = value as Record<string, unknown>;
+  return SENSITIVE_EMPLOYEE_DETAIL_FIELDS.every(({ field }) => {
+    const sensitiveValue = record[field];
+    return (
+      sensitiveValue === null ||
+      (typeof sensitiveValue === 'string' &&
+        !sensitiveValue.startsWith('enc:'))
+    );
+  });
+}
 
 type SalaryAdvanceStatus =
   | 'PENDING_APPROVAL'
@@ -613,14 +764,59 @@ export default function PayrollPage() {
   const [employees, setEmployees] = useState<PayrollEmployeeRecord[]>([]);
   const [bankAccounts, setBankAccounts] = useState<PayrollBankAccount[]>([]);
   const [, setLoading] = useState(true);
+  const [isSavingPayrollDraft, setIsSavingPayrollDraft] = useState(false);
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<PayrollRunRecord | null>(null);
   const [payrollActionRunId, setPayrollActionRunId] = useState<string | null>(
     null,
   );
+  const [payrollMonth, setPayrollMonth] = useState(
+    () => new Date().getMonth() + 1,
+  );
+  const [payrollYear, setPayrollYear] = useState(
+    () => new Date().getFullYear(),
+  );
+  const [payrollEligibility, setPayrollEligibility] =
+    useState<PayrollEligibility | null>(null);
+  const [payrollEligibilityLoading, setPayrollEligibilityLoading] =
+    useState(false);
+  const [payrollEligibilityError, setPayrollEligibilityError] =
+    useState<string | null>(null);
+  const [isRecordingSalaryPayment, setIsRecordingSalaryPayment] =
+    useState(false);
+  const salaryPaymentSubmissionInProgress = useRef(false);
   const [selectedEmployee, setSelectedEmployee] =
     useState<EmployeeEditRecord | null>(null);
   const [employeeDetails, setEmployeeDetails] =
     useState<EmployeeDetailsRecord | null>(null);
+  const [employeeEmploymentHistory, setEmployeeEmploymentHistory] =
+    useState<EmployeeEmploymentHistory | null>(null);
+  const [employeeEmploymentHistoryLoading, setEmployeeEmploymentHistoryLoading] =
+    useState(false);
+  const [employeeEmploymentHistoryError, setEmployeeEmploymentHistoryError] =
+    useState<string | null>(null);
+  const [legacyInactivePeriods, setLegacyInactivePeriods] = useState<
+    {
+      inactive_from_date: string;
+      reactivation_date: string;
+      inactive_type: 'PAID' | 'UNPAID';
+      reason: string;
+    }[]
+  >([]);
+  const [legacyTerminationDate, setLegacyTerminationDate] = useState('');
+  const [isResolvingEmploymentHistory, setIsResolvingEmploymentHistory] =
+    useState(false);
+  const [employeeStatusAction, setEmployeeStatusAction] = useState<{
+    employee: EmployeeStatusRecord;
+    status: EmployeeEmploymentStatus;
+  } | null>(null);
+  const [employeeStatusDate, setEmployeeStatusDate] = useState('');
+  const [employeeInactiveType, setEmployeeInactiveType] = useState<
+    'PAID' | 'UNPAID'
+  >('UNPAID');
+  const [employeeInactiveReason, setEmployeeInactiveReason] = useState('');
+  const [isSavingEmploymentStatus, setIsSavingEmploymentStatus] =
+    useState(false);
   const [employeeDetailsLoadingId, setEmployeeDetailsLoadingId] = useState<
     string | null
   >(null);
@@ -632,7 +828,15 @@ export default function PayrollPage() {
   const [employeeDetailsEmployeeId, setEmployeeDetailsEmployeeId] = useState<
     string | null
   >(null);
+  const [employeeSensitiveDetails, setEmployeeSensitiveDetails] =
+    useState<SensitiveEmployeeDetails | null>(null);
+  const [employeeSensitiveDetailsLoading, setEmployeeSensitiveDetailsLoading] =
+    useState(false);
+  const [employeeSensitiveDetailsError, setEmployeeSensitiveDetailsError] =
+    useState<string | null>(null);
+  const sensitiveEmployeeDetailsRequestId = useRef(0);
   const salaryAdvanceHistoryRequestId = useRef(0);
+  const employmentHistoryRequestId = useRef(0);
   const [employeeSalaryAdvances, setEmployeeSalaryAdvances] = useState<
     EmployeeSalaryAdvance[]
   >([]);
@@ -665,9 +869,7 @@ export default function PayrollPage() {
   const [selectedPayslipItem, setSelectedPayslipItem] = useState<PayslipItem | null>(null);
   const [payslipPdfLoadingKey, setPayslipPdfLoadingKey] = useState<string | null>(null);
   const [isUpdatingEmployee, setIsUpdatingEmployee] = useState(false);
-  const [updatingEmployeeStatusId, setUpdatingEmployeeStatusId] = useState<
-    string | null
-  >(null);
+  const [isCreatingEmployee, setIsCreatingEmployee] = useState(false);
   const [editEmployeeForm, setEditEmployeeForm] = useState({
     name: '',
     department: '',
@@ -703,6 +905,13 @@ export default function PayrollPage() {
   // Disburse salary modal
   const [payingItem, setPayingItem] = useState<PayrollRunItem | null>(null);
   const [disburseAccountId, setDisburseAccountId] = useState('');
+  const [disburseAmount, setDisburseAmount] = useState('');
+
+  const eligibleEmployees = payrollEligibility?.eligible_employees ?? [];
+  const blockedEmployees = payrollEligibility?.blocked_employees ?? [];
+  const user = useAuthStore((state) => state.user);
+  const canViewSensitiveEmployeeDetails =
+    user?.role === 'CEO' || user?.role === 'ACCOUNTANT';
 
   const loadData = async () => {
     setLoading(true);
@@ -717,12 +926,56 @@ export default function PayrollPage() {
       const banks = bankRes.data?.data || [];
       setBankAccounts(banks);
       if (banks.length > 0) setDisburseAccountId(banks[0].id);
+      setDataLoadError(null);
     } catch (err) {
       console.error(err);
+      setDataLoadError(
+        'Payroll and employee data could not be loaded. Retry or refresh the page.',
+      );
     } finally {
       setLoading(false);
     }
   };
+
+  const loadPayrollEligibility = useCallback(async () => {
+    if (
+      !Number.isInteger(payrollMonth) ||
+      payrollMonth < 1 ||
+      payrollMonth > 12 ||
+      !Number.isInteger(payrollYear) ||
+      payrollYear < 1 ||
+      payrollYear > 9999
+    ) {
+      setPayrollEligibility(null);
+      setPayrollEligibilityError('Select a valid payroll month and year.');
+      return;
+    }
+
+    setPayrollEligibilityLoading(true);
+    setPayrollEligibilityError(null);
+    try {
+      const response = await api.get(
+        `/payroll/eligibility?month=${payrollMonth}&year=${payrollYear}`,
+      );
+      const result: unknown = response.data?.data;
+      if (
+        typeof result !== 'object' ||
+        result === null ||
+        !Array.isArray((result as PayrollEligibility).eligible_employees) ||
+        !Array.isArray((result as PayrollEligibility).blocked_employees)
+      ) {
+        throw new Error('Payroll eligibility response was invalid.');
+      }
+      setPayrollEligibility(result as PayrollEligibility);
+    } catch {
+      setPayrollEligibility(null);
+      setPayrollEligibilityError(
+        'Employment eligibility for this payroll period could not be loaded.',
+      );
+    } finally {
+      setPayrollEligibilityLoading(false);
+    }
+  }, [payrollMonth, payrollYear]);
 
   useEffect(() => {
     let active = true;
@@ -735,6 +988,10 @@ export default function PayrollPage() {
   }, []);
 
   useEffect(() => {
+    void loadPayrollEligibility();
+  }, [loadPayrollEligibility]);
+
+  useEffect(() => {
     void Promise.resolve().then(() => {
       setSalaryAdvanceForm((current) =>
         current.request_date
@@ -744,15 +1001,149 @@ export default function PayrollPage() {
     });
   }, []);
 
+  useEffect(() => {
+    if (!canViewSensitiveEmployeeDetails) {
+      sensitiveEmployeeDetailsRequestId.current += 1;
+      setEmployeeSensitiveDetails(null);
+      setEmployeeSensitiveDetailsLoading(false);
+      setEmployeeSensitiveDetailsError(null);
+    }
+  }, [canViewSensitiveEmployeeDetails]);
+
+  const clearSensitiveEmployeeDetails = () => {
+    sensitiveEmployeeDetailsRequestId.current += 1;
+    setEmployeeSensitiveDetails(null);
+    setEmployeeSensitiveDetailsLoading(false);
+    setEmployeeSensitiveDetailsError(null);
+  };
+
+  const handleSavePayrollDraft = async () => {
+    if (
+      !Number.isInteger(payrollMonth) ||
+      payrollMonth < 1 ||
+      payrollMonth > 12
+    ) {
+      alert('Select a valid payroll month from 1 to 12.');
+      return;
+    }
+    if (
+      !Number.isInteger(payrollYear) ||
+      payrollYear < 1 ||
+      payrollYear > 9999
+    ) {
+      alert('Select a valid payroll year.');
+      return;
+    }
+
+    const periodLabel = `${new Intl.DateTimeFormat('en-US', {
+      month: 'long',
+    }).format(new Date(payrollYear, payrollMonth - 1, 1))} ${payrollYear}`;
+    const existingRun = payrollRuns.find(
+      (run) =>
+        Number(run.payroll_month) === payrollMonth &&
+        Number(run.payroll_year) === payrollYear,
+    );
+    if (existingRun && existingRun.status !== 'DRAFT') {
+      alert(
+        `Cannot save a draft for ${periodLabel} because a payroll run with status ${payrollStatusLabel(existingRun.status)} already exists. Existing payroll runs are preserved.`,
+      );
+      return;
+    }
+
+    setIsSavingPayrollDraft(true);
+    try {
+      const response = await api.post('/payroll/draft', {
+        month: payrollMonth,
+        year: payrollYear,
+      });
+      const draft = response.data?.data;
+      await Promise.all([loadData(), loadPayrollEligibility()]);
+      if (draft) setSelectedRun(draft);
+      alert(
+        `Payroll draft for ${periodLabel} ${existingRun ? 'reopened' : 'saved'} successfully. Click Calculate Payroll to continue.`,
+      );
+    } catch (err: any) {
+      alert(err.response?.data?.error?.message || 'Failed to save payroll draft');
+    } finally {
+      setIsSavingPayrollDraft(false);
+    }
+  };
+
   const handleCalculatePayroll = async () => {
-    const month = new Date().getMonth() + 1;
-    const year = new Date().getFullYear();
-    if (!confirm(`Calculate payroll for Month ${month} / ${year}?`)) return;
+    if (
+      !Number.isInteger(payrollMonth) ||
+      payrollMonth < 1 ||
+      payrollMonth > 12
+    ) {
+      alert('Select a valid payroll month from 1 to 12.');
+      return;
+    }
+    if (
+      !Number.isInteger(payrollYear) ||
+      payrollYear < 1 ||
+      payrollYear > 9999
+    ) {
+      alert('Select a valid payroll year.');
+      return;
+    }
+    if (payrollEligibilityLoading || !payrollEligibility) {
+      alert(
+        payrollEligibilityError ??
+          'Wait for employment eligibility to load before calculating payroll.',
+      );
+      return;
+    }
+    if (blockedEmployees.length > 0) {
+      alert(
+        `Payroll is blocked until employment history is resolved for: ${blockedEmployees
+          .map((employee) => employee.employee_code)
+          .join(', ')}.`,
+      );
+      return;
+    }
+    const periodLabel = `${new Intl.DateTimeFormat('en-US', {
+      month: 'long',
+    }).format(new Date(payrollYear, payrollMonth - 1, 1))} ${payrollYear}`;
+    const existingRun = payrollRuns.find(
+      (run) =>
+        Number(run.payroll_month) === payrollMonth &&
+        Number(run.payroll_year) === payrollYear,
+    );
+    const recalculableStatuses = ['DRAFT', 'CALCULATED', 'APPROVED'];
+
+    if (existingRun && !recalculableStatuses.includes(existingRun.status)) {
+      alert(
+        `Cannot recalculate ${periodLabel} payroll because its status is ${existingRun.status}. Posted, paid, partially paid, or reversed payroll cannot be changed.`,
+      );
+      return;
+    }
+
+    const confirmationMessage =
+      existingRun?.status === 'APPROVED'
+        ? `This payroll is already approved. Recalculating will replace its unposted employee details and require approval again. Continue?\n\nPeriod: ${periodLabel}`
+        : `Calculate payroll for ${periodLabel}?`;
+    if (!confirm(confirmationMessage)) return;
 
     try {
-      await api.post('/payroll/calculate', { month, year });
-      alert('Payroll calculated successfully!');
-      loadData();
+      const response = await api.post('/payroll/calculate', {
+        month: payrollMonth,
+        year: payrollYear,
+      });
+      const recalculatedRun = response.data?.data;
+      const employeeCount = Array.isArray(recalculatedRun?.items)
+        ? recalculatedRun.items.length
+        : eligibleEmployees.length;
+      await Promise.all([loadData(), loadPayrollEligibility()]);
+      if (selectedRun?.id === recalculatedRun?.id) {
+        setSelectedRun(recalculatedRun);
+      }
+      const actionLabel =
+        existingRun && existingRun.status !== 'DRAFT'
+          ? 'recalculated'
+          : 'calculated';
+      alert(
+        `Payroll for ${periodLabel} ${actionLabel} successfully with ${employeeCount} eligible employees.`,
+      );
     } catch (err: unknown) {
       alert(getApiErrorMessage(err, 'Failed to calculate payroll'));
     }
@@ -802,15 +1193,47 @@ export default function PayrollPage() {
   };
 
   const handleDisburseSalary = async () => {
-    if (!payingItem || !disburseAccountId) return;
+    if (
+      !payingItem ||
+      !disburseAccountId ||
+      salaryPaymentSubmissionInProgress.current
+    )
+      return;
+    const alreadyPaid = Number(payingItem.already_paid_amount ?? 0);
+    const remaining =
+      Math.max(
+        0,
+        Number(payingItem.net_pay) - alreadyPaid,
+      );
+    const amount = Number(disburseAmount);
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      alert('Payment amount must be greater than zero.');
+      return;
+    }
+    if (amount > remaining) {
+      alert('Payment amount cannot exceed the remaining payable.');
+      return;
+    }
+
+    salaryPaymentSubmissionInProgress.current = true;
+    setIsRecordingSalaryPayment(true);
     try {
-      await api.post(`/payroll/${payingItem.payroll_run_id}/payments`, {
+      const response = await api.post(`/payroll/${payingItem.payroll_run_id}/payments`, {
         item_id: payingItem.id,
         bank_account_id: disburseAccountId,
         payment_mode: 'BANK_TRANSFER',
+        amount,
       });
-      alert('Salary payment disbursed and debited from bank account!');
+      const paymentStatus =
+        response.data?.data?.payment_status;
+      alert(
+        paymentStatus === 'PAID'
+          ? 'Salary payment completed and fully disbursed.'
+          : 'Partial salary payment recorded; remaining payable updated.',
+      );
       setPayingItem(null);
+      setDisburseAmount('');
       loadData();
       if (selectedRun) {
         const updated = await api.get(`/payroll/${selectedRun.id}`);
@@ -818,11 +1241,15 @@ export default function PayrollPage() {
       }
     } catch (err: unknown) {
       alert(getApiErrorMessage(err, 'Failed to disburse salary'));
+    } finally {
+      salaryPaymentSubmissionInProgress.current = false;
+      setIsRecordingSalaryPayment(false);
     }
   };
 
   const handleCreateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingEmployee) return;
     const name = empName.trim();
     const department = empDept.trim();
     const designation = empDesignation.trim();
@@ -837,6 +1264,7 @@ export default function PayrollPage() {
       return;
     }
     setEmpStatusError(null);
+    setIsCreatingEmployee(true);
 
     try {
       await api.post('/employees', {
@@ -856,23 +1284,36 @@ export default function PayrollPage() {
       setEmpJoiningDate('');
       setEmpStatus('');
       setEmpStatusError(null);
+      setBasicSalary('50000');
+      setHra('20000');
+      setAllowances('10000');
+      setIncentives('');
+      setDeductions('');
       setIncentives('');
       setDeductions('');
       setNewEmployeeSensitive(emptySensitiveEmployeeFields());
-      loadData();
+      await Promise.all([loadData(), loadPayrollEligibility()]);
     } catch (err: unknown) {
       alert(getApiErrorMessage(err, 'Failed to create employee'));
+    } finally {
+      setIsCreatingEmployee(false);
     }
   };
 
   const closeCreateEmployeeModal = () => {
+    if (isCreatingEmployee) return;
     setShowEmpModal(false);
+    setEmpName('');
+    setEmpDept('Engineering');
+    setEmpDesignation('Software Engineer');
+    setEmpJoiningDate('');
     setEmpStatus('');
     setEmpStatusError(null);
     setNewEmployeeSensitive(emptySensitiveEmployeeFields());
   };
 
   const handleOpenEditEmployee = (employee: EmployeeEditRecord) => {
+    clearSensitiveEmployeeDetails();
     setEditEmployeeSensitive(emptySensitiveEmployeeFields());
     setEditEmployeeForm({
       name: employee.name ?? '',
@@ -892,6 +1333,7 @@ export default function PayrollPage() {
 
   const closeEditEmployeeModal = () => {
     if (isUpdatingEmployee) return;
+    clearSensitiveEmployeeDetails();
     setSelectedEmployee(null);
     setEditEmployeeSensitive(emptySensitiveEmployeeFields());
   };
@@ -930,13 +1372,53 @@ export default function PayrollPage() {
     }
   };
 
+  const loadEmployeeEmploymentHistory = async (employeeId: string) => {
+    const requestId = ++employmentHistoryRequestId.current;
+    setEmployeeEmploymentHistory(null);
+    setEmployeeEmploymentHistoryError(null);
+    setEmployeeEmploymentHistoryLoading(true);
+    try {
+      const response = await api.get(
+        `/employees/${encodeURIComponent(employeeId)}/employment-history`,
+      );
+      const history: unknown = response.data?.data;
+      if (
+        typeof history !== 'object' ||
+        history === null ||
+        !Array.isArray(
+          (history as EmployeeEmploymentHistory).inactive_periods,
+        )
+      ) {
+        throw new Error('Employment history response was invalid.');
+      }
+      if (requestId === employmentHistoryRequestId.current) {
+        setEmployeeEmploymentHistory(history as EmployeeEmploymentHistory);
+      }
+    } catch {
+      if (requestId === employmentHistoryRequestId.current) {
+        setEmployeeEmploymentHistoryError(
+          'Employment history could not be loaded. Please try again.',
+        );
+      }
+    } finally {
+      if (requestId === employmentHistoryRequestId.current) {
+        setEmployeeEmploymentHistoryLoading(false);
+      }
+    }
+  };
+
   const handleViewEmployeeDetails = async (employeeId: string) => {
     if (employeeDetailsLoadingId) return;
 
+    clearSensitiveEmployeeDetails();
     setIsEmployeeDetailsModalOpen(true);
     setEmployeeDetailsEmployeeId(employeeId);
     setEmployeeDetails(null);
     setEmployeeDetailsError(null);
+    setEmployeeEmploymentHistory(null);
+    setEmployeeEmploymentHistoryError(null);
+    setLegacyInactivePeriods([]);
+    setLegacyTerminationDate('');
     setEmployeeDetailsLoadingId(employeeId);
     setEmployeeSalaryAdvances([]);
     setEmployeeSalaryAdvancesError(null);
@@ -945,6 +1427,7 @@ export default function PayrollPage() {
     setShowSalaryAdvanceForm(false);
     setSalaryAdvanceForm(emptySalaryAdvanceForm());
     void loadEmployeeSalaryAdvances(employeeId);
+    void loadEmployeeEmploymentHistory(employeeId);
 
     try {
       const response = await api.get(`/employees/${employeeId}`);
@@ -963,6 +1446,58 @@ export default function PayrollPage() {
       );
     } finally {
       setEmployeeDetailsLoadingId(null);
+    }
+  };
+
+  const handleViewFullEmployeeSensitiveDetails = async (
+    employeeId: string,
+  ) => {
+    if (
+      !canViewSensitiveEmployeeDetails ||
+      !isEmployeeDetailsModalOpen ||
+      employeeDetailsEmployeeId !== employeeId ||
+      employeeSensitiveDetailsLoading
+    ) {
+      return;
+    }
+
+    const requestId = ++sensitiveEmployeeDetailsRequestId.current;
+    setEmployeeSensitiveDetails(null);
+    setEmployeeSensitiveDetailsLoading(true);
+    setEmployeeSensitiveDetailsError(null);
+
+    try {
+      const response = await api.get(
+        `/employees/${employeeId}/sensitive-details`,
+      );
+      const details: unknown = response.data?.data;
+      if (!isSensitiveEmployeeDetailsRecord(details)) {
+        throw new Error('Sensitive details response was invalid.');
+      }
+      if (
+        requestId === sensitiveEmployeeDetailsRequestId.current &&
+        employeeDetailsEmployeeId === employeeId
+      ) {
+        setEmployeeSensitiveDetails({
+          pan: details.pan,
+          uan: details.uan,
+          esi_number: details.esi_number,
+          bank_name: details.bank_name,
+          bank_account_number: details.bank_account_number,
+          bank_ifsc: details.bank_ifsc,
+        });
+      }
+    } catch (error: unknown) {
+      if (requestId === sensitiveEmployeeDetailsRequestId.current) {
+        setEmployeeSensitiveDetails(null);
+        setEmployeeSensitiveDetailsError(
+          sensitiveEmployeeDetailsErrorMessage(error),
+        );
+      }
+    } finally {
+      if (requestId === sensitiveEmployeeDetailsRequestId.current) {
+        setEmployeeSensitiveDetailsLoading(false);
+      }
     }
   };
 
@@ -1080,12 +1615,152 @@ export default function PayrollPage() {
 
   const handleCloseEmployeeDetails = () => {
     salaryAdvanceHistoryRequestId.current += 1;
+    employmentHistoryRequestId.current += 1;
+    clearSensitiveEmployeeDetails();
     setIsEmployeeDetailsModalOpen(false);
     setEmployeeDetailsEmployeeId(null);
+    setEmployeeEmploymentHistory(null);
+    setEmployeeEmploymentHistoryError(null);
+    setEmployeeEmploymentHistoryLoading(false);
+    setLegacyInactivePeriods([]);
+    setLegacyTerminationDate('');
     setEmployeeSalaryAdvancesLoading(false);
     setShowSalaryAdvanceForm(false);
     setSalaryAdvanceFormError(null);
     setSalaryAdvanceActionError(null);
+  };
+
+  const handleResolveEmploymentHistory = async () => {
+    if (
+      !employeeDetailsEmployeeId ||
+      !employeeEmploymentHistory ||
+      employeeEmploymentHistory.employment_history_complete ||
+      isResolvingEmploymentHistory
+    ) {
+      return;
+    }
+    if (
+      employeeEmploymentHistory.status === 'TERMINATED' &&
+      !legacyTerminationDate
+    ) {
+      setEmployeeEmploymentHistoryError(
+        'Enter the termination effective date before saving history.',
+      );
+      return;
+    }
+    const lastPeriodIndex = legacyInactivePeriods.length - 1;
+    if (
+      legacyInactivePeriods.some((period, index) => {
+        const openPeriod =
+          index === lastPeriodIndex &&
+          (employeeEmploymentHistory.status === 'INACTIVE' ||
+            employeeEmploymentHistory.status === 'TERMINATED');
+        return (
+          !period.inactive_from_date ||
+          !period.inactive_type ||
+          !period.reason.trim() ||
+          (!openPeriod && !period.reactivation_date)
+        );
+      })
+    ) {
+      setEmployeeEmploymentHistoryError(
+        'Complete each inactive period, reason, and required reactivation date.',
+      );
+      return;
+    }
+
+    setIsResolvingEmploymentHistory(true);
+    setEmployeeEmploymentHistoryError(null);
+    try {
+      await api.post(
+        `/employees/${encodeURIComponent(employeeDetailsEmployeeId)}/employment-history/resolve`,
+        {
+          inactive_periods: legacyInactivePeriods.map((period) => ({
+            inactive_from_date: period.inactive_from_date,
+            inactive_type: period.inactive_type,
+            reason: period.reason,
+            ...(period.reactivation_date
+              ? { reactivation_date: period.reactivation_date }
+              : {}),
+          })),
+          ...(employeeEmploymentHistory.status === 'TERMINATED'
+            ? { termination_effective_date: legacyTerminationDate }
+            : {}),
+        },
+      );
+      await loadEmployeeEmploymentHistory(employeeDetailsEmployeeId);
+      await loadPayrollEligibility();
+      alert('Employment history recorded successfully.');
+    } catch (error: unknown) {
+      const message = (error as EmployeeUpdateError).response?.data?.error
+        ?.message;
+      setEmployeeEmploymentHistoryError(
+        (Array.isArray(message) ? message.join(', ') : message) ||
+          'Employment history could not be saved.',
+      );
+    } finally {
+      setIsResolvingEmploymentHistory(false);
+    }
+  };
+
+  const openEmployeeStatusAction = (
+    employee: EmployeeStatusRecord,
+    status: EmployeeEmploymentStatus,
+  ) => {
+    setEmployeeStatusAction({ employee, status });
+    setEmployeeStatusDate(getLocalDateInputValue());
+    setEmployeeInactiveType('UNPAID');
+    setEmployeeInactiveReason('');
+  };
+
+  const handleSaveEmployeeStatus = async (
+    event: React.FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    if (!employeeStatusAction || isSavingEmploymentStatus) return;
+
+    const { employee, status } = employeeStatusAction;
+    let payload: Record<string, string>;
+    if (status === 'INACTIVE') {
+      const reason = employeeInactiveReason.trim();
+      if (!reason) {
+        alert('Reason is required to mark an employee inactive.');
+        return;
+      }
+      payload = {
+        status,
+        inactive_from_date: employeeStatusDate,
+        inactive_type: employeeInactiveType,
+        reason,
+      };
+    } else if (status === 'ACTIVE') {
+      payload = { status, reactivation_date: employeeStatusDate };
+    } else {
+      payload = { status, termination_effective_date: employeeStatusDate };
+    }
+
+    setIsSavingEmploymentStatus(true);
+    try {
+      await api.put(
+        `/employees/${encodeURIComponent(employee.id)}/employment-status`,
+        payload,
+      );
+      setEmployeeStatusAction(null);
+      await Promise.all([loadData(), loadPayrollEligibility()]);
+      if (employeeDetailsEmployeeId === employee.id) {
+        await loadEmployeeEmploymentHistory(employee.id);
+      }
+      alert('Employee employment status updated successfully.');
+    } catch (error: unknown) {
+      const message = (error as EmployeeUpdateError).response?.data?.error
+        ?.message;
+      alert(
+        (Array.isArray(message) ? message.join(', ') : message) ||
+          'Employee employment status could not be updated.',
+      );
+    } finally {
+      setIsSavingEmploymentStatus(false);
+    }
   };
 
   const handleUpdateEmployee = async (e: React.FormEvent) => {
@@ -1119,9 +1794,10 @@ export default function PayrollPage() {
         ...getOptionalSensitiveEmployeeFields(editEmployeeSensitive),
       });
       alert('Employee updated successfully!');
+      clearSensitiveEmployeeDetails();
       setSelectedEmployee(null);
       setEditEmployeeSensitive(emptySensitiveEmployeeFields());
-      await loadData();
+      await Promise.all([loadData(), loadPayrollEligibility()]);
     } catch (err: unknown) {
       const message = (err as EmployeeUpdateError).response?.data?.error?.message;
       alert(
@@ -1132,39 +1808,6 @@ export default function PayrollPage() {
       setIsUpdatingEmployee(false);
     }
   };
-
-  const handleEmployeeStatusChange = async (
-    employee: EmployeeStatusRecord,
-  ) => {
-    if (employee.status !== 'ACTIVE' && employee.status !== 'INACTIVE') return;
-
-    const nextStatus = employee.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    const action = nextStatus === 'INACTIVE' ? 'deactivate' : 'reactivate';
-    const confirmation =
-      nextStatus === 'INACTIVE'
-        ? `Deactivate ${employee.name}? They will be excluded from future payroll calculations. Existing payroll records will be preserved.`
-        : `Reactivate ${employee.name}? They may be included in future payroll calculations. Existing payroll records will be preserved.`;
-
-    if (!confirm(confirmation)) return;
-
-    setUpdatingEmployeeStatusId(employee.id);
-    try {
-      await api.put(`/employees/${employee.id}`, { status: nextStatus });
-      alert(
-        `Employee ${nextStatus === 'INACTIVE' ? 'deactivated' : 'reactivated'} successfully!`,
-      );
-      await loadData();
-    } catch (err: unknown) {
-      const message = (err as EmployeeUpdateError).response?.data?.error?.message;
-      alert(
-        (Array.isArray(message) ? message.join(', ') : message) ||
-          `Failed to ${action} employee`,
-      );
-    } finally {
-      setUpdatingEmployeeStatusId(null);
-    }
-  };
-
 
   const getCompanyName = (company: Record<string, unknown> | null | undefined) =>
     String(
@@ -1653,7 +2296,7 @@ export default function PayrollPage() {
               <p className="text-xs text-[#758195]">Gross salary, employee deductions & net payout control</p>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
               <button
                 onClick={() => {
                   setEmpStatus('');
@@ -1666,15 +2309,143 @@ export default function PayrollPage() {
                 <PlusCircle className="h-4 w-4 text-[#758195]" />
                 <span>Add Employee</span>
               </button>
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#758195]">
+                Month
+                <select
+                  aria-label="Payroll month"
+                  value={payrollMonth}
+                  onChange={(event) =>
+                    setPayrollMonth(Number(event.target.value))
+                  }
+                  className="rounded-lg border border-[#e8edf3] bg-white px-2.5 py-2 text-xs font-semibold text-[#17223a]"
+                >
+                  {Array.from({ length: 12 }, (_, index) => index + 1).map(
+                    (month) => (
+                      <option key={month} value={month}>
+                        {String(month).padStart(2, '0')}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </label>
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#758195]">
+                Year
+                <input
+                  aria-label="Payroll year"
+                  type="number"
+                  min="1"
+                  max="9999"
+                  value={payrollYear}
+                  onChange={(event) =>
+                    setPayrollYear(Number(event.target.value))
+                  }
+                  className="w-24 rounded-lg border border-[#e8edf3] bg-white px-2.5 py-2 text-xs font-semibold text-[#17223a]"
+                />
+              </label>
+              <button
+                onClick={() => void handleSavePayrollDraft()}
+                disabled={loading || isSavingPayrollDraft}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-white border border-[#173e48]/30 text-[#173e48] text-xs font-semibold hover:bg-[#edf6f4] shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <FileText className="h-4 w-4" />
+                <span>{isSavingPayrollDraft ? 'Saving Draft...' : 'Save Draft'}</span>
+              </button>
               <button
                 onClick={handleCalculatePayroll}
-                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] shadow-xs transition-colors"
+                disabled={
+                  loading ||
+                  payrollEligibilityLoading ||
+                  !payrollEligibility ||
+                  eligibleEmployees.length === 0 ||
+                  blockedEmployees.length > 0
+                }
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-semibold hover:bg-[#214e58] shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Play className="h-4 w-4" />
-                <span>Calculate Current Month</span>
+                <span>Calculate Payroll</span>
               </button>
             </div>
           </div>
+
+          <section
+            aria-label="Payroll eligible employees"
+            className="rounded-xl border border-[#dce9e6] bg-[#edf6f4]/60 p-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#17223a]">
+                  Employees Included in Selected Payroll ({eligibleEmployees.length})
+                </h3>
+                <p className="mt-1 text-xs text-[#758195]">
+                  Eligibility uses joining date, paid/unpaid inactive periods, and termination effective date.
+                </p>
+              </div>
+              <span className="rounded-full border border-[#1b9e76]/30 bg-white px-2.5 py-1 text-[10px] font-bold text-[#16815f]">
+                Period: {String(payrollMonth).padStart(2, '0')} / {payrollYear}
+              </span>
+            </div>
+            {payrollEligibilityLoading ? (
+              <p className="mt-3 text-xs text-[#758195]">
+                Loading employment eligibility...
+              </p>
+            ) : payrollEligibilityError ? (
+              <p role="alert" className="mt-3 text-xs font-semibold text-[#b84855]">
+                {payrollEligibilityError}
+              </p>
+            ) : eligibleEmployees.length === 0 ? (
+              <p className="mt-3 text-xs text-[#758195]">
+                No employees are eligible for this payroll period.
+              </p>
+            ) : (
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {eligibleEmployees.map((employee) => (
+                  <div
+                    key={employee.id}
+                    className="rounded-lg border border-[#dce9e6] bg-white px-3 py-2 text-xs text-[#17223a]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-semibold">{employee.name}</span>
+                      <span className="font-mono text-[10px] text-[#758195]">
+                        {employee.employee_code}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-[#758195]">
+                      {employee.payable_days} of {employee.calendar_days} days payable
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                      <span>Active Days</span>
+                      <span className="text-right font-semibold">{employee.active_days}</span>
+                      <span>Paid Inactive Days</span>
+                      <span className="text-right font-semibold">{employee.paid_inactive_days}</span>
+                      <span>Unpaid Inactive Days</span>
+                      <span className="text-right font-semibold">{employee.unpaid_inactive_days}</span>
+                    </div>
+                    <div className="mt-2 border-t border-[#e8edf3] pt-2 text-[10px] text-[#758195]">
+                      <p>Unpaid Salary Deduction: Shown after Calculate Payroll</p>
+                      <p className="mt-1">Final Payable Salary: Shown after Calculate Payroll</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {blockedEmployees.length > 0 && (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-[#d75a67]/25 bg-[#fff0f1] p-3 text-xs text-[#a63b48]"
+              >
+                <p className="font-bold">
+                  Payroll calculation is blocked until employment history is resolved:
+                </p>
+                <ul className="mt-1 list-disc pl-5">
+                  {blockedEmployees.map((employee) => (
+                    <li key={employee.id}>
+                      {employee.employee_code} — {employee.name}: {employee.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
 
           {/* Payroll Runs List */}
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
@@ -1687,15 +2458,16 @@ export default function PayrollPage() {
                     <th className="py-3.5 px-4 text-right">Total Gross Salary</th>
                     <th className="py-3.5 px-4 text-right">Total Deductions</th>
                     <th className="py-3.5 px-4 text-right">Net Payable</th>
-                    <th className="py-3.5 px-4 text-center">Status</th>
+                    <th className="py-3.5 px-4 text-center">Payroll Status</th>
+                    <th className="py-3.5 px-4 text-center">Payment Status</th>
                     <th className="py-3.5 px-4 text-center">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#e8edf3]">
                   {payrollRuns.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-12 text-center text-[#758195]">
-                        No payroll runs calculated yet. Click &quot;Calculate Current Month&quot; to generate.
+                      <td colSpan={8} className="py-12 text-center text-[#758195]">
+                        No payroll runs or drafts saved yet. Select a period and save a draft or calculate payroll.
                       </td>
                     </tr>
                   ) : (
@@ -1708,24 +2480,40 @@ export default function PayrollPage() {
                           {run.items?.length || 0} Employees
                         </td>
                         <td className="py-3.5 px-4 text-right font-medium text-[#17223a]">
-                          {formatINR(run.total_gross)}
+                          {run.status === 'DRAFT'
+                            ? '—'
+                            : formatINR(run.total_gross)}
                         </td>
                         <td className="py-3.5 px-4 text-right font-medium text-[#d75a67]">
-                          {formatINR(run.total_deductions)}
+                          {run.status === 'DRAFT'
+                            ? '—'
+                            : formatINR(run.total_deductions)}
                         </td>
                         <td className="py-3.5 px-4 text-right font-bold text-[#173e48]">
-                          {formatINR(run.total_net_pay)}
+                          {run.status === 'DRAFT'
+                            ? '—'
+                            : formatINR(run.total_net_pay)}
                         </td>
                         <td className="py-3.5 px-4 text-center">
                           <span
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                              run.status === 'POSTED' || run.status === 'PAID'
-                                ? 'bg-[#edf6f4] text-[#1b9e76] border border-[#1b9e76]/20'
-                                : 'bg-[#fff4df] text-[#c18a2a] border border-[#d49422]/20'
-                            }`}
+                            className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(run.status)}`}
                           >
-                            {run.status}
+                            {payrollStatusLabel(run.status)}
                           </span>
+                        </td>
+                        <td className="py-3.5 px-4 text-center">
+                          {(() => {
+                            const paymentStatus = payrollRunPaymentStatus(
+                              run.status,
+                            );
+                            return (
+                              <span
+                                className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(paymentStatus)}`}
+                              >
+                                {payrollStatusLabel(paymentStatus)}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="py-3.5 px-4 text-center">
                           <div className="flex items-center justify-center gap-1.5">
@@ -1835,30 +2623,43 @@ export default function PayrollPage() {
                         ? 'Loading...'
                         : 'View Details'}
                     </button>
-                    {emp.status === 'ACTIVE' && (
+                    {canViewSensitiveEmployeeDetails &&
+                      emp.status === 'ACTIVE' && (
                       <button
                         type="button"
-                        disabled={updatingEmployeeStatusId === emp.id}
-                        onClick={() => handleEmployeeStatusChange(emp)}
+                        disabled={isSavingEmploymentStatus}
+                        onClick={() =>
+                          openEmployeeStatusAction(emp, 'INACTIVE')
+                        }
                         className="text-xs font-semibold text-[#d75a67] hover:text-[#b84855] disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {updatingEmployeeStatusId === emp.id
-                          ? 'Deactivating...'
-                          : 'Deactivate'}
+                        Deactivate
                       </button>
                     )}
-                    {emp.status === 'INACTIVE' && (
+                    {canViewSensitiveEmployeeDetails &&
+                      emp.status === 'INACTIVE' && (
                       <button
                         type="button"
-                        disabled={updatingEmployeeStatusId === emp.id}
-                        onClick={() => handleEmployeeStatusChange(emp)}
+                        disabled={isSavingEmploymentStatus}
+                        onClick={() => openEmployeeStatusAction(emp, 'ACTIVE')}
                         className="text-xs font-semibold text-[#1b9e76] hover:text-[#16815f] disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {updatingEmployeeStatusId === emp.id
-                          ? 'Reactivating...'
-                          : 'Reactivate'}
+                        Reactivate
                       </button>
                     )}
+                    {canViewSensitiveEmployeeDetails &&
+                      (emp.status === 'ACTIVE' || emp.status === 'INACTIVE') && (
+                        <button
+                          type="button"
+                          disabled={isSavingEmploymentStatus}
+                          onClick={() =>
+                            openEmployeeStatusAction(emp, 'TERMINATED')
+                          }
+                          className="text-xs font-semibold text-[#b84855] hover:text-[#a63b48] disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          Terminate
+                        </button>
+                      )}
                   </div>
                 </div>
               ))}
@@ -1875,7 +2676,16 @@ export default function PayrollPage() {
                   <h3 className="text-base font-bold text-[#17223a]">
                     Payroll Sheet: Month {selectedRun.payroll_month} / {selectedRun.payroll_year}
                   </h3>
-                  <p className="text-xs text-[#758195]">Status: {selectedRun.status}</p>
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <span className="text-xs text-[#758195]">Payroll:</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${payrollStatusClasses(selectedRun.status)}`}>
+                      {payrollStatusLabel(selectedRun.status)}
+                    </span>
+                    <span className="text-xs text-[#758195]">Payment:</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${payrollStatusClasses(payrollRunPaymentStatus(selectedRun.status))}`}>
+                      {payrollStatusLabel(payrollRunPaymentStatus(selectedRun.status))}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -1898,58 +2708,121 @@ export default function PayrollPage() {
               </div>
 
               <div className="border border-[#e8edf3] rounded-xl overflow-hidden">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase tracking-wider text-[11px] font-semibold border-b border-[#e8edf3]">
-                    <tr>
-                      <th className="p-3">Employee</th>
-                      <th className="p-3 text-right">Basic</th>
-                      <th className="p-3 text-right">HRA & Allowances</th>
-                      <th className="p-3 text-right">Incentives</th>
-                      <th className="p-3 text-right">Gross Earnings</th>
-                      <th className="p-3 text-right">Total Deductions</th>
-                      <th className="p-3 text-right font-bold text-[#173e48]">Net Pay</th>
-                      <th className="p-3 text-center">Payment</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#e8edf3]">
-                    {(selectedRun.items || []).map((itm) => (
-                      <tr key={itm.id} className="hover:bg-[#edf6f4]/40 transition-colors">
-                        <td className="p-3 font-medium text-[#17223a]">
-                          {itm.employee?.name}
-                          <div className="text-[10px] text-[#758195] font-mono">
-                            {itm.employee?.employee_code}
-                          </div>
-                        </td>
-                        <td className="p-3 text-right text-[#17223a]">{formatINR(itm.basic)}</td>
-                        <td className="p-3 text-right text-[#758195]">
-                          {formatINR(Number(itm.hra) + Number(itm.allowances))}
-                        </td>
-                        <td className="p-3 text-right text-[#17223a]">{formatINR(itm.incentives)}</td>
-                        <td className="p-3 text-right font-medium text-[#17223a]">{formatINR(itm.gross_earnings)}</td>
-                        <td className="p-3 text-right text-[#d75a67]">{formatINR(itm.total_deductions)}</td>
-                        <td className="p-3 text-right font-bold text-[#173e48]">
-                          {formatINR(itm.net_pay)}
-                        </td>
-                        <td className="p-3 text-center">
-                          {itm.payment_status === 'PAID' ? (
-                            <span className="text-[#1b9e76] font-bold text-[10px] bg-[#edf6f4] border border-[#1b9e76]/20 px-2 py-0.5 rounded-full">
-                              Disbursed
-                            </span>
-                          ) : (
-                            <button
-                              onClick={() => {
-                                setPayingItem(itm);
-                              }}
-                              className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded text-[10px] font-bold transition-colors"
-                            >
-                              Disburse
-                            </button>
-                          )}
-                        </td>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[1900px] text-left text-xs">
+                    <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase tracking-wider text-[11px] font-semibold border-b border-[#e8edf3]">
+                      <tr>
+                        <th className="p-3">Employee</th>
+                        <th className="p-3 text-right">Active Days</th>
+                        <th className="p-3 text-right">Paid Inactive Days</th>
+                        <th className="p-3 text-right">Unpaid Inactive Days</th>
+                        <th className="p-3 text-right">Basic</th>
+                        <th className="p-3 text-right">HRA</th>
+                        <th className="p-3 text-right">Allowances</th>
+                        <th className="p-3 text-right">Incentives</th>
+                        <th className="p-3 text-right">Gross Earnings</th>
+                        <th className="p-3 text-right">Unpaid Salary Deduction</th>
+                        <th className="p-3 text-right">Deductions</th>
+                        <th className="p-3 text-right">Advances / Recoveries</th>
+                        <th className="p-3 text-right font-bold text-[#173e48]">Final Payable Salary</th>
+                        <th className="p-3 text-right">Paid Amount</th>
+                        <th className="p-3 text-right">Remaining Amount</th>
+                        <th className="p-3 text-center">Payment Status</th>
+                        <th className="p-3 text-center">Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-[#e8edf3]">
+                      {(selectedRun.items || []).length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={17}
+                            className="p-8 text-center text-[#758195]"
+                          >
+                            This draft has no calculated employee details yet.
+                            Close this view and click Calculate Payroll to continue.
+                          </td>
+                        </tr>
+                      ) : (selectedRun.items || []).map((itm: any) => {
+                        const alreadyPaid = Number(
+                          itm.already_paid_amount ?? 0,
+                        );
+                        const remaining = Number(
+                          itm.remaining_payable ??
+                            Math.max(0, Number(itm.net_pay) - alreadyPaid),
+                        );
+                        const paymentStatus =
+                          itm.payment_status === 'PAID' ||
+                          (remaining === 0 && Number(itm.net_pay) > 0)
+                            ? 'PAID'
+                            : alreadyPaid > 0
+                              ? 'PARTIALLY_PAID'
+                              : 'PENDING';
+
+                        return (
+                          <tr key={itm.id} className="hover:bg-[#edf6f4]/40 transition-colors">
+                            <td className="p-3 font-medium text-[#17223a]">
+                              {itm.employee?.name}
+                              <div className="text-[10px] text-[#758195] font-mono">
+                                {itm.employee?.employee_code}
+                              </div>
+                            </td>
+                            <td className="p-3 text-right">{itm.active_days ?? '—'}</td>
+                            <td className="p-3 text-right">{itm.paid_inactive_days ?? '—'}</td>
+                            <td className="p-3 text-right">{itm.unpaid_inactive_days ?? '—'}</td>
+                            <td className="p-3 text-right text-[#17223a]">{formatINR(itm.basic)}</td>
+                            <td className="p-3 text-right text-[#758195]">{formatINR(itm.hra)}</td>
+                            <td className="p-3 text-right text-[#758195]">{formatINR(itm.allowances)}</td>
+                            <td className="p-3 text-right text-[#17223a]">{formatINR(itm.incentives)}</td>
+                            <td className="p-3 text-right font-medium text-[#17223a]">{formatINR(itm.gross_earnings)}</td>
+                            <td className="p-3 text-right text-[#d75a67]">
+                              {itm.unpaid_salary_deduction == null
+                                ? '—'
+                                : formatINR(itm.unpaid_salary_deduction)}
+                            </td>
+                            <td className="p-3 text-right text-[#d75a67]">
+                              {formatINR(
+                                Number(itm.total_deductions ?? 0) -
+                                  Number(itm.advance_recovery ?? 0),
+                              )}
+                            </td>
+                            <td className="p-3 text-right text-[#d75a67]">{formatINR(itm.advance_recovery)}</td>
+                            <td className="p-3 text-right font-bold text-[#173e48]">
+                              {formatINR(itm.net_pay)}
+                            </td>
+                            <td className="p-3 text-right font-medium text-[#16815f]">
+                              {formatINR(alreadyPaid)}
+                            </td>
+                            <td className="p-3 text-right font-medium text-[#d75a67]">
+                              {formatINR(remaining)}
+                            </td>
+                            <td className="p-3 text-center">
+                              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${payrollStatusClasses(paymentStatus)}`}>
+                                {payrollStatusLabel(paymentStatus)}
+                              </span>
+                            </td>
+                            <td className="p-3 text-center">
+                              {remaining > 0 ? (
+                                <button
+                                  onClick={() => {
+                                    setPayingItem(itm);
+                                    setDisburseAmount(String(remaining));
+                                    setDisburseAccountId(
+                                      bankAccounts[0]?.id ?? '',
+                                    );
+                                  }}
+                                  disabled={isRecordingSalaryPayment}
+                                  className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded text-[10px] font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                  Disburse
+                                </button>
+                              ) : null}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>
@@ -2219,6 +3092,24 @@ export default function PayrollPage() {
                   <span>Net Salary Amount:</span>
                   <span>{formatINR(payingItem.net_pay)}</span>
                 </div>
+                <div className="flex justify-between">
+                  <span className="text-[#758195]">Already Paid:</span>
+                  <span className="font-semibold text-[#1b9e76]">
+                    {formatINR(payingItem.already_paid_amount ?? 0)}
+                  </span>
+                </div>
+                <div className="flex justify-between font-bold">
+                  <span className="text-[#758195]">Remaining:</span>
+                  <span className="text-[#d75a67]">
+                    {formatINR(
+                      Math.max(
+                        0,
+                        Number(payingItem.net_pay) -
+                          Number(payingItem.already_paid_amount ?? 0),
+                      ),
+                    )}
+                  </span>
+                </div>
               </div>
 
               <div>
@@ -2238,20 +3129,44 @@ export default function PayrollPage() {
                 </select>
               </div>
 
+              <div>
+                <label className="block text-xs font-bold text-[#17223a] mb-1">
+                  Payment Amount *
+                </label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  max={Math.max(
+                    0,
+                    Number(payingItem.net_pay) -
+                      Number(payingItem.already_paid_amount ?? 0),
+                  )}
+                  value={disburseAmount}
+                  onChange={(e) => setDisburseAmount(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-xs font-medium text-[#17223a]"
+                />
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setPayingItem(null)}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] text-xs font-semibold hover:bg-[#edf6f4]/50 transition-colors"
+                  disabled={isRecordingSalaryPayment}
+                  onClick={() => {
+                    setPayingItem(null);
+                    setDisburseAmount('');
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-[#758195] text-xs font-semibold hover:bg-[#edf6f4]/50 transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={handleDisburseSalary}
-                  className="px-4 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-bold transition-colors shadow-xs"
+                  disabled={isRecordingSalaryPayment || !disburseAccountId}
+                  className="px-4 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-bold transition-colors shadow-xs disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  Confirm Payout
+                  {isRecordingSalaryPayment ? 'Recording...' : 'Confirm Payout'}
                 </button>
               </div>
             </div>
@@ -2371,6 +3286,354 @@ export default function PayrollPage() {
                     </dd>
                   </div>
                 </dl>
+              )}
+
+              {employeeDetails && !employeeDetailsLoadingId && (
+                <section
+                  aria-label="Employment history"
+                  className="space-y-3 border-t border-[#e8edf3] pt-4"
+                >
+                  <div>
+                    <h4 className="text-sm font-bold text-[#17223a]">
+                      Employment History
+                    </h4>
+                    <p className="mt-1 text-xs text-[#758195]">
+                      Joining, inactive periods, reactivations, and termination are shown chronologically.
+                    </p>
+                  </div>
+                  {employeeEmploymentHistoryLoading && (
+                    <p className="text-xs text-[#758195]" role="status">
+                      Loading employment history...
+                    </p>
+                  )}
+                  {employeeEmploymentHistoryError && (
+                    <p
+                      className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] p-3 text-xs text-[#a63b48]"
+                      role="alert"
+                    >
+                      {employeeEmploymentHistoryError}
+                    </p>
+                  )}
+                  {employeeEmploymentHistory &&
+                    (employeeEmploymentHistory.employment_history_complete ? (
+                      <ol className="space-y-2">
+                        {[
+                          {
+                            date: employeeEmploymentHistory.joining_date,
+                            title: 'Date of Joining',
+                            detail: 'Employment started',
+                          },
+                          ...employeeEmploymentHistory.inactive_periods.flatMap(
+                            (period) => [
+                              {
+                                date: period.inactive_from,
+                                title: `Inactive — ${period.inactive_type}`,
+                                detail: `${period.reason} · Inactive to ${
+                                  period.inactive_to ?? 'Current'
+                                }`,
+                              },
+                              ...(period.reactivation_date
+                                ? [
+                                    {
+                                      date: period.reactivation_date,
+                                      title: 'Reactivated',
+                                      detail: 'Employment resumed',
+                                    },
+                                  ]
+                                : []),
+                            ],
+                          ),
+                          ...(employeeEmploymentHistory.termination_effective_date
+                            ? [
+                                {
+                                  date:
+                                    employeeEmploymentHistory.termination_effective_date,
+                                  title: 'Terminated',
+                                  detail: 'Last employed date',
+                                },
+                              ]
+                            : []),
+                        ]
+                          .sort((left, right) =>
+                            left.date.localeCompare(right.date),
+                          )
+                          .map((event, index) => (
+                            <li
+                              key={`${event.title}-${event.date}-${index}`}
+                              className="flex flex-wrap justify-between gap-2 rounded-lg border border-[#e8edf3] bg-[#f9fafc] px-3 py-2 text-xs"
+                            >
+                              <div>
+                                <span className="font-semibold text-[#17223a]">
+                                  {event.title}
+                                </span>
+                                <span className="ml-2 text-[#758195]">
+                                  {event.detail}
+                                </span>
+                              </div>
+                              <time className="font-mono text-[#758195]">
+                                {formatDate(event.date)}
+                              </time>
+                            </li>
+                          ))}
+                      </ol>
+                    ) : (
+                      <div className="space-y-3 rounded-lg border border-[#d49422]/30 bg-[#fff9eb] p-3">
+                        <p className="text-xs font-semibold text-[#8a5a0a]">
+                          Legacy employment history is unresolved. Payroll calculation will remain blocked until the complete known history is entered.
+                        </p>
+                        {employeeEmploymentHistory.status === 'TERMINATED' && (
+                          <label className="block text-xs font-semibold text-[#17223a]">
+                            Termination Effective Date *
+                            <input
+                              type="date"
+                              required
+                              value={legacyTerminationDate}
+                              onChange={(event) =>
+                                setLegacyTerminationDate(event.target.value)
+                              }
+                              className="mt-1 w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2"
+                            />
+                          </label>
+                        )}
+                        {legacyInactivePeriods.map((period, index) => {
+                          const currentOpenPeriod =
+                            employeeEmploymentHistory.status === 'INACTIVE' &&
+                            index === legacyInactivePeriods.length - 1;
+                          const terminatedOpenPeriod =
+                            employeeEmploymentHistory.status === 'TERMINATED' &&
+                            index === legacyInactivePeriods.length - 1;
+                          return (
+                            <div
+                              key={`legacy-period-${index}`}
+                              className="space-y-2 rounded-lg border border-[#e8edf3] bg-white p-3"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-bold text-[#17223a]">
+                                  Inactive period {index + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLegacyInactivePeriods((current) =>
+                                      current.filter((_, itemIndex) => itemIndex !== index),
+                                    )
+                                  }
+                                  className="text-xs font-semibold text-[#b84855]"
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                              <label className="block text-xs font-semibold text-[#17223a]">
+                                Inactive From *
+                                <input
+                                  type="date"
+                                  required
+                                  value={period.inactive_from_date}
+                                  onChange={(event) =>
+                                    setLegacyInactivePeriods((current) =>
+                                      current.map((item, itemIndex) =>
+                                        itemIndex === index
+                                          ? {
+                                              ...item,
+                                              inactive_from_date: event.target.value,
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                                />
+                              </label>
+                              <label className="block text-xs font-semibold text-[#17223a]">
+                                Inactive Type *
+                                <select
+                                  required
+                                  value={period.inactive_type}
+                                  onChange={(event) =>
+                                    setLegacyInactivePeriods((current) =>
+                                      current.map((item, itemIndex) =>
+                                        itemIndex === index
+                                          ? {
+                                              ...item,
+                                              inactive_type: event.target.value as
+                                                | 'PAID'
+                                                | 'UNPAID',
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                                >
+                                  <option value="PAID">Paid</option>
+                                  <option value="UNPAID">Unpaid</option>
+                                </select>
+                              </label>
+                              <label className="block text-xs font-semibold text-[#17223a]">
+                                Reason *
+                                <textarea
+                                  required
+                                  maxLength={1000}
+                                  value={period.reason}
+                                  onChange={(event) =>
+                                    setLegacyInactivePeriods((current) =>
+                                      current.map((item, itemIndex) =>
+                                        itemIndex === index
+                                          ? { ...item, reason: event.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                                />
+                              </label>
+                              {!currentOpenPeriod && !terminatedOpenPeriod && (
+                                <label className="block text-xs font-semibold text-[#17223a]">
+                                  Reactivation Date *
+                                  <input
+                                    type="date"
+                                    required
+                                    value={period.reactivation_date}
+                                    onChange={(event) =>
+                                      setLegacyInactivePeriods((current) =>
+                                        current.map((item, itemIndex) =>
+                                          itemIndex === index
+                                            ? {
+                                                ...item,
+                                                reactivation_date: event.target.value,
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          );
+                        })}
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLegacyInactivePeriods((current) => [
+                                ...current,
+                                {
+                                  inactive_from_date: '',
+                                  reactivation_date: '',
+                                  inactive_type: 'UNPAID',
+                                  reason: '',
+                                },
+                              ])
+                            }
+                            className="rounded-lg border border-[#173e48]/30 px-3 py-2 text-xs font-semibold text-[#173e48]"
+                          >
+                            Add Inactive Period
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isResolvingEmploymentHistory}
+                            onClick={() => void handleResolveEmploymentHistory()}
+                            className="rounded-lg bg-[#173e48] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+                          >
+                            {isResolvingEmploymentHistory
+                              ? 'Saving History...'
+                              : 'Save Complete History'}
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-[#758195]">
+                          For an ACTIVE employee, enter every inactive period and its reactivation date; leave the list empty only when you have verified there were none.
+                        </p>
+                      </div>
+                    ))}
+                </section>
+              )}
+
+              {employeeDetails && !employeeDetailsLoadingId && (
+                <section
+                  aria-label="Sensitive employee details"
+                  className="space-y-3 border-t border-[#e8edf3] pt-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-[#17223a]">
+                        Sensitive Employee Details
+                      </h4>
+                      <p className="mt-1 text-xs text-[#758195]">
+                        Values are masked until explicitly requested.
+                      </p>
+                    </div>
+                    {canViewSensitiveEmployeeDetails &&
+                      employeeDetailsEmployeeId && (
+                        <button
+                          type="button"
+                          disabled={employeeSensitiveDetailsLoading}
+                          onClick={() => {
+                            if (employeeSensitiveDetails) {
+                              clearSensitiveEmployeeDetails();
+                            } else {
+                              void handleViewFullEmployeeSensitiveDetails(
+                                employeeDetailsEmployeeId,
+                              );
+                            }
+                          }}
+                          className="flex items-center gap-1.5 rounded-lg border border-[#173e48]/30 px-3 py-2 text-xs font-semibold text-[#173e48] transition-colors hover:bg-[#edf6f4] disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {employeeSensitiveDetails ? (
+                            <>
+                              <EyeOff className="h-4 w-4" />
+                              Hide Details
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="h-4 w-4" />
+                              {employeeSensitiveDetailsLoading
+                                ? 'Loading...'
+                                : 'View Full Details'}
+                            </>
+                          )}
+                        </button>
+                      )}
+                  </div>
+
+                  {employeeSensitiveDetailsLoading && (
+                    <p className="text-xs text-[#758195]" role="status">
+                      Loading sensitive employee details...
+                    </p>
+                  )}
+                  {employeeSensitiveDetailsError && (
+                    <p
+                      className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] p-3 text-xs text-[#a63b48]"
+                      role="alert"
+                    >
+                      {employeeSensitiveDetailsError}
+                    </p>
+                  )}
+
+                  <dl className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                    {SENSITIVE_EMPLOYEE_DETAIL_FIELDS.map(({ field, label }) => {
+                      const details =
+                        canViewSensitiveEmployeeDetails
+                          ? employeeSensitiveDetails
+                          : null;
+                      const value = details
+                        ? details[field] ?? 'Not provided'
+                        : '********';
+
+                      return (
+                        <div key={field}>
+                          <dt className="font-semibold text-[#758195]">
+                            {label}
+                          </dt>
+                          <dd className="mt-1 font-medium text-[#17223a]">
+                            {value}
+                          </dd>
+                        </div>
+                      );
+                    })}
+                  </dl>
+                </section>
               )}
 
               {employeeDetailsEmployeeId && !employeeDetailsLoadingId && (
@@ -3010,6 +4273,98 @@ export default function PayrollPage() {
           </div>
         )}
 
+        {employeeStatusAction && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#0a2025]/50 p-4 backdrop-blur-xs">
+            <form
+              onSubmit={handleSaveEmployeeStatus}
+              className="w-full max-w-md space-y-4 rounded-xl border border-[#e8edf3] bg-white p-6 shadow-2xl"
+            >
+              <div>
+                <h3 className="text-sm font-bold text-[#17223a]">
+                  {employeeStatusAction.status === 'INACTIVE'
+                    ? 'Mark Employee Inactive'
+                    : employeeStatusAction.status === 'ACTIVE'
+                      ? 'Reactivate Employee'
+                      : 'Terminate Employee'}
+                </h3>
+                <p className="mt-1 text-xs text-[#758195]">
+                  {employeeStatusAction.employee.name} — existing payroll history will be preserved.
+                </p>
+              </div>
+              <label className="block text-xs font-semibold text-[#17223a]">
+                {employeeStatusAction.status === 'INACTIVE'
+                  ? 'Inactive From Date *'
+                  : employeeStatusAction.status === 'ACTIVE'
+                    ? 'Reactivation Date *'
+                    : 'Termination Effective Date *'}
+                <input
+                  type="date"
+                  required
+                  value={employeeStatusDate}
+                  onChange={(event) =>
+                    setEmployeeStatusDate(event.target.value)
+                  }
+                  className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                />
+              </label>
+              {employeeStatusAction.status === 'INACTIVE' && (
+                <>
+                  <label className="block text-xs font-semibold text-[#17223a]">
+                    Inactive Type *
+                    <select
+                      required
+                      value={employeeInactiveType}
+                      onChange={(event) =>
+                        setEmployeeInactiveType(
+                          event.target.value as 'PAID' | 'UNPAID',
+                        )
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                    >
+                      <option value="PAID">Paid</option>
+                      <option value="UNPAID">Unpaid</option>
+                    </select>
+                  </label>
+                  <label className="block text-xs font-semibold text-[#17223a]">
+                    Reason *
+                    <textarea
+                      required
+                      maxLength={1000}
+                      value={employeeInactiveReason}
+                      onChange={(event) =>
+                        setEmployeeInactiveReason(event.target.value)
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2"
+                    />
+                  </label>
+                </>
+              )}
+              {employeeStatusAction.status === 'TERMINATED' && (
+                <p className="text-xs text-[#758195]">
+                  The termination effective date is treated as the employee's last payable employment date.
+                </p>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingEmploymentStatus}
+                  onClick={() => setEmployeeStatusAction(null)}
+                  className="rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-semibold text-[#758195] disabled:opacity-60"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEmploymentStatus}
+                  className="rounded-lg bg-[#173e48] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+                >
+                  {isSavingEmploymentStatus ? 'Saving...' : 'Save Status'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {/* Edit Employee Modal */}
         {selectedEmployee && (
           <div className="fixed inset-0 z-50 bg-[#0a2025]/50 backdrop-blur-xs flex items-center justify-center p-4">
@@ -3079,6 +4434,16 @@ export default function PayrollPage() {
                     }
                     className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
                   />
+                </div>
+
+                <div>
+                  <label className="block font-bold text-[#17223a] mb-1">Employment Status *</label>
+                  <p className="rounded-lg border border-[#e8edf3] bg-[#f6f8fb] px-3 py-2 text-[#17223a]">
+                    {selectedEmployee?.status}
+                  </p>
+                  <p className="mt-1 text-[10px] text-[#758195]">
+                    Use the dated employment status actions to change status.
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -3365,9 +4730,10 @@ export default function PayrollPage() {
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#214e58] text-white font-bold transition-colors shadow-xs"
+                    disabled={isCreatingEmployee}
+                    className="px-4 py-1.5 rounded-lg bg-[#173e48] hover:bg-[#214e58] text-white font-bold transition-colors shadow-xs disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    Save Employee
+                    {isCreatingEmployee ? 'Creating...' : 'Save Employee'}
                   </button>
                 </div>
               </form>

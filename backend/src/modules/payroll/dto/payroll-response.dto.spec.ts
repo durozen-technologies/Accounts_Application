@@ -40,6 +40,10 @@ function createPayrollItem(): PayrollItem {
     allowances: 100,
     incentives: 50,
     gross_earnings: 1350,
+    active_days: 19,
+    paid_inactive_days: 0,
+    unpaid_inactive_days: 11,
+    unpaid_salary_deduction: 495,
     other_deductions: 40,
     pf_deduction: 0,
     tds_deduction: 0,
@@ -67,6 +71,12 @@ describe('Payroll response Employee projections', () => {
     expect(response.items[0].id).toBe(item.id);
     expect(response.items[0].incentives).toBe(50);
     expect(response.items[0].other_deductions).toBe(40);
+    expect(response.items[0]).toMatchObject({
+      active_days: 19,
+      paid_inactive_days: 0,
+      unpaid_inactive_days: 11,
+      unpaid_salary_deduction: 495,
+    });
 
     // Sensitive employee information must never be exposed.
     expect(response.items[0].employee).not.toHaveProperty('pan');

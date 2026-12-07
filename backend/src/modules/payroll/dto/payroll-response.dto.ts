@@ -20,6 +20,10 @@ export type PayrollItemResponse = Pick<
   | 'allowances'
   | 'incentives'
   | 'gross_earnings'
+  | 'active_days'
+  | 'paid_inactive_days'
+  | 'unpaid_inactive_days'
+  | 'unpaid_salary_deduction'
   | 'pf_deduction'
   | 'esi_deduction'
   | 'tds_deduction'
@@ -87,6 +91,10 @@ export function toPayrollRunResponse(run: PayrollRun): PayrollRunResponse {
       allowances: item.allowances,
       incentives: item.incentives,
       gross_earnings: item.gross_earnings,
+      active_days: item.active_days,
+      paid_inactive_days: item.paid_inactive_days,
+      unpaid_inactive_days: item.unpaid_inactive_days,
+      unpaid_salary_deduction: item.unpaid_salary_deduction,
       pf_deduction: item.pf_deduction,
       esi_deduction: item.esi_deduction,
       tds_deduction: item.tds_deduction,

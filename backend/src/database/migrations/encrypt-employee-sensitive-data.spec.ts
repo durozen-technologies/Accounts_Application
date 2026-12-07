@@ -425,6 +425,28 @@ describe('migrateEmployeeSensitiveData', () => {
     expect(runner.commitTransaction).not.toHaveBeenCalled();
   });
 
+  it('allows the exact lowercase account_db target in dry-run mode', async () => {
+    const runner = createQueryRunnerMock([employee({ pan: 'test-pan-value' })], {
+      identity: {
+        database_name: 'account_db',
+        server_address: '::1',
+        server_port: 5432,
+      },
+    });
+
+    const report = await migrateEmployeeSensitiveData(
+      runner.queryRunner,
+      createEncryptionServiceMock() as unknown as EmployeeDataEncryptionService,
+      'dry-run',
+    );
+
+    expect(report.rowsWouldUpdate).toBe(1);
+    expect(report.rowsUpdated).toBe(0);
+    expect(runner.updates).toHaveLength(0);
+    expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+  });
+
   it('refuses an unverified database target before scanning employees', async () => {
     const runner = createQueryRunnerMock([employee({ pan: 'test-value' })], {
       identity: {
@@ -575,6 +597,32 @@ describe('getMigrationPort', () => {
 });
 
 describe('migration CLI preflight', () => {
+  it('accepts the exact lowercase account_db target with the existing local protections', async () => {
+    const initialize = vi
+      .spyOn(DataSource.prototype, 'initialize')
+      .mockRejectedValue(new Error('database connection blocked in test'));
+
+    try {
+      await withCliState(
+        {
+          DB_NAME: 'account_db',
+          DB_PORT: '5432',
+          DB_HOST: '::1',
+          DB_PASSWORD: 'test-password',
+        },
+        ['--dry-run'],
+        async () => {
+          await expect(runMigrationCli()).rejects.toThrow(
+            'database connection blocked in test',
+          );
+        },
+      );
+      expect(initialize).toHaveBeenCalledOnce();
+    } finally {
+      initialize.mockRestore();
+    }
+  });
+
   it.each([
     [
       'database name mismatch',

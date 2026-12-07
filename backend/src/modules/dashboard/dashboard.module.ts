@@ -12,6 +12,9 @@ import { DashboardController } from './dashboard.controller';
 import { GstModule } from '../gst/gst.module';
 import { ReceivablesModule } from '../receivables/receivables.module';
 import { PayablesModule } from '../payables/payables.module';
+import { Expense } from '../expenses/entities/expense.entity';
+import { ExpenseCategory } from '../expenses/entities/expense-category.entity';
+import { AuditLog } from '../audit/entities/audit-log.entity';
 
 @Module({
   imports: [
@@ -23,6 +26,9 @@ import { PayablesModule } from '../payables/payables.module';
       JournalEntryLine,
       ChartOfAccounts,
       FinancialYear,
+      Expense,
+      ExpenseCategory,
+      AuditLog,
     ]),
     GstModule,
     ReceivablesModule,

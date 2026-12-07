@@ -22,6 +22,12 @@ export class Employee extends BaseEntity {
   @Column({ type: 'enum', enum: EmployeeStatus })
   status: EmployeeStatus;
 
+  @Column({ type: 'boolean', default: false })
+  employment_history_complete: boolean;
+
+  @Column({ type: 'date', nullable: true })
+  termination_effective_date: Date | null;
+
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   basic_salary: number;
 
