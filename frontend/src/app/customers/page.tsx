@@ -396,7 +396,13 @@ export default function CustomersPage() {
   }, []);
 
   useEffect(() => {
-    void loadCustomers();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadCustomers();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadCustomers]);
 
   // --------------------------------------------------

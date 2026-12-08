@@ -291,7 +291,13 @@ export default function GSTPage() {
 
   useEffect(() => {
     if (activeTab === 'ITC') {
-      void loadItcReviews(startDate, endDate);
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) void loadItcReviews(startDate, endDate);
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [activeTab, loadItcReviews, startDate, endDate]);
 
