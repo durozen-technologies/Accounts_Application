@@ -49,13 +49,11 @@ export class AuthService {
 
   private getSessionMaxAgeSeconds(): number {
     const value = Number(
-      this.configService.get<string>(
-        'SESSION_MAX_AGE_SECONDS',
-      ) ?? 28800,
+      this.configService.getOrThrow<string>('SESSION_MAX_AGE_SECONDS'),
     );
 
     if (!Number.isSafeInteger(value) || value <= 0) {
-      return 28800;
+      throw new Error('SESSION_MAX_AGE_SECONDS must be a positive integer.');
     }
 
     return value;
@@ -63,13 +61,13 @@ export class AuthService {
 
   getIdleTimeoutSeconds(): number {
     const value = Number(
-      this.configService.get<string>(
+      this.configService.getOrThrow<string>(
         'SESSION_IDLE_TIMEOUT_SECONDS',
-      ) ?? 1800,
+      ),
     );
 
     if (!Number.isSafeInteger(value) || value <= 0) {
-      return 1800;
+      throw new Error('SESSION_IDLE_TIMEOUT_SECONDS must be a positive integer.');
     }
 
     return value;
@@ -105,12 +103,18 @@ export class AuthService {
   // SAFE USER INFORMATION
   // ==========================================
 
-  private getSafeUser(user: User) {
+  private getSafeUser(
+    user: User,
+    reversalPagePermissions?: Record<string, boolean> | null,
+  ) {
     return {
       id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
+      ...(reversalPagePermissions
+        ? { reversal_page_permissions: reversalPagePermissions }
+        : {}),
     };
   }
 
@@ -324,6 +328,8 @@ export class AuthService {
       session.id,
       session.expires_at,
     );
+    const reversalPagePermissions =
+      await this.usersService.getReversalPagePermissions(fullUser.id);
 
     // Notify CEO only when an Accountant logs in
     await this.notifyCeoAboutAccountantActivity(
@@ -333,7 +339,7 @@ export class AuthService {
 
     return {
       access_token: accessToken,
-      user: this.getSafeUser(fullUser),
+      user: this.getSafeUser(fullUser, reversalPagePermissions),
       session_expires_at: session.expires_at,
     };
   }
@@ -380,6 +386,8 @@ export class AuthService {
       session.id,
       session.expires_at,
     );
+    const reversalPagePermissions =
+      await this.usersService.getReversalPagePermissions(fullUser.id);
 
     await this.auditService.log({
       user_id: fullUser.id,
@@ -394,7 +402,7 @@ export class AuthService {
 
     return {
       access_token: accessToken,
-      user: this.getSafeUser(fullUser),
+      user: this.getSafeUser(fullUser, reversalPagePermissions),
       session_expires_at: session.expires_at,
     };
   }

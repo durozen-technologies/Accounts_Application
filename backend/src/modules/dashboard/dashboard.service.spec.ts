@@ -7,6 +7,9 @@ import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
+import { ExpenseType } from '../../shared/enums/expense-type.enum';
+import { Role } from '../../shared/enums/role.enum';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 import { DashboardService } from './dashboard.service';
 
@@ -117,6 +120,16 @@ describe('DashboardService.getSummary date validation', () => {
       condition: 'entry.posting_date <= :endDate',
       params: { endDate: '2026-06-30' },
     });
+    expect(
+      andWhereCalls.filter(
+        ({ condition, params }) =>
+          condition === 'entry.status = :status' &&
+          params?.status === JournalStatus.POSTED,
+      ),
+    ).toHaveLength(2);
+    expect(
+      andWhereCalls.map(({ condition }) => condition).join(' '),
+    ).not.toContain('reversal_of_id');
   });
 
   it('preserves the existing no-date behavior', async () => {
@@ -134,7 +147,16 @@ describe('DashboardService.getSummary date validation', () => {
     expect(gstService.getGstr3bReport).toHaveBeenCalledWith(
       undefined,
       undefined,
+      undefined,
     );
+  });
+
+  it('includes the GST summary for Accountant role', async () => {
+    const { service } = createHarness();
+
+    await expect(
+      service.getSummary(Role.ACCOUNTANT, '2026-06-01', '2026-06-30'),
+    ).resolves.toMatchObject({ net_gst_payable: 7 });
   });
 
   it('rejects startDate without endDate', async () => {
@@ -183,6 +205,87 @@ describe('DashboardService.getSummary date validation', () => {
     await expect(
       service.getSummary('2026-07-01', '2026-06-30'),
     ).rejects.toThrow('startDate cannot be after endDate');
+  });
+});
+
+describe('DashboardService cash and bank summary balances', () => {
+  it('uses posted ledger balances and includes configured cash equivalents in available funds', async () => {
+    const rawOneResults = [
+      { net_income: '1000' },
+      { net_expense: '350' },
+      { net: '125' },
+    ];
+    let rawOneIndex = 0;
+    const conditions: Array<{ sql: string; params?: Record<string, unknown> }> = [];
+    const qb: any = {};
+    for (const method of ['innerJoin', 'where', 'andWhere', 'select', 'addSelect', 'groupBy']) {
+      qb[method] = (sql: string, params?: Record<string, unknown>) => {
+        if (method === 'where' || method === 'andWhere') {
+          conditions.push({ sql, ...(params ? { params } : {}) });
+        }
+        return qb;
+      };
+    }
+    qb.getRawOne = async () => rawOneResults[rawOneIndex++] ?? {};
+    qb.getRawMany = async () => [
+      { account_id: 'cash-ledger', balance: '100' },
+      { account_id: 'petty-ledger', balance: '20' },
+      { account_id: 'bank-ledger', balance: '500' },
+      { account_id: 'upi-ledger', balance: '25' },
+    ];
+
+    const accounts = [
+      { ledger_account_id: 'cash-ledger', account_type: CashBankAccountType.CASH },
+      { ledger_account_id: 'petty-ledger', account_type: CashBankAccountType.PETTY_CASH },
+      { ledger_account_id: 'bank-ledger', account_type: CashBankAccountType.CURRENT_ACCOUNT },
+      { ledger_account_id: 'upi-ledger', account_type: CashBankAccountType.UPI_CLEARING },
+    ];
+    const service = new DashboardService(
+      {} as never,
+      {} as never,
+      { find: vi.fn(async () => accounts) } as never,
+      {} as never,
+      { createQueryBuilder: vi.fn(() => qb) } as never,
+      {
+        find: vi.fn(async (options: { where?: { account_type?: string } }) => {
+          if (options.where?.account_type === 'INCOME') return [{ id: 'income' }];
+          if (options.where?.account_type === 'EXPENSE') return [{ id: 'expense' }];
+          return [];
+        }),
+        findOne: vi.fn(async () => ({ id: 'salary' })),
+      } as never,
+      {
+        getGstr3bReport: vi.fn(async () => ({
+          net_tax_position: { total_net_payable: 7 },
+        })),
+      } as never,
+      { getAgeingReport: vi.fn(async () => ({ total_outstanding: 50 })) } as never,
+      { getAgeingReport: vi.fn(async () => ({ total_payable: 20 })) } as never,
+    );
+
+    const summary = await service.getSummary(
+      Role.CEO,
+      '2026-06-01',
+      '2026-06-30',
+    );
+
+    expect(summary).toMatchObject({
+      cash_balance: 120,
+      bank_balance: 500,
+      available_funds: 645,
+    });
+    expect(conditions).toContainEqual({
+      sql: 'line.account_id IN (:...accountIds)',
+      params: {
+        accountIds: ['cash-ledger', 'petty-ledger', 'bank-ledger', 'upi-ledger'],
+      },
+    });
+    expect(conditions).toContainEqual({
+      sql: 'entry.status IN (:...statuses)',
+      params: {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      },
+    });
   });
 });
 
@@ -764,24 +867,34 @@ describe('DashboardService reporting calculations', () => {
   });
 
   it('aggregates posted expenses by category', async () => {
+    const filters: Array<{ sql: string; params?: Record<string, unknown> }> = [];
     const qb: any = {
       leftJoinAndSelect: () => qb,
       where: () => qb,
-      andWhere: () => qb,
+      andWhere: (sql: string, params?: Record<string, unknown>) => {
+        filters.push({ sql, ...(params ? { params } : {}) });
+        return qb;
+      },
       getMany: async () => [
         {
           category_id: 'cat-1',
           category: { name: 'Travel' },
+          expense_type: ExpenseType.CASH_BANK,
+          taxable_amount: '100',
           total_amount: '125.50',
         },
         {
           category_id: 'cat-1',
           category: { name: 'Travel' },
-          total_amount: '74.50',
+          expense_type: ExpenseType.CREDIT,
+          taxable_amount: '100',
+          total_amount: '125.50',
         },
         {
           category_id: 'cat-2',
           category: { name: 'Utilities' },
+          expense_type: ExpenseType.CASH_BANK,
+          taxable_amount: '50',
           total_amount: '50',
         },
       ],
@@ -810,6 +923,22 @@ describe('DashboardService reporting calculations', () => {
       { category_id: 'cat-1', category_name: 'Travel', amount: 200 },
       { category_id: 'cat-2', category_name: 'Utilities', amount: 50 },
     ]);
+    expect(filters).toContainEqual({
+      sql: 'expense.expense_date >= :startDate',
+      params: { startDate: '2026-06-01' },
+    });
+    expect(filters).toContainEqual({
+      sql: 'expense.expense_date <= :endDate',
+      params: { endDate: '2026-06-30' },
+    });
+    expect(filters).toContainEqual({
+      sql: 'expense.financial_year_id = :financialYearId',
+      params: { financialYearId: 'fy-1' },
+    });
+    expect(filters).toContainEqual({
+      sql: 'expense.expense_type != :capitalPurchase',
+      params: { capitalPurchase: ExpenseType.CAPITAL_PURCHASE },
+    });
   });
 });
 
@@ -1354,6 +1483,77 @@ describe('DashboardService.getIncomeExpensesTrend', () => {
     });
   });
 
+  describe('DashboardService.getCashFlowTrend', () => {
+    it('groups posted cash, bank and cash-equivalent movement by FY month and applies date filters', async () => {
+      const conditions: Array<{ sql: string; params?: Record<string, unknown> }> = [];
+      const qb: any = {};
+      for (const method of ['innerJoin', 'where', 'andWhere', 'select', 'addSelect', 'groupBy']) {
+        qb[method] = (sql: string, params?: Record<string, unknown>) => {
+          if (method === 'where' || method === 'andWhere') {
+            conditions.push({ sql, ...(params ? { params } : {}) });
+          }
+          return qb;
+        };
+      }
+      qb.getRawMany = async () => [
+        { period: '2026-04', account_id: 'cash-ledger', inflow: '100', outflow: '40' },
+        { period: '2026-04', account_id: 'bank-ledger', inflow: '500', outflow: '250' },
+        { period: '2026-04', account_id: 'upi-ledger', inflow: '20', outflow: '10' },
+      ];
+      const accounts = [
+        { ledger_account_id: 'cash-ledger', account_type: CashBankAccountType.CASH },
+        { ledger_account_id: 'bank-ledger', account_type: CashBankAccountType.CURRENT_ACCOUNT },
+        { ledger_account_id: 'upi-ledger', account_type: CashBankAccountType.UPI_CLEARING },
+      ];
+      const service = new DashboardService(
+        {} as never,
+        {} as never,
+        { find: vi.fn(async () => accounts) } as never,
+        {} as never,
+        { createQueryBuilder: vi.fn(() => qb) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+
+      const result = await service.getCashFlowTrend(
+        '2026-04-01',
+        '2027-03-31',
+        'fy-1',
+      );
+
+      expect(result).toHaveLength(12);
+      expect(result[0]).toMatchObject({
+        month: 'Apr',
+        period: '2026-04',
+        cash_inflow: 100,
+        cash_outflow: 40,
+        bank_inflow: 500,
+        bank_outflow: 250,
+        cash_equivalent_inflow: 20,
+        cash_equivalent_outflow: 10,
+      });
+      expect(conditions).toContainEqual({
+        sql: 'entry.status = :status',
+        params: { status: JournalStatus.POSTED },
+      });
+      expect(conditions).toContainEqual({
+        sql: 'entry.financial_year_id = :financialYearId',
+        params: { financialYearId: 'fy-1' },
+      });
+      expect(conditions).toContainEqual({
+        sql: 'entry.posting_date >= :startDate',
+        params: { startDate: '2026-04-01' },
+      });
+      expect(conditions).toContainEqual({
+        sql: 'entry.posting_date <= :endDate',
+        params: { endDate: '2027-03-31' },
+      });
+      expect(conditions.map(({ sql }) => sql).join(' ')).not.toContain('reversal_of_id');
+    });
+  });
+
   it('labels a weekly bucket crossing a year boundary', async () => {
     const { service } = createTrendHarness([
       { period: '2026-12-28', income: '700', expense: '250' },
@@ -1461,6 +1661,7 @@ describe('DashboardService.getIncomeExpensesTrend', () => {
     expect(postedReversal.status).toBe(JournalStatus.POSTED);
     expect(postedReversal.reversal_of_id).toBe(reversedOriginal.id);
     expect(andWhereCalls.map((call) => call.sql).join(' ')).not.toContain('REVERSED');
+    expect(andWhereCalls.map((call) => call.sql).join(' ')).not.toContain('reversal_of_id');
     expect(result).toContainEqual({
       month: 'May',
       period: '2026-05',

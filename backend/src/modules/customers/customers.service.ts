@@ -1184,6 +1184,48 @@ export class CustomersService {
         ? new Date(Math.max(...allDates))
         : null;
 
+    const receiptStatementEntries = postedPayments.flatMap((payment) => {
+      const allocated = Number(
+        (payment.allocations || [])
+          .reduce(
+            (sum, allocation) =>
+              sum + Number(allocation.allocated_amount || 0),
+            0,
+          )
+          .toFixed(2),
+      );
+      const unallocated = Number(
+        Math.max(0, Number(payment.amount || 0) - allocated).toFixed(2),
+      );
+      const entries = [];
+
+      if (allocated > 0) {
+        entries.push({
+          date: payment.payment_date,
+          type: 'RECEIPT',
+          ref_number: payment.receipt_number,
+          description: `Payment Receipt #${payment.receipt_number} via ${payment.payment_mode}`,
+          debit: 0,
+          credit: allocated,
+          status: payment.status,
+        });
+      }
+
+      if (unallocated > 0) {
+        entries.push({
+          date: payment.payment_date,
+          type: 'CUSTOMER_ADVANCE',
+          ref_number: payment.receipt_number,
+          description: `Unallocated customer advance from Payment Receipt #${payment.receipt_number}`,
+          debit: 0,
+          credit: unallocated,
+          status: payment.status,
+        });
+      }
+
+      return entries;
+    });
+
     const statementEntries = [
       ...postedInvoices.map((invoice) => ({
         date: invoice.invoice_date,
@@ -1204,25 +1246,7 @@ export class CustomersService {
         credit: Number(creditNote.total_amount),
         status: creditNote.status,
       })),
-
-      ...postedPayments.map((payment) => ({
-        date: payment.payment_date,
-        type: 'RECEIPT',
-        ref_number: payment.receipt_number,
-        description: `Payment Receipt #${payment.receipt_number} via ${payment.payment_mode}`,
-        debit: 0,
-        credit: Number(
-          (
-            (payment.allocations || []).reduce(
-              (allocated, allocation) =>
-                allocated +
-                Number(allocation.allocated_amount || 0),
-              0,
-            )
-          ).toFixed(2),
-        ),
-        status: payment.status,
-      })),
+      ...receiptStatementEntries,
     ].sort(
       (a, b) =>
         new Date(a.date).getTime() -

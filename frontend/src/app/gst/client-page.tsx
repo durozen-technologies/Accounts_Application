@@ -131,7 +131,31 @@ interface GstSummaryReport {
   gst_ledger?: GstLedgerRow[];
 }
 
-type GstTab = 'GSTR3B' | 'GSTR1' | 'RATES' | 'SUMMARY';
+interface ItcReviewItem {
+  id: string;
+  bill_number: string;
+  vendor_bill_number?: string | null;
+  bill_date: string;
+  vendor_name: string;
+  vendor_gstin: string;
+  financial_year: string;
+  taxable_amount: number | string;
+  cgst: number | string;
+  sgst: number | string;
+  igst: number | string;
+  cess: number | string;
+  status: 'UNREVIEWED' | 'ELIGIBLE' | 'INELIGIBLE' | 'BLOCKED';
+  review_notes: string | null;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+}
+
+interface ItcReviewResponse {
+  pending_count: number;
+  items: ItcReviewItem[];
+}
+
+type GstTab = 'GSTR3B' | 'GSTR1' | 'ITC' | 'RATES' | 'SUMMARY';
 
 export default function GSTPage() {
   const selectedFinancialYear = useFinancialYearStore((s) => s.selectedFinancialYear);
@@ -153,9 +177,17 @@ export default function GSTPage() {
   const [rateHsnSac, setRateHsnSac] = useState('');
   const [rateEffectiveFrom, setRateEffectiveFrom] = useState('');
   const [rateEffectiveTo, setRateEffectiveTo] = useState('');
+  const [rateIsActive, setRateIsActive] = useState(true);
+  const [editingRateId, setEditingRateId] = useState<string | null>(null);
   const [rateSubmitting, setRateSubmitting] = useState(false);
   const [togglingRateId, setTogglingRateId] = useState<string | null>(null);
   const [rateMessage, setRateMessage] = useState('');
+  const [itcReviews, setItcReviews] = useState<ItcReviewResponse>({ pending_count: 0, items: [] });
+  const [itcLoading, setItcLoading] = useState(false);
+  const [itcError, setItcError] = useState('');
+  const [itcFilter, setItcFilter] = useState<'ALL' | 'UNREVIEWED' | 'ELIGIBLE' | 'INELIGIBLE' | 'BLOCKED'>('ALL');
+  const [itcSubmittingId, setItcSubmittingId] = useState<string | null>(null);
+  const [itcNotes, setItcNotes] = useState<Record<string, string>>({});
 
   const loadGstData = useCallback(async (fromDate: string, toDate: string) => {
     if (fromDate && toDate && fromDate > toDate) {
@@ -178,12 +210,46 @@ export default function GSTPage() {
         api.get('/gst/rates'),
         api.get('/reports/gst-summary', { params }),
       ]);
-      setGstr3b(r3b.data?.data || null);
-      setGstr1(r1.data?.data || null);
-      setRates(rRates.data?.data || []);
-      setGstSummary(rSummary.data?.data || null);
-    } catch {
-      setError('GST reports could not be loaded. Verify the accounting schema and report configuration.');
+      const report3b = r3b.data?.data;
+      const report1 = r1.data?.data;
+      const taxRates = rRates.data?.data;
+      const summary = rSummary.data?.data;
+      const report1IsValid =
+        report1 &&
+        typeof report1 === 'object' &&
+        !Array.isArray(report1) &&
+        report1.summary &&
+        typeof report1.summary === 'object' &&
+        Array.isArray(report1.b2b_invoices) &&
+        Array.isArray(report1.b2c_invoices) &&
+        Array.isArray(report1.credit_notes);
+      const report3bIsValid =
+        report3b &&
+        typeof report3b === 'object' &&
+        !Array.isArray(report3b) &&
+        report3b.output_tax &&
+        typeof report3b.output_tax === 'object' &&
+        report3b.eligible_itc &&
+        typeof report3b.eligible_itc === 'object' &&
+        report3b.net_tax_position &&
+        typeof report3b.net_tax_position === 'object';
+      if (
+        !report3bIsValid ||
+        !report1IsValid ||
+        !Array.isArray(taxRates) ||
+        !summary ||
+        typeof summary !== 'object' ||
+        Array.isArray(summary) ||
+        !Array.isArray(summary.gst_ledger)
+      ) {
+        throw new Error('GST report response has an invalid structure.');
+      }
+      setGstr3b(report3b);
+      setGstr1(report1);
+      setRates(taxRates);
+      setGstSummary(summary);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'GST reports could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -193,6 +259,42 @@ export default function GSTPage() {
     void Promise.resolve().then(() => loadGstData('', ''));
   }, [loadGstData]);
 
+  const loadItcReviews = useCallback(async (fromDate: string, toDate: string) => {
+    setItcLoading(true);
+    setItcError('');
+    const params: Record<string, string> = {};
+    if (fromDate) params.startDate = fromDate;
+    if (toDate) params.endDate = toDate;
+    if (financialYearId) params.financialYearId = financialYearId;
+    try {
+      const response = await api.get('/gst/itc-reviews', { params });
+      const data = response.data?.data as ItcReviewResponse | undefined;
+      if (
+        !data ||
+        (typeof data.pending_count !== 'number' && typeof data.pending_count !== 'string') ||
+        String(data.pending_count).trim() === '' ||
+        !Number.isFinite(Number(data.pending_count)) ||
+        !Array.isArray(data.items)
+      ) {
+        throw new Error('ITC review response has an invalid structure.');
+      }
+      setItcReviews({
+        pending_count: Number(data.pending_count),
+        items: data.items,
+      });
+    } catch (err: unknown) {
+      setItcError(getApiErrorMessage(err, 'ITC review data could not be loaded.'));
+    } finally {
+      setItcLoading(false);
+    }
+  }, [financialYearId]);
+
+  useEffect(() => {
+    if (activeTab === 'ITC') {
+      void loadItcReviews(startDate, endDate);
+    }
+  }, [activeTab, loadItcReviews, startDate, endDate]);
+
   const handleCreateTaxRate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (rateSubmitting) return;
@@ -201,22 +303,42 @@ export default function GSTPage() {
       setRateMessage('Enter tax name, valid rate (0-100), and effective-from date.');
       return;
     }
+    if (rateEffectiveTo && rateEffectiveTo < rateEffectiveFrom) {
+      setRateMessage('Effective-to date cannot be before effective-from date.');
+      return;
+    }
     setRateSubmitting(true);
     setRateMessage('');
     try {
-      await api.post('/gst/rates', {
+      const wasEditing = Boolean(editingRateId);
+      const payload = {
         tax_name: rateName.trim(),
         rate: numericRate,
         tax_type: rateType,
         hsn_sac: rateHsnSac.trim() || null,
         effective_from: rateEffectiveFrom,
         effective_to: rateEffectiveTo || null,
-      });
+        is_active: rateIsActive,
+      };
+      if (editingRateId) {
+        await api.patch(`/gst/rates/${editingRateId}`, {
+          tax_name: payload.tax_name,
+          rate: payload.rate,
+          hsn_sac: payload.hsn_sac,
+          effective_from: payload.effective_from,
+          effective_to: payload.effective_to,
+          is_active: payload.is_active,
+        });
+      } else {
+        await api.post('/gst/rates', payload);
+      }
       setRateName('');
       setRatePercent('');
       setRateHsnSac('');
       setRateEffectiveTo('');
-      setRateMessage('Tax rate created.');
+      setRateIsActive(true);
+      setEditingRateId(null);
+      setRateMessage(wasEditing ? 'Tax rate updated.' : 'Tax rate created.');
       await loadGstData(startDate, endDate);
     } catch (err: unknown) {
       setRateMessage(getApiErrorMessage(err, 'Tax rate could not be created.'));
@@ -242,6 +364,39 @@ export default function GSTPage() {
     }
   };
 
+  const handleEditTaxRate = (rate: TaxRateItem) => {
+    setEditingRateId(rate.id);
+    setRateName(rate.tax_name);
+    setRatePercent(String(rate.rate));
+    setRateType(rate.tax_type);
+    setRateHsnSac(rate.hsn_sac || '');
+    setRateEffectiveFrom(String(rate.effective_from).slice(0, 10));
+    setRateEffectiveTo(rate.effective_to ? String(rate.effective_to).slice(0, 10) : '');
+    setRateIsActive(rate.is_active !== false);
+    setRateMessage('Editing tax rate.');
+  };
+
+  const handleClassifyItc = async (
+    billId: string,
+    status: 'ELIGIBLE' | 'INELIGIBLE' | 'BLOCKED',
+  ) => {
+    if (itcSubmittingId) return;
+    setItcSubmittingId(billId);
+    setItcError('');
+    try {
+      await api.post(`/gst/vendor-bills/${billId}/itc-classification`, {
+        status,
+        notes: itcNotes[billId]?.trim() || undefined,
+      });
+      await loadItcReviews(startDate, endDate);
+      await loadGstData(startDate, endDate);
+    } catch (err: unknown) {
+      setItcError(getApiErrorMessage(err, 'ITC classification could not be saved.'));
+    } finally {
+      setItcSubmittingId(null);
+    }
+  };
+
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
       <Sidebar />
@@ -250,7 +405,7 @@ export default function GSTPage() {
         <Header
           eyebrow="STATUTORY COMPLIANCE"
           title="Indian GST & Tax Management"
-          subtitle="Generate GSTR-3B monthly liabilities, GSTR-1 outward supplies & track input tax credits"
+          subtitle="Generate GSTR-3B liabilities, GSTR-1 outward supplies, manage GST rate slabs and review Input Tax Credit"
         />
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
@@ -293,15 +448,20 @@ export default function GSTPage() {
                 Clear
               </button>
             )}
+            <div className="ml-auto text-right text-xs text-[#758195]">
+              <div className="font-bold text-[#17223a]">{selectedFinancialYear?.name || 'Active financial year'}</div>
+              <div>{startDate || 'From start'} — {endDate || 'To end'}</div>
+            </div>
           </div>
           {loading && <div className="rounded-lg border border-[#e8edf3] bg-white px-4 py-3 text-xs text-[#758195]">Loading GST reports...</div>}
           {error && <div role="alert" className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] px-4 py-3 text-xs font-semibold text-[#b64552]">{error}</div>}
           {/* Tabs */}
-          <div className="flex items-center gap-2 border-b border-[#e8edf3] pb-2">
+          <div className="flex items-center gap-2 overflow-x-auto border-b border-[#e8edf3] pb-2">
             {(
               [
                 { id: 'GSTR3B', label: 'GSTR-3B Summary (Net Tax & ITC)' },
                 { id: 'GSTR1', label: 'GSTR-1 Outward Supplies (Sales)' },
+                { id: 'ITC', label: `ITC Review (${itcReviews.pending_count} Pending)` },
                 { id: 'RATES', label: 'GST Tax Rates Master' },
                 { id: 'SUMMARY', label: 'GST Ledger Reconciliation' },
               ] as const
@@ -572,20 +732,125 @@ export default function GSTPage() {
             </div>
           )}
 
+          {/* TAB 3: ITC REVIEW */}
+          {activeTab === 'ITC' && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-[#f3e5c9] bg-[#fffaf0] p-4">
+                <h3 className="text-sm font-bold text-[#694b14]">Vendor Bill Input Tax Credit (ITC) Review</h3>
+                <p className="mt-1 text-xs text-[#758195]">
+                  Unreviewed vendor bills remain UNREVIEWED and are excluded from eligible ITC until an authorized reviewer explicitly classifies them.
+                </p>
+                <div className="mt-3 text-xs font-bold text-[#694b14]">Pending count: {itcReviews.pending_count}</div>
+              </div>
+
+              {itcLoading && <div className="rounded-lg border border-[#e8edf3] bg-white px-4 py-3 text-xs text-[#758195]">Loading ITC reviews...</div>}
+              {itcError && <div role="alert" className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] px-4 py-3 text-xs font-semibold text-[#b64552]">{itcError}</div>}
+
+              <div className="flex flex-wrap gap-2">
+                {(['ALL', 'UNREVIEWED', 'ELIGIBLE', 'INELIGIBLE', 'BLOCKED'] as const).map((filter) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => setItcFilter(filter)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                      itcFilter === filter
+                        ? 'border-[#173e48] bg-[#173e48] text-white'
+                        : 'border-[#e8edf3] bg-white text-[#758195]'
+                    }`}
+                  >
+                    {filter}
+                  </button>
+                ))}
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-[#e8edf3] bg-white">
+                <table className="w-full min-w-[1100px] text-left text-xs">
+                  <thead className="bg-[#f6f8fb] text-[#8993a5]">
+                    <tr>
+                      <th className="p-3">Bill</th>
+                      <th className="p-3">Vendor</th>
+                      <th className="p-3">Date / FY</th>
+                      <th className="p-3 text-right">Taxable</th>
+                      <th className="p-3 text-right">CGST</th>
+                      <th className="p-3 text-right">SGST</th>
+                      <th className="p-3 text-right">IGST</th>
+                      <th className="p-3 text-right">CESS</th>
+                      <th className="p-3">Status / Review</th>
+                      <th className="p-3">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e8edf3]">
+                    {itcReviews.items.filter((item) => itcFilter === 'ALL' || item.status === itcFilter).length === 0 ? (
+                      <tr><td colSpan={10} className="p-6 text-center text-[#758195]">No vendor bills match this ITC filter.</td></tr>
+                    ) : itcReviews.items
+                      .filter((item) => itcFilter === 'ALL' || item.status === itcFilter)
+                      .map((item) => (
+                        <tr key={item.id}>
+                          <td className="p-3 font-mono font-bold text-[#173e48]">{item.vendor_bill_number || item.bill_number}</td>
+                          <td className="p-3"><div className="font-semibold text-[#17223a]">{item.vendor_name}</div><div className="font-mono text-[#758195]">{item.vendor_gstin || '-'}</div></td>
+                          <td className="p-3 text-[#758195]"><div>{formatDate(item.bill_date)}</div><div>{item.financial_year}</div></td>
+                          <td className="p-3 text-right">{formatINR(item.taxable_amount)}</td>
+                          <td className="p-3 text-right">{formatINR(item.cgst)}</td>
+                          <td className="p-3 text-right">{formatINR(item.sgst)}</td>
+                          <td className="p-3 text-right">{formatINR(item.igst)}</td>
+                          <td className="p-3 text-right">{formatINR(item.cess)}</td>
+                          <td className="p-3">
+                            <div className="mb-1 font-bold text-[#17223a]">{item.status}</div>
+                            <textarea
+                              value={itcNotes[item.id] ?? item.review_notes ?? ''}
+                              onChange={(e) => setItcNotes((current) => ({ ...current, [item.id]: e.target.value }))}
+                              className="h-16 w-48 rounded-lg border border-[#e8edf3] px-2 py-1 text-xs"
+                              placeholder="Review notes"
+                            />
+                            {(item.reviewed_by || item.reviewed_at) && (
+                              <div className="mt-1 max-w-48 text-[10px] text-[#758195]">
+                                {item.reviewed_by && <div>By {item.reviewed_by}</div>}
+                                {item.reviewed_at && <div>{formatDate(item.reviewed_at)}</div>}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            {(userRole === 'CEO' || userRole === 'ACCOUNTANT') && (
+                              <div className="flex min-w-28 flex-col gap-1">
+                                {(['ELIGIBLE', 'INELIGIBLE', 'BLOCKED'] as const).map((status) => (
+                                  <button
+                                    key={status}
+                                    type="button"
+                                    disabled={itcSubmittingId === item.id}
+                                    onClick={() => void handleClassifyItc(item.id, status)}
+                                    className="rounded border border-[#e8edf3] bg-[#f6f8fb] px-2 py-1 text-[10px] font-bold text-[#173e48] disabled:opacity-50"
+                                  >
+                                    Mark {status === 'ELIGIBLE' ? 'Eligible' : status === 'INELIGIBLE' ? 'Ineligible' : 'Blocked'}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* TAB 3: TAX RATES */}
           {activeTab === 'RATES' && (
             <div className="space-y-4">
               {userRole === 'CEO' && (
                 <form onSubmit={handleCreateTaxRate} className="bg-white rounded-xl border border-[#e8edf3] p-4 grid grid-cols-1 md:grid-cols-7 gap-3 items-end text-xs">
+                  <div className="md:col-span-7 text-sm font-bold text-[#17223a]">{editingRateId ? 'Edit GST Tax Rate' : 'Add GST Tax Rate'}</div>
                   <label className="font-bold text-[#17223a] md:col-span-2">Tax Name *<input required value={rateName} onChange={(e) => setRateName(e.target.value)} placeholder="e.g. GST 18%" className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
                   <label className="font-bold text-[#17223a]">Rate (%) *<input required type="number" min="0" max="100" step="0.01" value={ratePercent} onChange={(e) => setRatePercent(e.target.value)} className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
-                  <label className="font-bold text-[#17223a]">Type<select value={rateType} onChange={(e) => setRateType(e.target.value)} className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal"><option value="CGST">CGST</option><option value="SGST">SGST</option><option value="IGST">IGST</option><option value="CESS">CESS</option><option value="EXEMPT">EXEMPT</option></select></label>
+                  <label className="font-bold text-[#17223a]">Tax Type *<select required value={rateType} onChange={(e) => setRateType(e.target.value)} className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal"><option value="CGST">CGST</option><option value="SGST">SGST</option><option value="IGST">IGST</option><option value="CESS">CESS</option></select></label>
                   <label className="font-bold text-[#17223a]">HSN/SAC<input value={rateHsnSac} onChange={(e) => setRateHsnSac(e.target.value)} placeholder="Optional" className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
                   <label className="font-bold text-[#17223a]">Effective From *<input required type="date" value={rateEffectiveFrom} onChange={(e) => setRateEffectiveFrom(e.target.value)} className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
-                  <div className="flex gap-2 items-end">
-                    <label className="flex-1 font-bold text-[#17223a]">To<input type="date" value={rateEffectiveTo} onChange={(e) => setRateEffectiveTo(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
-                    <button type="submit" disabled={rateSubmitting} className="px-3 py-2 rounded-lg bg-[#173e48] text-white font-bold disabled:opacity-50">{rateSubmitting ? 'Saving…' : 'Add'}</button>
-                  </div>
+                  <label className="font-bold text-[#17223a]">Effective To<input type="date" value={rateEffectiveTo} onChange={(e) => setRateEffectiveTo(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded-lg border border-[#e8edf3] font-normal" /></label>
+                  <label className="flex items-center gap-2 font-bold text-[#17223a] md:col-span-2">
+                    <input type="checkbox" checked={rateIsActive} onChange={(e) => setRateIsActive(e.target.checked)} />
+                    Active for effective-date lookups
+                  </label>
+                  <button type="submit" disabled={rateSubmitting} className="rounded-lg bg-[#173e48] px-3 py-2 text-white font-bold disabled:opacity-50">{rateSubmitting ? 'Saving…' : editingRateId ? 'Save Changes' : 'Add Tax Rate'}</button>
                 </form>
               )}
               {rateMessage && <p role="status" className="text-xs font-semibold text-[#173e48]">{rateMessage}</p>}
@@ -625,14 +890,18 @@ export default function GSTPage() {
                           </td>
                           {userRole === 'CEO' && (
                             <td className="p-3.5 text-center">
-                              <button
-                                type="button"
-                                disabled={togglingRateId === r.id}
-                                onClick={() => void handleToggleRateStatus(r)}
-                                className="px-2.5 py-1 rounded border border-[#e8edf3] bg-[#f6f8fb] text-[#173e48] font-semibold disabled:opacity-50"
-                              >
-                                {togglingRateId === r.id ? 'Updating…' : active ? 'Deactivate' : 'Activate'}
-                              </button>
+                              <div className="flex justify-center gap-1">
+                                <button type="button" onClick={() => setRateMessage(`Tax rate ${r.tax_name}: ${r.rate}% ${r.tax_type}, ${r.hsn_sac || 'all HSN/SAC'}, effective ${formatDate(r.effective_from)}${r.effective_to ? ` to ${formatDate(r.effective_to)}` : ' onwards'}, ${active ? 'Active' : 'Inactive'}.`)} className="px-2 py-1 rounded border border-[#e8edf3] bg-white text-[#173e48] font-semibold">View</button>
+                                <button type="button" onClick={() => handleEditTaxRate(r)} className="px-2 py-1 rounded border border-[#e8edf3] bg-[#f6f8fb] text-[#173e48] font-semibold">Edit</button>
+                                <button
+                                  type="button"
+                                  disabled={togglingRateId === r.id}
+                                  onClick={() => void handleToggleRateStatus(r)}
+                                  className="px-2 py-1 rounded border border-[#e8edf3] bg-[#f6f8fb] text-[#d75a67] font-semibold disabled:opacity-50"
+                                >
+                                  {togglingRateId === r.id ? 'Updating…' : active ? 'Deactivate' : 'Activate'}
+                                </button>
+                              </div>
                             </td>
                           )}
                         </tr>

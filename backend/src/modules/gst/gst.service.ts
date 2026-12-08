@@ -365,6 +365,85 @@ async updateTaxRate(
   return saved;
 }
 
+async getItcReviews(
+  startDate?: string,
+  endDate?: string,
+  financialYearId?: string,
+) {
+  const resolvedRange = await this.resolveReportDateRange(
+    startDate,
+    endDate,
+    financialYearId,
+  );
+
+  const query = this.billRepository
+    .createQueryBuilder('bill')
+    .leftJoinAndSelect('bill.vendor', 'vendor')
+    .leftJoinAndSelect('bill.financial_year', 'financialYear')
+    .leftJoinAndSelect('bill.items', 'items')
+    .where('bill.status != :draft', { draft: BillStatus.DRAFT })
+    .andWhere('bill.status != :cancelled', { cancelled: BillStatus.CANCELLED });
+
+  if (resolvedRange.startDate) {
+    query.andWhere('bill.bill_date >= :startDate', {
+      startDate: resolvedRange.startDate,
+    });
+  }
+  if (resolvedRange.endDate) {
+    query.andWhere('bill.bill_date <= :endDate', {
+      endDate: resolvedRange.endDate,
+    });
+  }
+
+  const bills = await query.orderBy('bill.bill_date', 'DESC').getMany();
+  const billIds = bills.map((bill) => bill.id);
+  const classifications = billIds.length
+    ? await this.itcRepository.find({
+        where: { vendor_bill_id: In(billIds) },
+        relations: ['reviewed_by'],
+      })
+    : [];
+  const classificationByBill = new Map(
+    classifications.map((classification) => [
+      classification.vendor_bill_id,
+      classification,
+    ]),
+  );
+
+  const items = bills.map((bill) => {
+    const classification = classificationByBill.get(bill.id);
+    const status = classification?.status || ItcStatus.UNREVIEWED;
+    return {
+      id: bill.id,
+      bill_number: bill.bill_number,
+      vendor_bill_number: bill.vendor_bill_number,
+      bill_date: bill.bill_date,
+      vendor_name: bill.vendor?.name || '',
+      vendor_gstin: bill.vendor?.gstin || '',
+      financial_year:
+        bill.financial_year?.name ||
+        (financialYearId ? String(financialYearId) : ''),
+      taxable_amount: Number(bill.taxable_amount) || 0,
+      cgst: Number(bill.cgst_amount) || 0,
+      sgst: Number(bill.sgst_amount) || 0,
+      igst: Number(bill.igst_amount) || 0,
+      cess: Number(bill.cess_amount) || 0,
+      status,
+      review_notes: classification?.notes || null,
+      reviewed_at: classification?.reviewed_at || null,
+      reviewed_by:
+        classification?.reviewed_by?.name ||
+        classification?.reviewed_by?.email ||
+        null,
+    };
+  });
+
+  return {
+    pending_count: items.filter((item) => item.status === ItcStatus.UNREVIEWED).length,
+    items,
+  };
+}
+
   private async resolveReportDateRange(
     startDate?: string,
     endDate?: string,

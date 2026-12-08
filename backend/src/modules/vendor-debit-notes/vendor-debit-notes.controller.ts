@@ -1,4 +1,3 @@
-
 import {
   Controller,
   Get,
@@ -11,6 +10,7 @@ import {
 
 import { VendorDebitNotesService } from './vendor-debit-notes.service';
 import { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
+import type { AuditActorContext } from '../audit/audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -26,9 +26,9 @@ export class VendorDebitNotesController {
   @Post()
   async create(
     @Body() dto: CreateVendorDebitNoteDto,
-    @CurrentUser() user: any,
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    const data = await this.vendorDebitNotesService.create(dto, user.id);
+    const data = await this.vendorDebitNotesService.create(dto, user.id, user);
 
     return {
       success: true,
@@ -60,9 +60,9 @@ export class VendorDebitNotesController {
   @Post(':id/post')
   async post(
     @Param('id') id: string,
-    @CurrentUser() user: any,
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    const data = await this.vendorDebitNotesService.post(id, user.id);
+    const data = await this.vendorDebitNotesService.post(id, user.id, user);
 
     return {
       success: true,

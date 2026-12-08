@@ -25,6 +25,7 @@ import { ReceivablesService } from '../receivables/receivables.service';
 import { PayablesService } from '../payables/payables.service';
 import { Expense } from '../expenses/entities/expense.entity';
 import { ExpenseStatus } from '../../shared/enums/expense-status.enum';
+import { ExpenseType } from '../../shared/enums/expense-type.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 
@@ -225,25 +226,31 @@ export class DashboardService {
         where: { is_active: true } as never,
       });
 
+    const ledgerBalances = await this.getCashBankBalances(bankAccounts);
     let cashBalance = 0;
     let bankBalance = 0;
+    let cashEquivalentBalance = 0;
 
     for (const account of bankAccounts) {
-      const balance =
-        Number(account.current_balance) || 0;
+      const balance = ledgerBalances.get(account.ledger_account_id) || 0;
 
       if (
         account.account_type === CashBankAccountType.CASH ||
         account.account_type === CashBankAccountType.PETTY_CASH
       ) {
         cashBalance += balance;
-      } else {
+      } else if (
+        account.account_type === CashBankAccountType.CURRENT_ACCOUNT ||
+        account.account_type === CashBankAccountType.SAVINGS_ACCOUNT
+      ) {
         bankBalance += balance;
+      } else {
+        cashEquivalentBalance += balance;
       }
     }
 
     const availableFunds =
-      cashBalance + bankBalance;
+      cashBalance + bankBalance + cashEquivalentBalance;
 
     // 4. Revenue and Expense Accounts
 
@@ -279,8 +286,8 @@ export class DashboardService {
         .where('line.account_id IN (:...incomeIds)', {
           incomeIds,
         })
-        .andWhere('entry.status IN (:...statuses)', {
-          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
         });
 
       this.applyJournalFilters(
@@ -310,8 +317,8 @@ export class DashboardService {
         .where('line.account_id IN (:...expenseIds)', {
           expenseIds,
         })
-        .andWhere('entry.status IN (:...statuses)', {
-          statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
         });
 
       this.applyJournalFilters(
@@ -344,6 +351,7 @@ export class DashboardService {
         await this.gstService.getGstr3bReport(
           effectiveStartDate,
           effectiveEndDate,
+          financialYearId,
         );
 
       netGstPayable =
@@ -384,8 +392,6 @@ export class DashboardService {
           { closingKey: `FY_CLOSE_${financialYearId}` },
         );
       }
-
-      query.andWhere('entry.reversal_of_id IS NULL');
 
       // Salary payable is a balance, so the selected
       // period's start date is not used here.
@@ -454,8 +460,6 @@ export class DashboardService {
         { closingKey: `FY_CLOSE_${financialYearId}` },
       );
     }
-
-    query.andWhere('entry.reversal_of_id IS NULL');
 
     if (startDate) {
       query.andWhere(
@@ -1247,6 +1251,154 @@ export class DashboardService {
     });
   }
 
+  private async getCashBankBalances(
+    accounts: CashBankAccount[],
+  ): Promise<Map<string, number>> {
+    const accountIds = accounts
+      .map((account) => account.ledger_account_id)
+      .filter((id): id is string => Boolean(id));
+    if (accountIds.length === 0) return new Map();
+
+    const rows = await this.lineRepository
+      .createQueryBuilder('line')
+      .innerJoin('line.journal_entry', 'entry')
+      .where('line.account_id IN (:...accountIds)', { accountIds })
+      .andWhere('entry.status IN (:...statuses)', {
+        statuses: [JournalStatus.POSTED, JournalStatus.REVERSED],
+      })
+      .select('line.account_id', 'account_id')
+      .addSelect('SUM(line.debit - line.credit)', 'balance')
+      .groupBy('line.account_id')
+      .getRawMany<{ account_id: string; balance: string | number }>();
+
+    return new Map<string, number>(
+      rows.map((row) => [row.account_id, Number(row.balance) || 0]),
+    );
+  }
+
+  async getCashFlowTrend(
+    startDate?: string,
+    endDate?: string,
+    financialYearId?: string,
+  ) {
+    const validated = this.validateTrendDateRange(startDate, endDate);
+    const granularity = this.getTrendGranularity(
+      validated.startDate,
+      validated.endDate,
+      validated.isFinancialYear,
+    );
+    const accounts = await this.bankAccountRepository.find({
+      where: { is_active: true } as never,
+    });
+    const accountTypes = new Map<string, CashBankAccountType>(
+      accounts.map((account) => [account.ledger_account_id, account.account_type]),
+    );
+    const accountIds = Array.from(accountTypes.keys()).filter(Boolean);
+    const totalsByPeriod = new Map<string, {
+      cash_inflow: number;
+      cash_outflow: number;
+      bank_inflow: number;
+      bank_outflow: number;
+      cash_equivalent_inflow: number;
+      cash_equivalent_outflow: number;
+    }>();
+    const periodExpression = granularity === 'day'
+      ? "TO_CHAR(entry.posting_date, 'YYYY-MM-DD')"
+      : granularity === 'week'
+        ? "TO_CHAR(DATE_TRUNC('week', entry.posting_date), 'YYYY-MM-DD')"
+        : "TO_CHAR(entry.posting_date, 'YYYY-MM')";
+
+    if (accountIds.length > 0) {
+      const query = this.lineRepository
+        .createQueryBuilder('line')
+        .innerJoin('line.journal_entry', 'entry')
+        .where('line.account_id IN (:...accountIds)', { accountIds })
+        .andWhere('entry.status = :status', {
+          status: JournalStatus.POSTED,
+        })
+        .select(periodExpression, 'period')
+        .addSelect('line.account_id', 'account_id')
+        .addSelect('SUM(line.debit)', 'inflow')
+        .addSelect('SUM(line.credit)', 'outflow')
+        .groupBy(`${periodExpression}, line.account_id`);
+
+      this.applyJournalFilters(
+        query,
+        validated.startDate,
+        validated.endDate,
+        financialYearId,
+      );
+
+      const rows = await query.getRawMany<{
+        period: string;
+        account_id: string;
+        inflow: string | number | null;
+        outflow: string | number | null;
+      }>();
+
+      for (const row of rows) {
+        const totals = totalsByPeriod.get(row.period) ?? {
+          cash_inflow: 0,
+          cash_outflow: 0,
+          bank_inflow: 0,
+          bank_outflow: 0,
+          cash_equivalent_inflow: 0,
+          cash_equivalent_outflow: 0,
+        };
+        const type = accountTypes.get(row.account_id);
+        const amountIn = Number(row.inflow) || 0;
+        const amountOut = Number(row.outflow) || 0;
+
+        if (
+          type === CashBankAccountType.CASH ||
+          type === CashBankAccountType.PETTY_CASH
+        ) {
+          totals.cash_inflow += amountIn;
+          totals.cash_outflow += amountOut;
+        } else if (
+          type === CashBankAccountType.CURRENT_ACCOUNT ||
+          type === CashBankAccountType.SAVINGS_ACCOUNT
+        ) {
+          totals.bank_inflow += amountIn;
+          totals.bank_outflow += amountOut;
+        } else {
+          totals.cash_equivalent_inflow += amountIn;
+          totals.cash_equivalent_outflow += amountOut;
+        }
+        totalsByPeriod.set(row.period, totals);
+      }
+    }
+
+    const periods = this.getTrendPeriods(
+      validated.startDate,
+      validated.endDate,
+      granularity,
+      validated.isFinancialYear,
+    );
+
+    return periods.map(({ key, period, label, month }) => {
+      const totals = totalsByPeriod.get(key) ?? {
+        cash_inflow: 0,
+        cash_outflow: 0,
+        bank_inflow: 0,
+        bank_outflow: 0,
+        cash_equivalent_inflow: 0,
+        cash_equivalent_outflow: 0,
+      };
+      return {
+        month,
+        period,
+        label,
+        cash_inflow: Number(totals.cash_inflow.toFixed(2)),
+        cash_outflow: Number(totals.cash_outflow.toFixed(2)),
+        bank_inflow: Number(totals.bank_inflow.toFixed(2)),
+        bank_outflow: Number(totals.bank_outflow.toFixed(2)),
+        cash_equivalent_inflow: Number(totals.cash_equivalent_inflow.toFixed(2)),
+        cash_equivalent_outflow: Number(totals.cash_equivalent_outflow.toFixed(2)),
+      };
+    });
+  }
+
   async getExpenseCategoryDistribution(
     startDate?: string,
     endDate?: string,
@@ -1265,6 +1417,9 @@ export class DashboardService {
       .leftJoinAndSelect('expense.category', 'category')
       .where('expense.status = :status', {
         status: ExpenseStatus.POSTED,
+      })
+      .andWhere('expense.expense_type != :capitalPurchase', {
+        capitalPurchase: ExpenseType.CAPITAL_PURCHASE,
       });
 
     if (startDate) {
@@ -1292,7 +1447,7 @@ export class DashboardService {
         category_name: categoryName,
         amount: 0,
       };
-      existing.amount += Number(expense.total_amount) || 0;
+      existing.amount += Number(expense.taxable_amount) || 0;
       totals.set(key, existing);
     }
 

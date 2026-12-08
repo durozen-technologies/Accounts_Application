@@ -1,8 +1,8 @@
 import { ConfigService } from '@nestjs/config';
-import * as dotenv from 'dotenv';
-import { resolve } from 'path';
+import { getRequiredEnv } from '../../config/root-env';
 import { DataSource, QueryRunner } from 'typeorm';
 import { EmployeeDataEncryptionService } from '../../modules/employees/employee-data-encryption.service';
+import { loadRootEnv } from '../../config/root-env';
 
 const EMPLOYEE_SENSITIVE_FIELDS = [
   'pan',
@@ -117,7 +117,9 @@ function preserveCleanupFailure(
 }
 
 export function getMigrationPort(configuredPort?: string): number {
-  if (configuredPort === undefined) return TARGET_POSTGRES_PORT;
+  if (configuredPort === undefined) {
+    return TARGET_POSTGRES_PORT;
+  }
   const port = Number(configuredPort);
   if (!Number.isInteger(port) || port !== TARGET_POSTGRES_PORT) {
     throw new EmployeeSensitiveDataMigrationError(
@@ -478,29 +480,30 @@ function getMigrationOptions(args: string[]): MigrationOptions {
 }
 
 export async function runMigrationCli(): Promise<void> {
-  dotenv.config({ path: resolve(process.cwd(), '.env') });
+  loadRootEnv();
   const options = getMigrationOptions(process.argv.slice(2));
-  const database = process.env.DB_NAME;
+  const database = getRequiredEnv('DB_NAME');
   if (!database || !TARGET_DATABASES.has(database)) {
     throw new Error(
       'The explicitly configured database does not match the migration target',
     );
   }
-  const port = getMigrationPort(process.env.DB_PORT);
-  const host = options.hostOverride ?? process.env.DB_HOST ?? 'localhost';
+  const port = getMigrationPort(getRequiredEnv('DB_PORT'));
+  const host = options.hostOverride ?? getRequiredEnv('DB_HOST');
   if (!isLoopbackHost(host)) {
     throw new Error('Migration requires a loopback database host');
   }
   const password = process.env.DB_PASSWORD;
   if (!password) {
-    throw new Error('DB_PASSWORD is required for the migration');
+    throw new Error('DB_PASSWORD is required for the migration.');
   }
+  const username = getRequiredEnv('DB_USER');
 
   const dataSource = new DataSource({
     type: 'postgres',
     host,
     port,
-    username: process.env.DB_USER || 'postgres',
+    username,
     password,
     database,
     entities: [],

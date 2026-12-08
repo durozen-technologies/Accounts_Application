@@ -93,10 +93,12 @@ const entityCodeFields: Record<string, string[]> = {
   RECEIPT: ['receipt_number', 'receipt_no'],
   CUSTOMER_RECEIPT: ['receipt_number', 'receipt_no'],
   VENDOR_PAYMENT: ['payment_number', 'payment_no'],
+  VENDOR_DEBIT_NOTE: ['note_number'],
   EXPENSE: ['expense_number', 'expense_code'],
   EXPENSE_PAYMENT: ['payment_number', 'payment_no'],
   PAYROLL: ['payroll_number', 'payroll_code'],
   PAYROLL_RUN: ['payroll_number', 'run_number'],
+  EMPLOYEE_PAYROLL: ['payroll_reference_number', 'payroll_run_id'],
   PAYROLL_ITEM: ['item_code'],
   MONTHLY_PAYROLL: ['payroll_number', 'run_number'],
   SALARY_PAYMENT: ['payment_number', 'payment_no'],
@@ -118,10 +120,13 @@ const entityCodeLabels: Record<string, string> = {
   receipt_no: 'Receipt Number',
   payment_number: 'Payment Number',
   payment_no: 'Payment Number',
+  note_number: 'Debit Note Number',
   expense_number: 'Expense Number',
   expense_code: 'Expense Code',
   payroll_number: 'Payroll Number',
   payroll_code: 'Payroll Code',
+  payroll_reference_number: 'Payroll Reference',
+  payroll_run_id: 'Payroll Run ID',
   run_number: 'Run Number',
   item_code: 'Item Code',
   journal_number: 'Journal Number',
@@ -152,8 +157,17 @@ function formatAuditLabel(key: string): string {
     ifsc: 'IFSC Code',
     bank_verification_status: 'Bank Verification Status',
     opening_balance: 'Opening Balance',
+    note_number: 'Debit Note Number',
     created_at: 'Created At',
     updated_at: 'Updated At',
+    payroll_period: 'Payroll Period',
+    payroll_reference_number: 'Payroll Reference Number',
+    payroll_run_id: 'Payroll Run ID',
+    payment_amount: 'Payment Amount',
+    reversal_reason: 'Reversal Reason',
+    user_name: 'User Name',
+    user_role: 'User Role',
+    operation_result: 'Operation Result',
     tax_name: 'Tax Name',
 tax_type: 'Tax Type',
 rate: 'Tax Rate',
@@ -288,6 +302,7 @@ const moduleEntityTypes: Record<AuditModule, string[]> = {
     'VENDOR_PAYMENT',
     'VENDOR_PAYMENT_ALLOCATION',
     'PAYABLE',
+    'VENDOR_DEBIT_NOTE',
   ],
   expenses: [
     'EXPENSE',
@@ -301,6 +316,7 @@ const moduleEntityTypes: Record<AuditModule, string[]> = {
     'EMPLOYEE',
   ],
   payroll: [
+    'EMPLOYEE_PAYROLL',
     'PAYROLL',
     'PAYROLL_ITEM',
     'MONTHLY_PAYROLL',
@@ -411,6 +427,13 @@ const actionGroups = [
     ],
   },
   {
+    label: 'Vendor Debit Notes',
+    actions: [
+      'CREATE_VENDOR_DEBIT_NOTE',
+      'POST_VENDOR_DEBIT_NOTE',
+    ],
+  },
+  {
     label: 'Expense Management',
     actions: [
       'CREATE_EXPENSE',
@@ -465,12 +488,26 @@ const actionGroups = [
   {
     label: 'Monthly Payroll',
     actions: [
+      'CREATE_PAYROLL',
+      'SAVE_PAYROLL_DRAFT',
       'CREATE_PAYROLL_RUN',
       'CALCULATE_PAYROLL',
       'RECALCULATE_PAYROLL',
       'PAYROLL_APPROVED',
       'POST_PAYROLL',
+      'REVERSE_EMPLOYEE_PAYROLL',
+      'RECORD_PAYROLL_PAYMENT',
+      'RECORD_PARTIAL_PAYROLL_PAYMENT',
+      'MARK_PAYROLL_AS_PAID',
       'RECORD_SALARY_PAYMENT',
+      'CREATE_SALARY_ADVANCE',
+      'APPROVE_SALARY_ADVANCE',
+      'REJECT_SALARY_ADVANCE',
+      'ACTIVATE_SALARY_ADVANCE',
+      'CANCEL_SALARY_ADVANCE',
+      'COMPLETE_SALARY_ADVANCE',
+      'ENABLE_EMPLOYEE_PAYROLL_REVERSAL_PERMISSION',
+      'DISABLE_EMPLOYEE_PAYROLL_REVERSAL_PERMISSION',
     ],
   },
   {
@@ -511,6 +548,8 @@ const moduleActions: Record<AuditModule, string[]> = {
     'CREATE_VENDOR_PAYMENT',
     'APPLY_VENDOR_ADVANCE',
     'REVERSE_VENDOR_PAYMENT',
+    'CREATE_VENDOR_DEBIT_NOTE',
+    'POST_VENDOR_DEBIT_NOTE',
   ],
   expenses: [
     'CREATE_EXPENSE',
@@ -544,12 +583,26 @@ const moduleActions: Record<AuditModule, string[]> = {
     'UPDATE_EMPLOYEE_SENSITIVE_INFO',
   ],
   payroll: [
+    'CREATE_PAYROLL',
+    'SAVE_PAYROLL_DRAFT',
     'CREATE_PAYROLL_RUN',
     'CALCULATE_PAYROLL',
     'RECALCULATE_PAYROLL',
     'PAYROLL_APPROVED',
     'POST_PAYROLL',
+    'REVERSE_EMPLOYEE_PAYROLL',
+    'RECORD_PAYROLL_PAYMENT',
+    'RECORD_PARTIAL_PAYROLL_PAYMENT',
+    'MARK_PAYROLL_AS_PAID',
     'RECORD_SALARY_PAYMENT',
+    'CREATE_SALARY_ADVANCE',
+    'APPROVE_SALARY_ADVANCE',
+    'REJECT_SALARY_ADVANCE',
+    'ACTIVATE_SALARY_ADVANCE',
+    'CANCEL_SALARY_ADVANCE',
+    'COMPLETE_SALARY_ADVANCE',
+    'ENABLE_EMPLOYEE_PAYROLL_REVERSAL_PERMISSION',
+    'DISABLE_EMPLOYEE_PAYROLL_REVERSAL_PERMISSION',
   ],
   reports: [
     'GENERATE_REPORT',
@@ -595,10 +648,12 @@ const entityTypes = [
   'SALES_INVOICE',
   'VENDOR_PAYMENT',
   'VENDOR_PAYMENT_ALLOCATION',
+  'VENDOR_DEBIT_NOTE',
   'PAYABLE',
   'EXPENSE',
   'EXPENSE_PAYMENT',
   'EMPLOYEE',
+  'EMPLOYEE_PAYROLL',
   'PAYROLL',
   'PAYROLL_RUN',
   'PAYROLL_ITEM',
@@ -687,7 +742,7 @@ function getApiUsers(payload: unknown): UserApiRecord[] {
     return payload.users as UserApiRecord[];
   }
 
-  return [];
+  throw new Error('Users response has an invalid structure.');
 }
 
 function formatAuditDate(value: string): string {
@@ -832,6 +887,7 @@ function AuditPageContent({
   const [entityType, setEntityType] = useState('');
   const [userId, setUserId] = useState('');
   const [users, setUsers] = useState<UserOption[]>([]);
+  const [usersError, setUsersError] = useState('');
 
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -866,6 +922,7 @@ function AuditPageContent({
         return;
       }
 
+      setUsersError('');
       try {
         const response = await api.get('/users');
 
@@ -907,7 +964,7 @@ function AuditPageContent({
             'Failed to load users for audit filter:',
             err,
           );
-          setUsers([]);
+          setUsersError('User filter options could not be loaded.');
         }
       }
     };
@@ -985,31 +1042,30 @@ function AuditPageContent({
           | AuditResponse
           | undefined;
 
-        if (!result) {
-          setRecords([]);
-          setAvailableActions([]);
-          setPagination((previous) => ({
-            ...previous,
-            page,
-            total: 0,
-            totalPages: 0,
-          }));
-          return;
+        if (
+          !result ||
+          !Array.isArray(result.data) ||
+          (result.actions !== undefined && !Array.isArray(result.actions)) ||
+          !result.pagination ||
+          ![
+            result.pagination.total,
+            result.pagination.page,
+            result.pagination.limit,
+            result.pagination.totalPages,
+          ].every((value) => Number.isFinite(Number(value)))
+        ) {
+          throw new Error('Audit log response has an invalid structure.');
         }
 
-        setRecords(
-          Array.isArray(result.data) ? result.data : [],
-        );
+        setRecords(result.data);
 
         setAvailableActions(
-          Array.isArray(result.actions)
-            ? [...new Set(result.actions.filter(Boolean))].sort()
-            : [],
+          [...new Set((result.actions ?? []).filter(Boolean))].sort(),
         );
 
         setPagination((previous) => ({
           ...previous,
-          ...(result.pagination || {}),
+          ...result.pagination,
           page,
         }));
       } catch (err) {
@@ -1404,6 +1460,11 @@ function AuditPageContent({
                     </option>
                   ))}
                 </select>
+                {usersError && (
+                  <p role="alert" className="mt-1 text-[10px] text-red-600">
+                    {usersError}
+                  </p>
+                )}
               </div>
 
               {/* USER */}
@@ -1586,6 +1647,12 @@ function AuditPageContent({
                             <p className="mt-0.5 text-[10px] text-[#8993a5]">
                               {failedLoginEmail || record.user?.email || 'No user account'}
                             </p>
+
+                            {(record.user?.role || getNewValue(record, 'user_role')) && (
+                              <p className="mt-0.5 text-[9px] font-semibold uppercase text-[#758195]">
+                                {record.user?.role || getNewValue(record, 'user_role')}
+                              </p>
+                            )}
 
                             {failedLoginReason && (
                               <p className="mt-1 text-[9px] font-semibold text-red-600">
@@ -1813,20 +1880,50 @@ function AuditPageContent({
                   })()}
                 </div>
 
-                {/* <div className="rounded-lg bg-[#f8fafc] p-3">
+                <div className="rounded-lg bg-[#f8fafc] p-3">
                   <p className="text-[9px] font-bold uppercase text-[#8993a5]">
                     User
                   </p>
 
                   <p className="mt-1 text-xs font-bold text-[#17223a]">
-                    {selectedRecord.user?.name || 'Unknown User'}
+                    {getNewValue(selectedRecord, 'user_name') ||
+                      selectedRecord.user?.name ||
+                      'Unknown User'}
                   </p>
 
                   <p className="text-[10px] text-[#758195]">
+                    {getNewValue(selectedRecord, 'user_role') ||
+                      selectedRecord.user?.role ||
+                      'Role unavailable'}
+                  </p>
+                  <p className="text-[10px] text-[#758195]">
                     {selectedRecord.user?.email || '—'}
                   </p>
-                </div> */}
+                </div>
               </div>
+
+              {selectedRecord.entity_type === 'EMPLOYEE_PAYROLL' && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="rounded-lg border border-[#edf0f4] p-3">
+                    <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                      Payroll Period
+                    </p>
+                    <p className="mt-1 text-xs font-semibold text-[#17223a]">
+                      {getNewValue(selectedRecord, 'payroll_period') || '—'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-[#edf0f4] p-3">
+                    <p className="text-[9px] font-bold uppercase text-[#8993a5]">
+                      Payroll Reference Number
+                    </p>
+                    <p className="mt-1 break-all text-xs font-semibold text-[#17223a]">
+                      {getNewValue(selectedRecord, 'payroll_reference_number') ||
+                        selectedRecord.entity_id ||
+                        '—'}
+                    </p>
+                  </div>
+                </div>
+              )}
 
               {/* DATE & TIME, RECORD ID AND ENTITY ID - SAME ROW */}
 

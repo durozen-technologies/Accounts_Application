@@ -1,11 +1,11 @@
 const path = require('node:path');
 const { loadEnvFile } = require('node:process');
 
-loadEnvFile(path.join(__dirname, '.env'));
+loadEnvFile(path.join(__dirname, '..', '.env'));
 
 const backendUrl = process.env.BACKEND_URL;
 if (!backendUrl) {
-  throw new Error('BACKEND_URL must be configured in backend/.env.');
+  throw new Error('BACKEND_URL must be configured in the repository root .env.');
 }
 
 const BASE_URL = new URL('/api/v1', backendUrl).toString().replace(/\/$/, '');

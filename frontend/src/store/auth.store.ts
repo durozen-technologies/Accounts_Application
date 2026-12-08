@@ -8,6 +8,18 @@ export interface User {
   name: string;
   email: string;
   role: 'CEO' | 'ACCOUNTANT';
+  reversal_page_permissions?: Partial<
+    Record<
+      | 'JOURNAL_ENTRIES'
+      | 'INVOICES'
+      | 'EXPENSES'
+      | 'RECEIVABLES'
+      | 'PAYABLES'
+      | 'VENDOR_BILLS'
+      | 'EMPLOYEE_PAYROLL',
+      boolean
+    >
+  > | null;
 }
 
 interface AuthState {

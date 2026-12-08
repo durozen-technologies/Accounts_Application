@@ -13,8 +13,8 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "seed": "ts-node src/database/seeds/seed.ts",
-    "admin:reset-password": "ts-node -r dotenv/config src/scripts/admin-reset-password.ts",
-    "admin:set-user-password": "ts-node -r dotenv/config src/scripts/admin-set-user-password.ts",
+    "admin:reset-password": "ts-node src/scripts/admin-reset-password.ts",
+    "admin:set-user-password": "ts-node src/scripts/admin-set-user-password.ts",
     "migration:generate": "typeorm-ts-node-commonjs migration:generate",
     "migration:create": "typeorm migration:create",
     "migration:run": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
@@ -23,7 +23,7 @@
     "migration:show:test": "typeorm-ts-node-commonjs migration:show -d src/database/data-source.ts",
     "migration:run:test": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
     "migration:revert:test": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
-    "migration:run:deployment": "ts-node -r dotenv/config src/scripts/run-deployment-migrations.ts",
+    "migration:run:deployment": "ts-node src/scripts/run-deployment-migrations.ts",
     "test:e2e": "set \"APP_TEST_MODE=e2e\" && set \"DB_NAME=S_Account_db_employee_test\" && vitest run --config vitest.config.e2e.ts"
   },
   "dependencies": {
@@ -57,6 +57,7 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.5",
     "@nestjs/schematics": "^11.0.2",
+    "@nestjs/testing": "^11.2.12",
     "@types/bcrypt": "^5.0.2",
     "@types/cookie-parser": "^1.4.8",
     "@types/express": "^5.0.0",
@@ -64,9 +65,11 @@
     "@types/passport-jwt": "^4.0.1",
     "@types/passport-local": "^1.0.38",
     "@types/pdfkit": "^0.17.7",
+    "@types/supertest": "^7.2.1",
     "@types/uuid": "^10.0.0",
     "prettier": "^3.5.2",
     "source-map-support": "^0.5.21",
+    "supertest": "^7.3.2",
     "ts-node": "^10.9.2",
     "typescript": "^5.7.3",
     "vitest": "5.1.2"

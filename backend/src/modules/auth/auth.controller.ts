@@ -35,6 +35,7 @@ type AuthenticatedSessionUser = {
   email: string;
   role: string;
   sid: string;
+  reversal_page_permissions?: Record<string, boolean> | null;
 };
 
 @Controller('auth')
@@ -49,16 +50,14 @@ export class AuthController {
   // Maximum session lifetime in seconds
   private getSessionExpirySeconds(): number {
     const configuredExpiry = Number(
-      this.configService.get<string>(
-        'SESSION_MAX_AGE_SECONDS',
-      ) ?? 28800,
+      this.configService.getOrThrow<string>('SESSION_MAX_AGE_SECONDS'),
     );
 
     if (
       !Number.isSafeInteger(configuredExpiry) ||
       configuredExpiry <= 0
     ) {
-      return 28800;
+      throw new Error('SESSION_MAX_AGE_SECONDS must be a positive integer.');
     }
 
     return configuredExpiry;
@@ -208,6 +207,7 @@ export class AuthController {
         name: user.name,
         email: user.email,
         role: user.role,
+        reversal_page_permissions: user.reversal_page_permissions,
       },
     };
   }

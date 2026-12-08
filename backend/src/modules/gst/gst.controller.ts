@@ -132,6 +132,16 @@ export class GstController {
     return this.gstService.getGstSummary(startDate, endDate, financialYearId);
   }
 
+  @Get('gst/itc-reviews')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  getItcReviews(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.gstService.getItcReviews(startDate, endDate, financialYearId);
+  }
+
   @Post('gst/vendor-bills/:id/itc-classification')
   @Roles(Role.CEO, Role.ACCOUNTANT)
   classifyVendorBill(

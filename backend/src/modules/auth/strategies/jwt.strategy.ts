@@ -128,25 +128,28 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       },
     );
 
+    const reversalPagePermissions =
+      await this.usersService.getReversalPagePermissions(user.id);
+
     return {
       id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
       sid: session.id,
-      reversal_page_permissions: user.reversal_page_permissions,
+      reversal_page_permissions: reversalPagePermissions,
     };
   }
 
   private getIdleTimeoutSeconds(): number {
     const value = Number(
-      this.configService.get<string>(
+      this.configService.getOrThrow<string>(
         'SESSION_IDLE_TIMEOUT_SECONDS',
-      ) ?? 1800,
+      ),
     );
 
     if (!Number.isSafeInteger(value) || value <= 0) {
-      return 1800;
+      throw new Error('SESSION_IDLE_TIMEOUT_SECONDS must be a positive integer.');
     }
 
     return value;

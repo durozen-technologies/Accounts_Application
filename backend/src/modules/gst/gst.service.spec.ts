@@ -104,6 +104,53 @@ describe('GstService ITC classification reporting', () => {
   });
 });
 
+describe('GstService ITC review list', () => {
+  it('returns real vendor bills with classification status and pending count', async () => {
+    const query = {
+      leftJoinAndSelect: () => query,
+      where: () => query,
+      andWhere: () => query,
+      orderBy: () => query,
+      getMany: async () => [{
+        id: 'bill-1',
+        bill_number: 'VB-001',
+        vendor_bill_number: 'SUP-001',
+        bill_date: '2026-06-10',
+        taxable_amount: 1000,
+        cgst_amount: 90,
+        sgst_amount: 90,
+        igst_amount: 0,
+        cess_amount: 0,
+        vendor: { name: 'Test Vendor', gstin: '29ABCDE1234F1Z5' },
+        financial_year: { name: 'FY 2026-27' },
+      }],
+    };
+    const itcRepository = {
+      find: vi.fn().mockResolvedValue([{
+        vendor_bill_id: 'bill-1',
+        status: ItcStatus.UNREVIEWED,
+        notes: null,
+        reviewed_at: null,
+        reviewed_by: null,
+      }]),
+    };
+    const service = new GstService(
+      {} as any,
+      {} as any,
+      { createQueryBuilder: () => query } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      itcRepository as any,
+    );
+
+    const result = await service.getItcReviews('2026-06-01', '2026-06-30');
+    expect(result.pending_count).toBe(1);
+    expect(result.items[0].vendor_name).toBe('Test Vendor');
+    expect(result.items[0].status).toBe(ItcStatus.UNREVIEWED);
+  });
+});
+
 describe('GstService effective tax rate selection', () => {
   const sampleRates = [
     { id: 'r1', tax_name: 'GST 5%', tax_type: TaxType.IGST, rate: 5, hsn_sac: null, effective_from: '2026-04-01', effective_to: '2026-09-30', is_active: true },

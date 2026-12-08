@@ -148,14 +148,10 @@ export default function VendorsPage() {
   const [statusFilter, setStatusFilter] = useState('ALL');
 
   // Vendor summary
-  const [summary, setSummary] = useState<VendorSummary>({
-    total_vendors: 0,
-    active_vendors: 0,
-    inactive_vendors: 0,
-    total_outstanding: 0,
-  });
+  const [summary, setSummary] = useState<VendorSummary | null>(null);
 
   const [summaryLoading, setSummaryLoading] = useState(true);
+  const [summaryError, setSummaryError] = useState('');
 
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
@@ -177,9 +173,11 @@ export default function VendorsPage() {
   const loadVendors = useCallback(async () => {
     try {
       const res = await api.get('/vendors');
-      const data = res.data?.data?.data ?? res.data?.data ?? [];
-
-      setVendors(Array.isArray(data) ? data : []);
+      const data = res.data?.data?.data ?? res.data?.data;
+      if (!Array.isArray(data)) {
+        throw new Error('Vendors response has an invalid structure.');
+      }
+      setVendors(data);
       setListError('');
     } catch (err: unknown) {
       setListError(
@@ -192,20 +190,32 @@ export default function VendorsPage() {
 
   // Load vendor summary from backend
   const loadSummary = useCallback(async () => {
+    setSummaryLoading(true);
+    setSummaryError('');
     try {
-      setSummaryLoading(true);
-
       const res = await api.get('/vendors/summary');
-      const data = res.data?.data?.data ?? res.data?.data ?? {};
-
+      const data = res.data?.data?.data ?? res.data?.data;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !['total_vendors', 'active_vendors', 'inactive_vendors', 'total_outstanding'].every(
+          (field) =>
+            (typeof data[field] === 'number' || typeof data[field] === 'string') &&
+            String(data[field]).trim() !== '' &&
+            Number.isFinite(Number(data[field])),
+        )
+      ) {
+        throw new Error('Vendor summary response has an invalid structure.');
+      }
       setSummary({
-        total_vendors: Number(data.total_vendors || 0),
-        active_vendors: Number(data.active_vendors || 0),
-        inactive_vendors: Number(data.inactive_vendors || 0),
-        total_outstanding: Number(data.total_outstanding || 0),
+        total_vendors: Number(data.total_vendors),
+        active_vendors: Number(data.active_vendors),
+        inactive_vendors: Number(data.inactive_vendors),
+        total_outstanding: Number(data.total_outstanding),
       });
     } catch (err) {
-      console.error('Unable to load vendor summary:', err);
+      setSummary(null);
+      setSummaryError(getErrorMessage(err, 'Unable to load vendor summary.'));
     } finally {
       setSummaryLoading(false);
     }
@@ -440,8 +450,16 @@ export default function VendorsPage() {
     try {
       const res = await api.get(`/vendors/${vendor.id}/ledger`);
       const data = res.data?.data?.data ?? res.data?.data;
-
-      setLedger(data || {});
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !Array.isArray(data.entries) ||
+        !data.summary ||
+        typeof data.summary !== 'object'
+      ) {
+        throw new Error('Vendor ledger response has an invalid structure.');
+      }
+      setLedger(data);
     } catch (err: unknown) {
       setLedgerError(
         getErrorMessage(err, 'Unable to load vendor ledger.'),
@@ -615,7 +633,7 @@ export default function VendorsPage() {
                     Total Vendors
                   </p>
                   <p className="text-2xl font-bold text-[#17223a] mt-2">
-                    {summaryLoading ? '...' : summary.total_vendors}
+                    {summaryLoading ? '...' : summary?.total_vendors ?? '—'}
                   </p>
                 </div>
                 <div className="h-11 w-11 rounded-xl bg-blue-50 flex items-center justify-center">
@@ -631,7 +649,7 @@ export default function VendorsPage() {
                     Active Vendors
                   </p>
                   <p className="text-2xl font-bold text-[#1b9e76] mt-2">
-                    {summaryLoading ? '...' : summary.active_vendors}
+                    {summaryLoading ? '...' : summary?.active_vendors ?? '—'}
                   </p>
                 </div>
                 <div className="h-11 w-11 rounded-xl bg-green-50 flex items-center justify-center">
@@ -647,7 +665,7 @@ export default function VendorsPage() {
                     Inactive Vendors
                   </p>
                   <p className="text-2xl font-bold text-red-600 mt-2">
-                    {summaryLoading ? '...' : summary.inactive_vendors}
+                    {summaryLoading ? '...' : summary?.inactive_vendors ?? '—'}
                   </p>
                 </div>
                 <div className="h-11 w-11 rounded-xl bg-red-50 flex items-center justify-center">
@@ -665,7 +683,9 @@ export default function VendorsPage() {
                   <p className="text-xl font-bold text-[#d97706] mt-2">
                     {summaryLoading
                       ? '...'
-                      : formatMoney(summary.total_outstanding)}
+                      : summary
+                        ? formatMoney(summary.total_outstanding)
+                        : '—'}
                   </p>
                 </div>
                 <div className="h-11 w-11 rounded-xl bg-amber-50 flex items-center justify-center">
@@ -674,6 +694,20 @@ export default function VendorsPage() {
               </div>
             </div>
           </div>
+
+          {summaryError && (
+            <div className="flex flex-col gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 sm:flex-row sm:items-center sm:justify-between">
+              <p role="alert">{summaryError}</p>
+              <button
+                type="button"
+                onClick={() => void loadSummary()}
+                disabled={summaryLoading}
+                className="font-bold underline disabled:opacity-60"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {listError && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-red-50 border border-red-200 rounded-lg p-4 text-sm text-red-700">

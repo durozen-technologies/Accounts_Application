@@ -4,6 +4,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import cookieParser = require('cookie-parser');
 import { AppModule } from './app.module';
+import { getRequiredEnv } from './config/root-env';
 import { HttpExceptionFilter } from './shared/filters/http-exception.filter';
 import { ResponseInterceptor } from './shared/interceptors/response.interceptor';
 
@@ -84,14 +85,10 @@ async function bootstrap() {
 
   SwaggerModule.setup('docs', app, swaggerDocument);
 
-  const configuredPort =
-    process.env.PORT ||
-    backendAddress.port ||
-    (backendAddress.protocol === 'https:' ? '443' : '80');
-  const port = Number(configuredPort);
+  const port = Number(getRequiredEnv('PORT'));
 
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('The backend URL or PORT must specify a valid port.');
+    throw new Error('PORT must be a valid port number.');
   }
 
   await app.listen(port);

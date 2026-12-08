@@ -1,8 +1,8 @@
 import 'reflect-metadata';
 import { DataSource } from 'typeorm';
-import * as dotenv from 'dotenv';
+import { loadRootEnv } from '../config/root-env';
 
-dotenv.config();
+loadRootEnv();
 
 const database = process.env.DEPLOYMENT_DB_NAME;
 if (database !== 'S_Account_db') {

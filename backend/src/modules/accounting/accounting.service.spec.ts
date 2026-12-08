@@ -538,6 +538,46 @@ describe('AccountingService journal reversal', () => {
     expect(savedEntries).toHaveLength(2);
   });
 
+  it('requires payroll journals to use the payroll reversal workflow', async () => {
+    const original = originalJournal({ source_type: JournalSourceType.PAYROLL });
+    const { manager } = reversalManager(original, fy);
+    const service = new AccountingService(
+      {} as any,
+      {} as any,
+      {} as any,
+      { transaction: vi.fn(async (callback: any) => callback(manager)) } as any,
+    );
+
+    await expect(
+      service.reverseJournalEntry('original-id', 'user-1', 'Correction', '2026-03-31'),
+    ).rejects.toThrow(
+      'Payroll journals must be reversed through the Payroll reversal workflow',
+    );
+    expect(original.status).toBe(JournalStatus.POSTED);
+  });
+
+  it('allows the payroll workflow to reverse its posting journal', async () => {
+    const original = originalJournal({ source_type: JournalSourceType.PAYROLL });
+    const { manager, reversalLines, savedEntries } = reversalManager(original, fy);
+    const service = new AccountingService({} as any, {} as any, {} as any);
+
+    const reversal = await service.reverseJournalEntry(
+      'original-id',
+      'user-1',
+      'Payroll correction',
+      '2026-03-31',
+      manager,
+      undefined,
+      true,
+    );
+
+    expect(reversal.status).toBe(JournalStatus.POSTED);
+    expect(reversal.reversal_of_id).toBe(original.id);
+    expect(original.status).toBe(JournalStatus.REVERSED);
+    expect(reversalLines).toHaveLength(2);
+    expect(savedEntries).toHaveLength(2);
+  });
+
   it('rejects a second reversal attempt', async () => {
     const original = originalJournal({ status: JournalStatus.REVERSED, reversed_by_id: 'existing-reversal' });
     const { manager } = reversalManager(original, fy);

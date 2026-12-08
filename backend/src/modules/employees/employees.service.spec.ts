@@ -1503,16 +1503,63 @@ describe('EmployeesService employment history', () => {
     const employee = activeEmployee({
       employment_history_complete: false,
     });
-    const { service } = createUpdateHarness(employee);
+    const { service, auditService, manager } = createUpdateHarness(employee);
 
     const history = await service.resolveEmploymentHistory(
       employee.id,
       { inactive_periods: [] },
       'actor-user-id',
+      { name: 'Accountant', role: 'ACCOUNTANT' },
     );
 
     expect(history.employment_history_complete).toBe(true);
     expect(history.inactive_periods).toEqual([]);
     expect(employee.employment_history_complete).toBe(true);
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'RESOLVE_EMPLOYEE_EMPLOYMENT_HISTORY',
+        entity_type: 'EMPLOYEE',
+        old_values: expect.objectContaining({
+          employment_history_complete: false,
+          inactive_periods: [],
+        }),
+        new_values: expect.objectContaining({
+          employment_history_complete: true,
+          inactive_periods: [],
+          user_name: 'Accountant',
+          user_role: 'ACCOUNTANT',
+          operation_result: 'SUCCESS',
+        }),
+      }),
+      manager,
+    );
+  });
+
+  it('audits employment-day source history without logging its reason', async () => {
+    const employee = activeEmployee({
+      employment_history_complete: false,
+    });
+    const { service, auditService } = createUpdateHarness(employee);
+
+    await service.resolveEmploymentHistory(
+      employee.id,
+      {
+        inactive_periods: [
+          {
+            inactive_from_date: '2026-02-01',
+            inactive_to_date: '2026-02-05',
+            reactivation_date: '2026-02-06',
+            inactive_type: InactivePeriodType.PAID,
+            reason: 'Private leave detail',
+          },
+        ],
+      },
+      'actor-user-id',
+    );
+
+    const auditPayload = JSON.stringify(auditService.log.mock.calls[0]?.[0]);
+    expect(auditPayload).toContain('2026-02-01');
+    expect(auditPayload).toContain(InactivePeriodType.PAID);
+    expect(auditPayload).not.toContain('Private leave detail');
   });
 });

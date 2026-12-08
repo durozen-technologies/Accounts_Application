@@ -51,6 +51,19 @@ export class DashboardController {
     );
   }
 
+  @Get('cash-flow')
+  getCashFlow(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+  ) {
+    return this.dashboardService.getCashFlowTrend(
+      startDate,
+      endDate,
+      financialYearId,
+    );
+  }
+
   @Get('receivables-ageing')
   getReceivablesAgeing(
     @Query('financialYearId') financialYearId?: string,

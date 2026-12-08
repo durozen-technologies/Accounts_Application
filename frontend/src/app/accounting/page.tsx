@@ -105,12 +105,8 @@ export default function AccountingPage() {
 
   const [activeTab, setActiveTab] = useState<AccountingTab>('TRIAL_BALANCE');
 
-  const [trialBalance, setTrialBalance] = useState<TrialBalanceData>({
-    accounts: [],
-    is_balanced: true,
-    total_debit: 0,
-    total_credit: 0,
-  });
+  const [trialBalance, setTrialBalance] = useState<TrialBalanceData | null>(null);
+  const [trialBalanceError, setTrialBalanceError] = useState('');
 
   const [accounts, setAccounts] = useState<ChartAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState('');
@@ -160,6 +156,8 @@ export default function AccountingPage() {
     async (asOfDate = trialBalanceDate) => {
       if (!financialYearId) return;
 
+      setTrialBalance(null);
+      setTrialBalanceError('');
       try {
         const res = await api.get('/reports/trial-balance', {
           params: {
@@ -168,17 +166,20 @@ export default function AccountingPage() {
           },
         });
 
-        setTrialBalance(
-          res.data?.data || {
-            accounts: [],
-            is_balanced: true,
-            total_debit: 0,
-            total_credit: 0,
-          },
-        );
+        const data = res.data?.data as TrialBalanceData | undefined;
+        if (
+          !data ||
+          !Array.isArray(data.accounts) ||
+          typeof data.is_balanced !== 'boolean' ||
+          !Number.isFinite(Number(data.total_debit)) ||
+          !Number.isFinite(Number(data.total_credit))
+        ) {
+          throw new Error('Trial balance response has an invalid structure.');
+        }
+        setTrialBalance(data);
       } catch (err) {
         console.error('Failed to load trial balance:', err);
-        setPageError('Unable to load the trial balance.');
+        setTrialBalanceError('Unable to load the trial balance.');
       }
     },
     [financialYearId, trialBalanceDate],
@@ -187,7 +188,10 @@ export default function AccountingPage() {
   const loadAccounts = useCallback(async () => {
     try {
       const res = await api.get('/accounts');
-      const data = res.data?.data || [];
+    const data = res.data?.data;
+    if (!Array.isArray(data)) {
+      throw new Error('Chart of accounts response has an invalid structure.');
+    }
       setAccounts(data);
 
       if (data.length > 0) {
@@ -219,7 +223,16 @@ export default function AccountingPage() {
           },
         });
 
-        setLedgerData(res.data?.data || null);
+        const data = res.data?.data;
+        if (
+          !data ||
+          typeof data !== 'object' ||
+          !Array.isArray(data.transactions) ||
+          !Number.isFinite(Number(data.closing_balance))
+        ) {
+          throw new Error('General ledger response has an invalid structure.');
+        }
+        setLedgerData(data);
       } catch (err) {
         console.error('Failed to load ledger:', err);
         setPageError('Unable to load the general ledger.');
@@ -242,9 +255,18 @@ export default function AccountingPage() {
       });
 
       const responseData = res.data?.data;
-      const journalItems: JournalRecord[] = Array.isArray(responseData)
-        ? responseData
-        : responseData?.items || [];
+      let journalItems: JournalRecord[];
+      if (Array.isArray(responseData)) {
+        journalItems = responseData;
+      } else if (
+        responseData &&
+        typeof responseData === 'object' &&
+        Array.isArray(responseData.items)
+      ) {
+        journalItems = responseData.items;
+      } else {
+        throw new Error('Journal register response has an invalid structure.');
+      }
       const totalCount = Array.isArray(responseData)
         ? responseData.length
         : Number(responseData?.total ?? journalItems.length);
@@ -255,8 +277,6 @@ export default function AccountingPage() {
     } catch (err) {
       console.error('Failed to load journals:', err);
       setPageError('Unable to load the journal register.');
-      setJournals([]);
-      setJournalTotal(0);
     }
   }, [financialYearId, journalPageSize]);
 
@@ -659,6 +679,7 @@ export default function AccountingPage() {
               ================================== */}
 
               {activeTab === 'TRIAL_BALANCE' && (
+                trialBalance ? (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-xl border border-[#e8edf3] shadow-[0_1px_2px_rgba(220,225,232,0.35)]">
                     <div>
@@ -764,6 +785,20 @@ export default function AccountingPage() {
                     </table>
                   </div>
                 </div>
+                ) : (
+                  <div className="rounded-xl border border-[#e8edf3] bg-white p-8 text-center">
+                    <p role="alert" className="mb-3 text-sm text-[#b64552]">
+                      {trialBalanceError || 'Trial balance data is unavailable.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void loadTrialBalance()}
+                      className="rounded-lg bg-[#173e48] px-4 py-2 text-xs font-bold text-white"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )
               )}
 
               {/* ==================================

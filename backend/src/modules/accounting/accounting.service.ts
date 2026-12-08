@@ -799,6 +799,7 @@ export class AccountingService {
     postingDateOrManager?: Date | string | EntityManager,
     transactionManager?: EntityManager,
     ipAddress?: string,
+    allowPayrollSource = false,
   ): Promise<JournalEntry> {
     if (!reason?.trim()) {
       throw new BadRequestException('Reversal reason is required');
@@ -831,6 +832,15 @@ export class AccountingService {
 
       if (!entry) {
         throw new NotFoundException('Journal entry not found');
+      }
+
+      if (
+        entry.source_type === JournalSourceType.PAYROLL &&
+        !allowPayrollSource
+      ) {
+        throw new BadRequestException(
+          'Payroll journals must be reversed through the Payroll reversal workflow',
+        );
       }
 
       if (entry.status !== JournalStatus.POSTED) {

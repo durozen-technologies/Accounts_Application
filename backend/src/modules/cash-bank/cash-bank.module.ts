@@ -11,10 +11,21 @@ import { BankStatementLine } from './entities/bank-statement-line.entity';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import { BankReconciliationController } from './bank-reconciliation.controller';
 import { AuditModule } from '../audit/audit.module';
+import { PayrollRun } from '../payroll/entities/payroll-run.entity';
+import { PayrollItem } from '../payroll/entities/payroll-item.entity';
+import { SalaryPayment } from '../payroll/entities/salary-payment.entity';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([CashBankAccount, AccountTransaction, BankStatement, BankStatementLine]),
+    TypeOrmModule.forFeature([
+      CashBankAccount,
+      AccountTransaction,
+      BankStatement,
+      BankStatementLine,
+      PayrollRun,
+      PayrollItem,
+      SalaryPayment,
+    ]),
     AccountingModule,
     CompanyModule,
     AuditModule,

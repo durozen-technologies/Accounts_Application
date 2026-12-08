@@ -108,7 +108,7 @@ const extractArray = <T,>(response: unknown): T[] => {
     }
   }
 
-  return [];
+  throw new Error('List response has an invalid structure.');
 };
 
 const extractAgeing = (response: unknown): AgeingSummary => {
@@ -119,15 +119,33 @@ const extractAgeing = (response: unknown): AgeingSummary => {
       const obj = data as Record<string, unknown>;
 
       if ('total_outstanding' in obj) {
+        const amountFields = [
+          'total_outstanding',
+          'current',
+          'days_1_30',
+          'days_31_60',
+          'days_61_90',
+          'above_90',
+        ] as const;
+        if (
+          !amountFields.every(
+            (field) =>
+              (typeof obj[field] === 'number' || typeof obj[field] === 'string') &&
+              String(obj[field]).trim() !== '' &&
+              Number.isFinite(Number(obj[field])),
+          )
+        ) {
+          throw new Error('Payables ageing response has an invalid structure.');
+        }
         return {
-          total_outstanding: Number(obj.total_outstanding || 0),
-          current: Number(obj.current || 0),
-          days_1_30: Number(obj.days_1_30 || 0),
-          days_31_60: Number(obj.days_31_60 || 0),
-          days_61_90: Number(obj.days_61_90 || 0),
-          above_90: Number(obj.above_90 || 0),
-          vendors_count: Number(obj.vendors_count || 0),
-          bills_count: Number(obj.bills_count || 0),
+          total_outstanding: Number(obj.total_outstanding),
+          current: Number(obj.current),
+          days_1_30: Number(obj.days_1_30),
+          days_31_60: Number(obj.days_31_60),
+          days_61_90: Number(obj.days_61_90),
+          above_90: Number(obj.above_90),
+          vendors_count: Number(obj.vendors_count),
+          bills_count: Number(obj.bills_count),
         };
       }
 
@@ -137,7 +155,7 @@ const extractAgeing = (response: unknown): AgeingSummary => {
     }
   }
 
-  return emptyAgeing;
+  throw new Error('Payables ageing response has an invalid structure.');
 };
 
 const extractAdvanceSummary = (
@@ -150,12 +168,21 @@ const extractAdvanceSummary = (
       const obj = data as Record<string, unknown>;
 
       if ('total_vendor_advances' in obj) {
+        if (
+          !Array.isArray(obj.vendors) ||
+          ![obj.total_vendor_advances, obj.vendors_count].every(
+            (value) =>
+              (typeof value === 'number' || typeof value === 'string') &&
+              String(value).trim() !== '' &&
+              Number.isFinite(Number(value)),
+          )
+        ) {
+          throw new Error('Vendor advances response has an invalid structure.');
+        }
         return {
-          total_vendor_advances: Number(obj.total_vendor_advances || 0),
-          vendors_count: Number(obj.vendors_count || 0),
-          vendors: Array.isArray(obj.vendors)
-            ? (obj.vendors as VendorAdvance[])
-            : [],
+          total_vendor_advances: Number(obj.total_vendor_advances),
+          vendors_count: Number(obj.vendors_count),
+          vendors: obj.vendors as VendorAdvance[],
         };
       }
 
@@ -165,7 +192,7 @@ const extractAdvanceSummary = (
     }
   }
 
-  return emptyAdvanceSummary;
+  throw new Error('Vendor advances response has an invalid structure.');
 };
 
 const getErrorMessage = (err: unknown): string => {
@@ -203,6 +230,7 @@ export default function PayablesPage() {
     useState<VendorAdvanceSummary>(emptyAdvanceSummary);
 
   const [loading, setLoading] = useState(true);
+  const [dataLoadError, setDataLoadError] = useState('');
   const [showModal, setShowModal] = useState(false);
 
   // Active payments pagination
@@ -234,6 +262,8 @@ export default function PayablesPage() {
   const [reverseError, setReverseError] = useState('');
 
   const loadData = async () => {
+    setLoading(true);
+    setDataLoadError('');
     try {
       const [
         payRes,
@@ -258,12 +288,13 @@ export default function PayablesPage() {
       const vendorList = extractArray<Vendor>(vendRes.data);
       const bankList = extractArray<BankAccount>(bankRes.data);
 
+      const vendorAdvanceSummary = extractAdvanceSummary(advanceRes.data);
       setPayments(paymentList);
       setBills(billList);
       setVendors(vendorList);
       setBankAccounts(bankList);
       setAgeing(extractAgeing(ageingRes.data));
-      setAdvanceSummary(extractAdvanceSummary(advanceRes.data));
+      setAdvanceSummary(vendorAdvanceSummary);
 
       // Reset both pagination sections after refreshing data
       setActiveCurrentPage(1);
@@ -277,10 +308,10 @@ export default function PayablesPage() {
         setVendorId((prev) => prev || vendorList[0].id);
       }
 
-      setError('');
+      setDataLoadError('');
     } catch (err: unknown) {
       console.error('Payables load error:', err);
-      setError(getErrorMessage(err));
+      setDataLoadError(getErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -293,6 +324,38 @@ export default function PayablesPage() {
 
     return () => window.clearTimeout(timer);
   }, []);
+
+  if (dataLoadError || loading) {
+    return (
+      <div className="flex min-h-screen bg-[#f6f8fb]">
+        <Sidebar />
+        <main className="flex-1">
+          <Header
+            eyebrow="ACCOUNTS PAYABLE MANAGEMENT"
+            title="Payables & Vendor Payments"
+            subtitle="Manage vendor bills, payments, advances and ageing."
+          />
+          <div className="mx-auto mt-8 max-w-3xl rounded-xl border border-[#e8edf3] bg-white p-8 text-center">
+            {dataLoadError ? (
+              <>
+                <p role="alert" className="mb-4 text-sm text-[#b64552]">{dataLoadError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadData()}
+                  disabled={loading}
+                  className="rounded-lg bg-[#173e48] px-4 py-2 text-xs font-bold text-white disabled:opacity-60"
+                >
+                  Retry
+                </button>
+              </>
+            ) : (
+              <p className="text-sm text-[#758195]">Loading payables data...</p>
+            )}
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   const activePayments = payments.filter((p) => p.status !== 'REVERSED');
   const reversedPayments = payments.filter((p) => p.status === 'REVERSED');

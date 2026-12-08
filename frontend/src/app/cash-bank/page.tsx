@@ -46,6 +46,18 @@ interface LedgerAccountOption {
   is_active?: boolean;
 }
 
+interface SalaryPaymentRefundOption {
+  salary_payment_id: string;
+  payroll_month: number;
+  payroll_year: number;
+  employee_code: string;
+  employee_name: string;
+  payment_date: string;
+  payment_amount: number | string;
+  refunded_amount: number | string;
+  remaining_refund_amount: number | string;
+}
+
 interface StatementPreviewRow {
   date: string;
   description: string;
@@ -114,6 +126,9 @@ export default function CashBankPage() {
   const [ledgerAccounts, setLedgerAccounts] = useState<LedgerAccountOption[]>([]);
   const [entryType, setEntryType] = useState('RECEIPT');
   const [entryContraAccountId, setEntryContraAccountId] = useState('');
+  const [salaryPaymentRefunds, setSalaryPaymentRefunds] = useState<SalaryPaymentRefundOption[]>([]);
+  const [salaryPaymentRefundsLoading, setSalaryPaymentRefundsLoading] = useState(false);
+  const [salaryPaymentId, setSalaryPaymentId] = useState('');
   const [entryAmount, setEntryAmount] = useState('');
   const [entryDate, setEntryDate] = useState('');
   const [entryDescription, setEntryDescription] = useState('');
@@ -133,8 +148,8 @@ export default function CashBankPage() {
   // Transfer form
   const [fromAccountId, setFromAccountId] = useState('');
   const [toAccountId, setToAccountId] = useState('');
-  const [amount, setAmount] = useState('20000');
-  const [description, setDescription] = useState('Transfer for office liquidity');
+  const [amount, setAmount] = useState('');
+  const [description, setDescription] = useState('');
   const [transferIdempotencyKey, setTransferIdempotencyKey] = useState('');
   const [transferPayloadFingerprint, setTransferPayloadFingerprint] = useState('');
   const [transferSubmitting, setTransferSubmitting] = useState(false);
@@ -145,8 +160,8 @@ export default function CashBankPage() {
   const [txPage, setTxPage] = useState(1);
   const [statementFile, setStatementFile] = useState<File | null>(null);
   const [statementFileKey, setStatementFileKey] = useState(0);
-  const [statementOpening, setStatementOpening] = useState('0');
-  const [statementClosing, setStatementClosing] = useState('0');
+  const [statementOpening, setStatementOpening] = useState('');
+  const [statementClosing, setStatementClosing] = useState('');
   const [statementPreview, setStatementPreview] = useState<StatementPreviewRow[]>([]);
   const [statementCsv, setStatementCsv] = useState('');
   const [statementHeaders, setStatementHeaders] = useState<string[]>([]);
@@ -176,7 +191,10 @@ export default function CashBankPage() {
     setLoading(true);
     try {
       const res = await api.get('/cash-bank/accounts');
-      const data: CashBankAccountItem[] = res.data?.data || [];
+      const data: unknown = res.data?.data;
+      if (!Array.isArray(data)) {
+        throw new Error('Cash and bank accounts response has an invalid structure.');
+      }
       setAccounts(data);
       if (data.length > 0) {
         const current = data.find((account) => account.id === selectedAccount?.id) || data[0];
@@ -185,9 +203,13 @@ export default function CashBankPage() {
         setToAccountId((value) => value && activeAccounts.some((account) => account.id === value) ? value : (activeAccounts.find((account) => account.id !== activeAccounts[0]?.id)?.id || ''));
         setSelectedAccount(current);
         loadTransactions(current.id);
+      } else {
+        setSelectedAccount(null);
+        setBookData(null);
+        setTransactions([]);
       }
-    } catch {
-      setError('Cash and bank accounts could not be loaded.');
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Cash and bank accounts could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -196,10 +218,13 @@ export default function CashBankPage() {
   const loadLedgerAccounts = async () => {
     try {
       const response = await api.get('/accounts');
-      const items: LedgerAccountOption[] = response.data?.data || [];
+      const items: unknown = response.data?.data;
+      if (!Array.isArray(items)) {
+        throw new Error('Ledger accounts response has an invalid structure.');
+      }
       setLedgerAccounts(items.filter((account) => account.is_active));
-    } catch {
-      setEntryMessage('Ledger accounts could not be loaded.');
+    } catch (err) {
+      setEntryMessage(getApiErrorMessage(err, 'Ledger accounts could not be loaded.'));
     }
   };
 
@@ -219,9 +244,18 @@ export default function CashBankPage() {
         },
       });
       if (requestId !== transactionRequestId.current) return;
-      const book = res.data?.data || null;
+      const book = res.data?.data;
+      if (
+        !book ||
+        typeof book !== 'object' ||
+        !Array.isArray(book.transactions) ||
+        !Number.isFinite(Number(book.opening_balance)) ||
+        !Number.isFinite(Number(book.closing_balance))
+      ) {
+        throw new Error('Cash/bank book response has an invalid structure.');
+      }
       setBookData(book);
-      setTransactions(book?.transactions || []);
+      setTransactions(book.transactions);
       const resolvedAccountType = book?.account?.account_type || selectedAccount?.account_type;
       if (resolvedAccountType && ['CASH', 'PETTY_CASH'].includes(resolvedAccountType)) {
         setStatements([]);
@@ -230,7 +264,10 @@ export default function CashBankPage() {
         try {
           const statementRes = await api.get(`/cash-bank/statements/account/${accId}`);
           if (requestId !== transactionRequestId.current) return;
-          setStatements(statementRes.data?.data || []);
+          if (!Array.isArray(statementRes.data?.data)) {
+            throw new Error('Bank statements response has an invalid structure.');
+          }
+          setStatements(statementRes.data.data);
           setStatementsLoadError('');
         } catch (stmtErr: unknown) {
           if (requestId !== transactionRequestId.current) return;
@@ -238,9 +275,9 @@ export default function CashBankPage() {
           setStatementsLoadError(getApiErrorMessage(stmtErr, 'Bank statements could not be loaded.'));
         }
       }
-    } catch {
+    } catch (err) {
       if (requestId !== transactionRequestId.current) return;
-      setError('The cash/bank book could not be loaded.');
+      setError(getApiErrorMessage(err, 'The cash/bank book could not be loaded.'));
     }
   };
 
@@ -300,7 +337,12 @@ export default function CashBankPage() {
     }
     const opening = Number(statementOpening);
     const closing = Number(statementClosing);
-    if (!Number.isFinite(opening) || !Number.isFinite(closing)) {
+    if (
+      !statementOpening.trim() ||
+      !statementClosing.trim() ||
+      !Number.isFinite(opening) ||
+      !Number.isFinite(closing)
+    ) {
       setStatementMessage('Opening and closing balances must be valid numbers.');
       return;
     }
@@ -311,8 +353,16 @@ export default function CashBankPage() {
         csv,
         ...(statementHeaders.length > 0 ? { mapping: statementMapping } : {}),
       });
-      const previewResult = response.data?.data || {};
-      const preview: StatementPreviewRow[] = previewResult.rows || [];
+      const previewResult = response.data?.data;
+      if (
+        !previewResult ||
+        typeof previewResult !== 'object' ||
+        !Array.isArray(previewResult.rows) ||
+        !Array.isArray(previewResult.headers)
+      ) {
+        throw new Error('Statement preview response has an invalid structure.');
+      }
+      const preview: StatementPreviewRow[] = previewResult.rows;
       if (!preview.length) throw new Error('CSV must contain at least one transaction.');
       const expectedClosingCents =
         Math.round(opening * 100) +
@@ -327,7 +377,7 @@ export default function CashBankPage() {
         setStatementCsv('');
         return;
       }
-      setStatementHeaders(previewResult.headers || []);
+      setStatementHeaders(previewResult.headers);
       setStatementSuggestedMapping(previewResult.suggested_mapping || {});
       setStatementMapping(previewResult.mapping || {});
       setStatementCsv(csv);
@@ -359,8 +409,8 @@ export default function CashBankPage() {
       setStatementHeaders([]);
       setStatementSuggestedMapping({});
       setStatementMapping({});
-      setStatementOpening('0');
-      setStatementClosing('0');
+      setStatementOpening('');
+      setStatementClosing('');
       setStatementMessage('Statement imported. Review unmatched rows before reconciliation.');
       await loadTransactions(accountId);
     } catch (err: unknown) {
@@ -378,7 +428,11 @@ export default function CashBankPage() {
     setReconcilingStatementId(id);
     try {
       const response = await api.post(`/cash-bank/statements/${id}/reconcile`);
-      setReconciliationResult(response.data?.data || null);
+      const result = response.data?.data;
+      if (!result || typeof result !== 'object') {
+        throw new Error('Statement reconciliation response has an invalid structure.');
+      }
+      setReconciliationResult(result);
       setStatementMessage('Statement reconciled successfully.');
       if (selectedStatement?.id === id) {
         await openStatement(id);
@@ -394,7 +448,15 @@ export default function CashBankPage() {
   const openStatement = async (id: string) => {
     try {
       const response = await api.get(`/cash-bank/statements/${id}`);
-      setSelectedStatement(response.data?.data || null);
+      const statement = response.data?.data;
+      if (
+        !statement ||
+        typeof statement !== 'object' ||
+        !Array.isArray(statement.lines)
+      ) {
+        throw new Error('Bank statement response has an invalid structure.');
+      }
+      setSelectedStatement(statement);
       setStatementCandidates({});
       setStatementCandidateLoading({});
       setStatementCandidateMessage({});
@@ -417,7 +479,10 @@ export default function CashBankPage() {
       const response = await api.get(`/cash-bank/statements/${lineId}/candidates`, {
         params: { toleranceDays },
       });
-      setStatementCandidates((current) => ({ ...current, [lineId]: response.data?.data || [] }));
+      if (!Array.isArray(response.data?.data)) {
+        throw new Error('Statement candidates response has an invalid structure.');
+      }
+      setStatementCandidates((current) => ({ ...current, [lineId]: response.data.data }));
     } catch (err: unknown) {
       setStatementCandidateMessage((current) => ({
         ...current,
@@ -547,9 +612,32 @@ export default function CashBankPage() {
     setEntryMessage('');
     setEntryIdempotencyKey('');
     setEntryPayloadFingerprint('');
+    setSalaryPaymentId('');
     setEntryDate(getBusinessDateInputValue());
     await loadLedgerAccounts();
     setShowEntryModal(true);
+  };
+
+  const handleEntryContraAccountChange = async (contraAccountId: string) => {
+    setEntryContraAccountId(contraAccountId);
+    setSalaryPaymentId('');
+    setSalaryPaymentRefunds([]);
+    const contraAccount = ledgerAccounts.find((account) => account.id === contraAccountId);
+    if (entryType !== 'RECEIPT' || contraAccount?.code !== '2200') return;
+
+    setSalaryPaymentRefundsLoading(true);
+    setEntryMessage('');
+    try {
+      const response = await api.get('/cash-bank/salary-refunds/eligible');
+      if (!Array.isArray(response.data?.data)) {
+        throw new Error('Eligible salary refunds response has an invalid structure.');
+      }
+      setSalaryPaymentRefunds(response.data.data);
+    } catch (err: unknown) {
+      setEntryMessage(getApiErrorMessage(err, 'Eligible salary payments could not be loaded.'));
+    } finally {
+      setSalaryPaymentRefundsLoading(false);
+    }
   };
 
   const postCashBankEntry = async (e: React.FormEvent) => {
@@ -557,17 +645,32 @@ export default function CashBankPage() {
     if (entrySubmitting) return;
     if (!selectedAccount) return;
     const numericAmount = Number(entryAmount);
+    const salaryRefund = entryType === 'RECEIPT' &&
+      ledgerAccounts.find((account) => account.id === entryContraAccountId)?.code === '2200';
     if (!entryContraAccountId || !Number.isFinite(numericAmount) || numericAmount <= 0 || !entryDate) {
       setEntryMessage('Select a contra account, valid date and amount greater than zero.');
       return;
     }
+    if (salaryRefund && !salaryPaymentId) {
+      setEntryMessage('Select the salary payment being refunded.');
+      return;
+    }
+    const salaryRefundPayment = salaryRefund
+      ? salaryPaymentRefunds.find(
+          (payment) => payment.salary_payment_id === salaryPaymentId,
+        )
+      : undefined;
+    const transactionDescription = salaryRefundPayment
+      ? `Salary refund - ${salaryRefundPayment.employee_code} - payroll ${salaryRefundPayment.payroll_month}/${salaryRefundPayment.payroll_year}${entryDescription.trim() ? ` - ${entryDescription.trim()}` : ''}`
+      : entryDescription.trim();
     const payloadFingerprint = JSON.stringify({
       accountId: selectedAccount.id,
       type: entryType,
       contraAccountId: entryContraAccountId,
       amount: numericAmount,
       date: entryDate,
-      description: entryDescription.trim(),
+      description: transactionDescription,
+      salaryPaymentId: salaryRefund ? salaryPaymentId : null,
     });
     const requestKey = entryIdempotencyKey && entryPayloadFingerprint === payloadFingerprint
       ? entryIdempotencyKey
@@ -582,12 +685,14 @@ export default function CashBankPage() {
         contra_account_id: entryContraAccountId,
         amount: numericAmount,
         date: entryDate,
-        description: entryDescription,
+        description: transactionDescription,
         idempotency_key: requestKey,
+        ...(salaryRefund ? { salary_payment_id: salaryPaymentId } : {}),
       });
       setShowEntryModal(false);
       setEntryIdempotencyKey('');
       setEntryPayloadFingerprint('');
+      setSalaryPaymentId('');
       setEntryAmount('');
       setEntryDescription('');
       await loadAccounts();
@@ -1172,8 +1277,20 @@ export default function CashBankPage() {
               <div className="flex items-center justify-between pb-3 border-b border-[#e8edf3]"><h3 className="font-bold text-sm text-[#17223a]">Cash / Bank Entry — {selectedAccount.account_name}</h3><button type="button" onClick={() => setShowEntryModal(false)} className="text-[#758195]"><X className="h-5 w-5" /></button></div>
               <p className="text-[11px] text-[#526176]">This creates one balanced journal and one account transaction. For transfers between your own cash/bank accounts, use Internal Funds Transfer.</p>
               <form onSubmit={postCashBankEntry} className="space-y-3 text-xs">
-                <label className="block font-bold text-[#17223a]">Entry type<select value={entryType} onChange={(e) => setEntryType(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"><option value="RECEIPT">Receipt</option><option value="PAYMENT">Payment</option><option value="CHARGE">Bank charge</option><option value="INTEREST">Interest received</option><option value="DEPOSIT">Cash deposit</option><option value="WITHDRAWAL">Cash withdrawal</option></select></label>
-                <label className="block font-bold text-[#17223a]">Contra ledger account *<select required value={entryContraAccountId} onChange={(e) => setEntryContraAccountId(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"><option value="">Select account</option>{ledgerAccounts.filter((account) => account.id !== selectedAccount.ledger_account_id).map((account) => <option key={account.id} value={account.id}>{account.code} - {account.name} ({account.account_type})</option>)}</select></label>
+                <label className="block font-bold text-[#17223a]">Entry type<select value={entryType} onChange={(e) => { setEntryType(e.target.value); setSalaryPaymentId(''); setSalaryPaymentRefunds([]); if (e.target.value !== 'RECEIPT' && ledgerAccounts.find((account) => account.id === entryContraAccountId)?.code === '2200') setEntryContraAccountId(''); }} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"><option value="RECEIPT">Receipt</option><option value="PAYMENT">Payment</option><option value="CHARGE">Bank charge</option><option value="INTEREST">Interest received</option><option value="DEPOSIT">Cash deposit</option><option value="WITHDRAWAL">Cash withdrawal</option></select></label>
+                <label className="block font-bold text-[#17223a]">Contra ledger account *<select required value={entryContraAccountId} onChange={(e) => void handleEntryContraAccountChange(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]"><option value="">Select account</option>{ledgerAccounts.filter((account) => account.id !== selectedAccount.ledger_account_id && (account.code !== '2200' || entryType === 'RECEIPT')).map((account) => <option key={account.id} value={account.id}>{account.code} - {account.name} ({account.account_type})</option>)}</select></label>
+                {entryType === 'RECEIPT' && ledgerAccounts.find((account) => account.id === entryContraAccountId)?.code === '2200' && (
+                  <label className="block font-bold text-[#17223a]">Salary payment to refund *
+                    <select required value={salaryPaymentId} onChange={(e) => setSalaryPaymentId(e.target.value)} disabled={salaryPaymentRefundsLoading} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3] disabled:opacity-60">
+                      <option value="">{salaryPaymentRefundsLoading ? 'Loading eligible payments…' : 'Select salary payment'}</option>
+                      {salaryPaymentRefunds.map((payment) => (
+                        <option key={payment.salary_payment_id} value={payment.salary_payment_id}>
+                          {payment.employee_code} — {payment.employee_name} — {payment.payroll_month}/{payment.payroll_year} — remaining {formatINR(payment.remaining_refund_amount)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="grid grid-cols-2 gap-3"><label className="font-bold text-[#17223a]">Amount *<input required type="number" min="0.01" step="0.01" value={entryAmount} onChange={(e) => setEntryAmount(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]" /></label><label className="font-bold text-[#17223a]">Date *<input required type="date" value={entryDate} onChange={(e) => setEntryDate(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]" /></label></div>
                 <label className="block font-bold text-[#17223a]">Description<input value={entryDescription} onChange={(e) => setEntryDescription(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-[#e8edf3]" /></label>
                 {entryMessage && <p className="text-xs font-semibold text-[#b64552]">{entryMessage}</p>}

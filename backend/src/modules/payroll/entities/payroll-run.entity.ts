@@ -30,6 +30,9 @@ export class PayrollRun extends BaseEntity {
   @Column({ type: 'uuid', nullable: true })
   journal_entry_id: string | null;
 
+  @Column({ type: 'uuid', nullable: true })
+  reversal_journal_entry_id: string | null;
+
   @Column({ type: 'uuid' })
   financial_year_id: string;
 
@@ -42,6 +45,10 @@ export class PayrollRun extends BaseEntity {
   @ManyToOne(() => JournalEntry, { nullable: true })
   @JoinColumn({ name: 'journal_entry_id' })
   journal_entry: JournalEntry | null;
+
+  @ManyToOne(() => JournalEntry, { nullable: true })
+  @JoinColumn({ name: 'reversal_journal_entry_id' })
+  reversal_journal_entry: JournalEntry | null;
 
   @ManyToOne(() => FinancialYear)
   @JoinColumn({ name: 'financial_year_id' })

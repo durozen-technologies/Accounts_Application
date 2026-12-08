@@ -24,6 +24,11 @@ export interface CreateAuditLogInput {
   ip_address?: string | null;
 }
 
+export interface AuditActorContext {
+  name?: string | null;
+  role?: string | null;
+}
+
 export type AuditModule =
   | 'customers'
   | 'vendors'
@@ -61,6 +66,7 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
     'VENDOR_PAYMENT',
     'VENDOR_PAYMENT_ALLOCATION',
     'PAYABLE',
+    'VENDOR_DEBIT_NOTE',
   ],
 
   expenses: [
@@ -78,6 +84,7 @@ export const AUDIT_MODULE_ENTITY_TYPES: Record<
   ],
 
   payroll: [
+    'EMPLOYEE_PAYROLL',
     'PAYROLL',
     'PAYROLL_ITEM',
     'MONTHLY_PAYROLL',

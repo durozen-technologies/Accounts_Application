@@ -6,15 +6,17 @@ import { useEffect, useRef } from 'react';
 import api from '../lib/api';
 import { useAuthStore } from '../store/auth.store';
 
-const IDLE_TIMEOUT_SECONDS = Number(
-  process.env.NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS ?? 60,
+const idleTimeoutSeconds = Number(
+  process.env.NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS,
 );
 
-const IDLE_TIMEOUT_MS =
-  (Number.isFinite(IDLE_TIMEOUT_SECONDS) &&
-  IDLE_TIMEOUT_SECONDS > 0
-    ? IDLE_TIMEOUT_SECONDS
-    : 60) * 1000;
+if (!Number.isFinite(idleTimeoutSeconds) || idleTimeoutSeconds <= 0) {
+  throw new Error(
+    'NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS must be a positive number.',
+  );
+}
+
+const IDLE_TIMEOUT_MS = idleTimeoutSeconds * 1000;
 
 const HEARTBEAT_INTERVAL_MS = 15000;
 const CHECK_INTERVAL_MS = 5000;

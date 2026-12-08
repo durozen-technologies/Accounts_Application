@@ -115,4 +115,65 @@ export class ReportsController {
 
     return report;
   }
+
+  @Get('receivables-ageing')
+  async getReceivablesAgeing(
+    @Req() req: Request,
+    @Query('asOfDate') asOfDate?: string,
+  ) {
+    const userId = this.getAuthenticatedUserId(req);
+    const report = await this.reportsService.getReceivablesAgeingReport(
+      asOfDate,
+    );
+    await this.reportsService.logReportAction(
+      userId,
+      'GENERATE_REPORT',
+      'RECEIVABLES_AGEING',
+      { asOfDate: asOfDate || null },
+    );
+    return report;
+  }
+
+  @Get('payables-ageing')
+  async getPayablesAgeing(
+    @Req() req: Request,
+    @Query('asOfDate') asOfDate?: string,
+  ) {
+    const userId = this.getAuthenticatedUserId(req);
+    const report = await this.reportsService.getPayablesAgeingReport(
+      asOfDate,
+    );
+    await this.reportsService.logReportAction(
+      userId,
+      'GENERATE_REPORT',
+      'PAYABLES_AGEING',
+      { asOfDate: asOfDate || null },
+    );
+    return report;
+  }
+
+  @Get('payroll')
+  async getPayrollReport(
+    @Req() req: Request,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('financialYearId') financialYearId?: string,
+    @Query('status') status?: string,
+  ) {
+    const userId = this.getAuthenticatedUserId(req);
+    const filters = {
+      startDate,
+      endDate,
+      financialYearId,
+      status,
+    };
+    const report = await this.reportsService.getPayrollReport(filters);
+    await this.reportsService.logReportAction(
+      userId,
+      'GENERATE_REPORT',
+      'PAYROLL',
+      filters,
+    );
+    return report;
+  }
 }

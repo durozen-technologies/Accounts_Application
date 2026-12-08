@@ -27,4 +27,8 @@ export class CashBankTransactionDto {
   @IsString()
   @MaxLength(255)
   idempotency_key?: string;
+
+  @IsOptional()
+  @IsUUID()
+  salary_payment_id?: string;
 }

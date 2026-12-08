@@ -48,9 +48,7 @@ import { UserSession } from './entities/user-session.entity';
         }
 
         const expiresIn = Number(
-          configService.get<string>(
-            'SESSION_MAX_AGE_SECONDS',
-          ) ?? 28800,
+          configService.getOrThrow<string>('SESSION_MAX_AGE_SECONDS'),
         );
 
         if (

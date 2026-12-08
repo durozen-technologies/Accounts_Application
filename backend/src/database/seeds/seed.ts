@@ -1,8 +1,9 @@
 
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
-import * as dotenv from 'dotenv';
-dotenv.config();
+import { getRequiredEnv, loadRootEnv } from '../../config/root-env';
+
+loadRootEnv();
 
 // All Entities
 import { User } from '../../modules/users/entities/user.entity';
@@ -45,13 +46,23 @@ import { TaxType } from '../../shared/enums/tax-type.enum';
 import { EmployeeStatus } from '../../shared/enums/employee-status.enum';
 import { CustomerStatus } from '../../shared/enums/customer-status.enum';
 
+const dbPort = Number(getRequiredEnv('DB_PORT'));
+if (!Number.isInteger(dbPort) || dbPort <= 0) {
+  throw new Error('DB_PORT must be a positive integer.');
+}
+const dbSsl = getRequiredEnv('DB_SSL').toLowerCase();
+if (dbSsl !== 'true' && dbSsl !== 'false') {
+  throw new Error('DB_SSL must be true or false.');
+}
+
 const dataSource = new DataSource({
   type: 'postgres',
-  host: process.env.DB_HOST || 'localhost',
-  port: Number(process.env.DB_PORT) || 5432,
-  username: process.env.DB_USER || 'postgres',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME || 'accounts_software_db',
+  host: getRequiredEnv('DB_HOST'),
+  port: dbPort,
+  username: getRequiredEnv('DB_USER'),
+  password: getRequiredEnv('DB_PASSWORD'),
+  database: getRequiredEnv('DB_NAME'),
+  ssl: dbSsl === 'true' ? { rejectUnauthorized: true } : false,
   entities: [
     User,
     CompanySettings,

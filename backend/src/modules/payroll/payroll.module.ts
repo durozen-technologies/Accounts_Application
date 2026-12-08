@@ -20,6 +20,7 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { ReversalPermissionGuard } from '../auth/guards/reversal-permission.guard';
 
 @Module({
   imports: [
@@ -40,7 +41,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
   ],
   // Register the static advances path before PayrollController's dynamic :id route.
   controllers: [SalaryAdvancesController, PayrollController],
-  providers: [PayrollService, SalaryAdvancesService],
+  providers: [PayrollService, SalaryAdvancesService, ReversalPermissionGuard],
   exports: [PayrollService],
 })
 export class PayrollModule {}

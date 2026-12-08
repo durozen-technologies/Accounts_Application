@@ -12,7 +12,7 @@ import {
   getBusinessDateInputValue,
   numberToIndianWords,
 } from '../../lib/format';
-import api from '../../lib/api';
+import api, { getApiErrorMessage } from '../../lib/api';
 import {
   PlusCircle,
   Eye,
@@ -156,6 +156,7 @@ interface TaxSummaryRow {
 export default function InvoicesPage() {
   const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [invoiceLoadError, setInvoiceLoadError] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [invoicePage, setInvoicePage] = useState(1);
@@ -179,8 +180,9 @@ export default function InvoicesPage() {
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceRecord | null>(null);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [bankAccountsError, setBankAccountsError] = useState('');
   const [paymentAmount, setPaymentAmount] = useState('');
-  const [paymentDate, setPaymentDate] = useState('2026-11-18');
+  const [paymentDate, setPaymentDate] = useState(() => getBusinessDateInputValue());
   const [paymentMode, setPaymentMode] = useState('BANK_TRANSFER');
   const [receivingAccountId, setReceivingAccountId] = useState('');
   const [referenceNumber, setReferenceNumber] = useState('');
@@ -208,16 +210,21 @@ export default function InvoicesPage() {
 
   const requestInvoices = useCallback(async (): Promise<InvoiceRecord[]> => {
     const res = await api.get('/invoices');
-    return res.data.data || [];
+    if (!Array.isArray(res.data?.data)) {
+      throw new Error('Invoices response has an invalid structure.');
+    }
+    return res.data.data;
   }, []);
 
   const loadInvoices = async () => {
     setLoading(true);
+    setInvoiceLoadError('');
     try {
       setInvoices(await requestInvoices());
       setInvoicePage(1);
     } catch (err) {
       console.error(err);
+      setInvoiceLoadError(getApiErrorMessage(err, 'Invoice data could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -273,20 +280,39 @@ export default function InvoicesPage() {
     let active = true;
     void requestInvoices()
       .then((loadedInvoices) => {
-        if (active) setInvoices(loadedInvoices);
+        if (active) {
+          setInvoices(loadedInvoices);
+          setInvoiceLoadError('');
+        }
       })
-      .catch(console.error)
+      .catch((err: unknown) => {
+        console.error('Failed to load invoices:', err);
+        if (active) {
+          setInvoiceLoadError(getApiErrorMessage(err, 'Invoice data could not be loaded.'));
+        }
+      })
       .finally(() => {
         if (active) setLoading(false);
       });
     void api.get('/cash-bank/accounts')
       .then((res) => {
         if (!active) return;
-        const accounts: BankAccount[] = res.data.data || [];
+        if (!Array.isArray(res.data?.data)) {
+          throw new Error('Cash and bank accounts response has an invalid structure.');
+        }
+        const accounts: BankAccount[] = res.data.data;
         setBankAccounts(accounts);
+        setBankAccountsError('');
         if (accounts.length > 0) setReceivingAccountId(accounts[0].id);
       })
-      .catch(console.error);
+      .catch((err: unknown) => {
+        console.error('Failed to load payment accounts:', err);
+        if (active) {
+          setBankAccountsError(
+            getApiErrorMessage(err, 'Payment accounts could not be loaded.'),
+          );
+        }
+      });
     return () => {
       active = false;
     };
@@ -311,6 +337,7 @@ export default function InvoicesPage() {
       setCreditNoteInvoice(freshRes.data.data);
     } catch (err) {
       console.error(err);
+      alert(getApiErrorMessage(err, 'Invoice details could not be refreshed.'));
     }
   };
 
@@ -318,9 +345,13 @@ export default function InvoicesPage() {
     setLoadingHistory(true);
     try {
       const res = await api.get(`/invoices/${invId}/history`);
-      setHistoryLogs(res.data.data || []);
+      if (!Array.isArray(res.data?.data)) {
+        throw new Error('Invoice history response has an invalid structure.');
+      }
+      setHistoryLogs(res.data.data);
     } catch (err) {
-      console.error(err);
+      console.error('Failed to load invoice history:', err);
+      alert(getApiErrorMessage(err, 'Invoice history could not be loaded.'));
     } finally {
       setLoadingHistory(false);
     }
@@ -330,9 +361,13 @@ export default function InvoicesPage() {
     setLoadingCreditNotes(true);
     try {
       const res = await api.get(`/invoices/${invId}/credit-notes`);
-      setCreditNotes(res.data.data || []);
+      if (!Array.isArray(res.data?.data)) {
+        throw new Error('Credit notes response has an invalid structure.');
+      }
+      setCreditNotes(res.data.data);
     } catch (err) {
-      console.error(err);
+      console.error('Failed to load credit notes:', err);
+      alert(getApiErrorMessage(err, 'Credit notes could not be loaded.'));
     } finally {
       setLoadingCreditNotes(false);
     }
@@ -342,10 +377,13 @@ export default function InvoicesPage() {
     setLoadingPayments(true);
     try {
       const res = await api.get(`/invoices/${invId}/payments`);
-      setInvoicePayments(res.data.data || []);
+      if (!Array.isArray(res.data?.data)) {
+        throw new Error('Invoice payments response has an invalid structure.');
+      }
+      setInvoicePayments(res.data.data);
     } catch (err) {
       console.error('Failed to load invoice payments', err);
-      setInvoicePayments([]);
+      alert(getApiErrorMessage(err, 'Invoice payments could not be loaded.'));
     } finally {
       setLoadingPayments(false);
     }
@@ -610,13 +648,17 @@ export default function InvoicesPage() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
               <span className="text-[11px] font-bold text-[#8993a5] uppercase">Total Posted Sales</span>
-              <div className="text-xl font-bold text-[#17223a] mt-1">{formatINR(totalInvoiced)}</div>
+              <div className="text-xl font-bold text-[#17223a] mt-1">
+                {loading || invoiceLoadError ? '—' : formatINR(totalInvoiced)}
+              </div>
               <div className="text-[11px] text-[#758195] mt-0.5">Excludes drafts and cancelled invoices</div>
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
               <span className="text-[11px] font-bold text-[#8993a5] uppercase">Outstanding Receivables</span>
-              <div className="text-xl font-bold text-[#2769d7] mt-1">{formatINR(totalReceivable)}</div>
+              <div className="text-xl font-bold text-[#2769d7] mt-1">
+                {loading || invoiceLoadError ? '—' : formatINR(totalReceivable)}
+              </div>
               <div className="text-[11px] text-[#758195] mt-0.5">Pending collection from customers</div>
             </div>
 
@@ -624,7 +666,9 @@ export default function InvoicesPage() {
               <span className="text-[11px] font-bold text-[#d75a67] uppercase flex items-center gap-1">
                 <AlertTriangle className="h-3.5 w-3.5" /> Overdue Invoices
               </span>
-              <div className="text-xl font-bold text-[#d75a67] mt-1">{formatINR(totalOverdue)}</div>
+              <div className="text-xl font-bold text-[#d75a67] mt-1">
+                {loading || invoiceLoadError ? '—' : formatINR(totalOverdue)}
+              </div>
               <div className="text-[11px] text-[#758195] mt-0.5">Calculated from past due date & remaining balance</div>
             </div>
           </div>
@@ -645,6 +689,20 @@ export default function InvoicesPage() {
                   className="w-full pl-9 pr-4 py-2 bg-white rounded-lg border border-[#e8edf3] text-xs text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80] shadow-xs"
                 />
               </div>
+
+              {invoiceLoadError && (
+                <div className="flex flex-col gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 sm:flex-row sm:items-center sm:justify-between">
+                  <p role="alert">{invoiceLoadError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadInvoices()}
+                    disabled={loading}
+                    className="font-bold underline disabled:opacity-60"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <select
                 value={statusFilter}
@@ -706,6 +764,12 @@ export default function InvoicesPage() {
                     <tr>
                       <td colSpan={10} className="py-12 text-center text-[#758195]">
                         Loading invoices...
+                      </td>
+                    </tr>
+                  ) : invoiceLoadError ? (
+                    <tr>
+                      <td colSpan={10} className="py-12 text-center text-[#b64552]">
+                        Invoice data is unavailable.
                       </td>
                     </tr>
                   ) : filteredInvoices.length === 0 ? (
@@ -1573,6 +1637,11 @@ export default function InvoicesPage() {
                           </select>
                           {paymentErrors.account && (
                             <p className="text-[10px] text-[#d75a67] mt-1 font-semibold">{paymentErrors.account}</p>
+                          )}
+                          {bankAccountsError && (
+                            <p role="alert" className="mt-1 text-[10px] font-semibold text-[#d75a67]">
+                              {bankAccountsError}
+                            </p>
                           )}
                         </div>
 

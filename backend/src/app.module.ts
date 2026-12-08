@@ -6,6 +6,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
+import { ROOT_ENV_PATH } from './config/root-env';
 
 // Application modules
 import { UsersModule } from './modules/users/users.module';
@@ -42,7 +43,7 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: ['.env', '../.env'],
+      envFilePath: ROOT_ENV_PATH,
     }),
 
     // Financial Year scheduler
@@ -60,48 +61,47 @@ import { CsrfGuard } from './shared/guards/csrf.guard';
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        type: 'postgres' as const,
-        host: configService.get<string>('DB_HOST', 'localhost'),
-        port: Number(configService.get<string>('DB_PORT', '5432')),
-        username: configService.get<string>('DB_USER', 'postgres'),
-        password: configService.get<string>('DB_PASSWORD', ''),
-        database: configService.get<string>('DB_NAME', 'S_Account_db'),
-        autoLoadEntities: true,
-        synchronize: false,
-        retryAttempts: 5,
-        retryDelay: 3000,
-      }),
+      useFactory: (configService: ConfigService) => {
+        const host = configService.getOrThrow<string>('DB_HOST');
+        const port = Number(configService.getOrThrow<string>('DB_PORT'));
+        const username = configService.getOrThrow<string>('DB_USER');
+        const password = configService.getOrThrow<string>('DB_PASSWORD');
+        const database = configService.getOrThrow<string>('DB_NAME');
+        const sslSetting = configService
+          .getOrThrow<string>('DB_SSL')
+          .toLowerCase();
+
+        if (
+          !host.trim() ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535 ||
+          !username.trim() ||
+          !password ||
+          !database.trim() ||
+          !['true', 'false'].includes(sslSetting)
+        ) {
+          throw new Error('Database connection configuration is invalid.');
+        }
+
+        return {
+          type: 'postgres' as const,
+          host,
+          port,
+          username,
+          password,
+          database,
+          ssl:
+            sslSetting === 'true'
+              ? { rejectUnauthorized: true }
+              : false,
+          autoLoadEntities: true,
+          synchronize: false,
+          retryAttempts: 5,
+          retryDelay: 3000,
+        };
+      },
     }),
-
-
-    ///neoon 
-
-
-// TypeOrmModule.forRootAsync({
-//   imports: [ConfigModule],
-//   inject: [ConfigService],
-//   useFactory: (configService: ConfigService) => ({
-//     type: 'postgres' as const,
-//     host: configService.get<string>('DB_HOST', 'localhost'),
-//     port: Number(configService.get<string>('DB_PORT', '5432')),
-//     username: configService.get<string>('DB_USER', 'postgres'),
-//     password: configService.get<string>('DB_PASSWORD', ''),
-//     database: configService.get<string>('DB_NAME', 'S_Account_db'),
-
-//     ssl:
-//       configService.get<string>('DB_SSL', 'false') === 'true'
-//         ? { rejectUnauthorized: true }
-//         : false,
-
-//     autoLoadEntities: true,
-//     synchronize: false,
-//     retryAttempts: 5,
-//     retryDelay: 3000,
-//   }),
-// }),
-
-
 
     // Application modules
     UsersModule,

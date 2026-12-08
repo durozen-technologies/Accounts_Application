@@ -53,8 +53,8 @@ async function ensureCsrfToken(): Promise<string> {
   }
 
   if (!csrfRequest) {
-    csrfRequest = axios
-      .get(`${apiBaseUrl}/auth/csrf`, {
+    csrfRequest = api
+      .get('/auth/csrf', {
         withCredentials: true,
       })
       .then(() => undefined)

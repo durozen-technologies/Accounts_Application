@@ -28,6 +28,9 @@ export class SalaryPayment extends BaseEntity {
   @Column({ type: 'uuid', nullable: true })
   journal_entry_id: string | null;
 
+  @Column({ type: 'varchar', length: 128, nullable: true, unique: true })
+  idempotency_key: string | null;
+
   @ManyToOne(() => PayrollItem)
   @JoinColumn({ name: 'payroll_item_id' })
   payroll_item: PayrollItem;

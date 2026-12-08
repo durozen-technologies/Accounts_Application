@@ -22,6 +22,14 @@ import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
 import { JournalEntryLine } from '../accounting/entities/journal-entry-line.entity';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
+import { SalaryPayment } from '../payroll/entities/salary-payment.entity';
+import { PayrollItem } from '../payroll/entities/payroll-item.entity';
+import { PayrollRun } from '../payroll/entities/payroll-run.entity';
+import { PayrollStatus } from '../../shared/enums/payroll-status.enum';
+import {
+  amountToCents,
+  centsToDecimal,
+} from '../payroll/dto/salary-advance-response.dto';
 
 @Injectable()
 export class CashBankService {
@@ -275,6 +283,7 @@ export class CashBankService {
     description: string,
     idempotencyKey: string | undefined,
     userId: string,
+    salaryPaymentId?: string,
   ) {
     const supportedTypes = [
       AccountTransactionType.RECEIPT,
@@ -286,6 +295,11 @@ export class CashBankService {
     ];
     if (!supportedTypes.includes(type)) throw new BadRequestException('Unsupported cash/bank transaction type');
     if (accountId === contraAccountId) throw new BadRequestException('Cash/Bank and contra accounts must be different');
+    if (salaryPaymentId && (type !== AccountTransactionType.RECEIPT || !idempotencyKey)) {
+      throw new BadRequestException(
+        'Salary refunds require a receipt transaction and an idempotency key',
+      );
+    }
     const transactionAmount = Number(Number(amount).toFixed(2));
     if (!Number.isFinite(transactionAmount) || transactionAmount <= 0) {
       throw new BadRequestException('Transaction amount must be greater than zero');
@@ -307,12 +321,142 @@ export class CashBankService {
       const contra = await manager.getRepository(ChartOfAccounts).findOne({ where: { id: contraAccountId } });
       if (!contra || !contra.is_active) throw new BadRequestException('Active contra ledger account not found');
       if (contra.id === account.ledger_account_id) throw new BadRequestException('Cash/Bank and contra accounts must be different');
+      if (
+        contra.code === '2200' &&
+        (type !== AccountTransactionType.RECEIPT || !salaryPaymentId)
+      ) {
+        throw new BadRequestException(
+          'Salary payable transactions must use payroll payment or linked refund workflows',
+        );
+      }
+      if (salaryPaymentId && contra.code !== '2200') {
+        throw new BadRequestException(
+          'Salary refunds must use Net Salary Payable (2200) as the contra account',
+        );
+      }
 
       if (idempotencyKey) {
         const existing = await manager.getRepository(JournalEntry).findOne({ where: { idempotency_key: idempotencyKey }, relations: ['lines'] });
         if (existing) {
           this.assertTransactionPayloadMatches(existing, account, contra, type, transactionAmount, date, description);
+          const existingTransaction = await manager
+            .getRepository(AccountTransaction)
+            .findOne({
+              where: {
+                reference_id: existing.id,
+                reference_type: 'JOURNAL',
+              },
+            });
+          if (
+            (existingTransaction?.salary_payment_id ?? null) !==
+            (salaryPaymentId ?? null)
+          ) {
+            throw new ConflictException(
+              'Idempotency key is already used for a different transaction payload',
+            );
+          }
           return { message: 'Transaction already processed', journal_entry: existing, account };
+        }
+      }
+
+      if (salaryPaymentId) {
+        const paymentRepository = manager.getRepository(SalaryPayment);
+        const paymentReference = await paymentRepository.findOne({
+          where: { id: salaryPaymentId },
+        });
+        if (!paymentReference) {
+          throw new NotFoundException('Salary payment not found');
+        }
+
+        const item = await manager.getRepository(PayrollItem).findOne({
+          where: { id: paymentReference.payroll_item_id },
+        });
+        if (!item) {
+          throw new NotFoundException('Payroll item for salary payment not found');
+        }
+
+        const payrollRun = await manager.getRepository(PayrollRun).findOne({
+          where: { id: item.payroll_run_id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (
+          !payrollRun ||
+          (payrollRun.status !== PayrollStatus.PARTIALLY_PAID &&
+            payrollRun.status !== PayrollStatus.PAID)
+        ) {
+          throw new BadRequestException(
+            'Salary refunds can only be recorded for a partially or fully paid payroll run',
+          );
+        }
+
+        const salaryPayment = await paymentRepository.findOne({
+          where: { id: salaryPaymentId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!salaryPayment?.journal_entry_id) {
+          throw new BadRequestException(
+            'Salary payment has no posted accounting journal',
+          );
+        }
+        const paymentJournal = await manager
+          .getRepository(JournalEntry)
+          .findOne({ where: { id: salaryPayment.journal_entry_id } });
+        if (
+          !paymentJournal ||
+          paymentJournal.status !== JournalStatus.POSTED ||
+          paymentJournal.reversed_by_id ||
+          paymentJournal.source_type !== JournalSourceType.PAYROLL ||
+          paymentJournal.source_id !== salaryPayment.id
+        ) {
+          throw new BadRequestException(
+            'Salary payment journal is not posted and cannot be refunded',
+          );
+        }
+
+        const previousRefunds = await manager
+          .getRepository(AccountTransaction)
+          .find({
+            where: {
+              salary_payment_id: salaryPayment.id,
+              transaction_type: AccountTransactionType.RECEIPT,
+            },
+          });
+        const refundJournalIds = previousRefunds
+          .filter(
+            (transaction) =>
+              transaction.reference_type === 'JOURNAL' &&
+              transaction.reference_id,
+          )
+          .map((transaction) => transaction.reference_id);
+        const refundJournals =
+          refundJournalIds.length > 0
+            ? await manager.getRepository(JournalEntry).find({
+                where: { id: In(refundJournalIds) },
+              })
+            : [];
+        const postedRefundJournalIds = new Set(
+          refundJournals
+            .filter(
+              (journal) =>
+                journal.status === JournalStatus.POSTED &&
+                !journal.reversed_by_id,
+            )
+            .map((journal) => journal.id),
+        );
+        const refundedCents = previousRefunds.reduce(
+          (total, transaction) =>
+            transaction.reference_id &&
+            postedRefundJournalIds.has(transaction.reference_id)
+              ? total + amountToCents(transaction.amount, true)
+              : total,
+          0n,
+        );
+        const salaryPaymentCents = amountToCents(salaryPayment.amount, true);
+        const refundAmountCents = amountToCents(transactionAmount);
+        if (refundAmountCents > salaryPaymentCents - refundedCents) {
+          throw new BadRequestException(
+            'Salary refund cannot exceed the remaining unrefunded payment amount',
+          );
         }
       }
 
@@ -341,11 +485,117 @@ export class CashBankService {
         running_balance: nextBalance,
         reference_id: journalEntry.id,
         reference_type: 'JOURNAL',
+        salary_payment_id: salaryPaymentId ?? null,
         description: description?.trim() || type,
         transaction_date: date || new Date(),
       });
       await manager.save(transaction);
       return { message: 'Cash/Bank transaction posted successfully', journal_entry: journalEntry, account, transaction };
+    });
+  }
+
+  async getEligibleSalaryPaymentRefunds() {
+    const manager = this.dataSource.manager;
+    const payments = await manager.getRepository(SalaryPayment).find({
+      relations: {
+        payroll_item: {
+          employee: true,
+          payroll_run: true,
+        },
+      },
+      order: { payment_date: 'DESC', created_at: 'DESC' },
+    });
+    if (payments.length === 0) return [];
+
+    const candidatePayments = payments.filter(
+      (payment) =>
+        payment.payroll_item?.payroll_run &&
+        [PayrollStatus.PARTIALLY_PAID, PayrollStatus.PAID].includes(
+          payment.payroll_item.payroll_run.status,
+        ) &&
+        payment.journal_entry_id,
+    );
+    if (candidatePayments.length === 0) return [];
+
+    const paymentJournals = await manager.getRepository(JournalEntry).find({
+      where: { id: In(candidatePayments.map((payment) => payment.journal_entry_id)) },
+    });
+    const paymentJournalsById = new Map(
+      paymentJournals.map((journal) => [journal.id, journal]),
+    );
+    const eligiblePayments = candidatePayments.filter((payment) => {
+      const journal = paymentJournalsById.get(payment.journal_entry_id!);
+      return (
+        journal?.status === JournalStatus.POSTED &&
+        !journal.reversed_by_id &&
+        journal.source_type === JournalSourceType.PAYROLL &&
+        journal.source_id === payment.id
+      );
+    });
+    if (eligiblePayments.length === 0) return [];
+
+    const paymentIds = eligiblePayments.map((payment) => payment.id);
+    const refunds = await this.txRepository.find({
+      where: {
+        salary_payment_id: In(paymentIds),
+        transaction_type: AccountTransactionType.RECEIPT,
+      },
+    });
+    const journalIds = refunds
+      .filter(
+        (refund) =>
+          refund.reference_type === 'JOURNAL' && refund.reference_id,
+      )
+      .map((refund) => refund.reference_id);
+    const refundJournals =
+      journalIds.length > 0
+        ? await manager.getRepository(JournalEntry).find({
+            where: { id: In(journalIds) },
+          })
+        : [];
+    const postedJournalIds = new Set(
+      refundJournals
+        .filter(
+          (journal) =>
+            journal.status === JournalStatus.POSTED && !journal.reversed_by_id,
+        )
+        .map((journal) => journal.id),
+    );
+
+    return eligiblePayments.flatMap((payment) => {
+      const item = payment.payroll_item;
+      const employee = item?.employee;
+      const payrollRun = item?.payroll_run;
+      if (!item || !employee || !payrollRun) return [];
+      const refundedCents = refunds.reduce(
+        (total, refund) =>
+          refund.salary_payment_id === payment.id &&
+          refund.reference_id &&
+          postedJournalIds.has(refund.reference_id)
+            ? total + amountToCents(refund.amount, true)
+            : total,
+        0n,
+      );
+      const paymentCents = amountToCents(payment.amount, true);
+      if (refundedCents >= paymentCents) return [];
+
+      return [
+        {
+          salary_payment_id: payment.id,
+          payroll_run_id: payrollRun.id,
+          payroll_month: payrollRun.payroll_month,
+          payroll_year: payrollRun.payroll_year,
+          employee_id: employee.id,
+          employee_code: employee.employee_code,
+          employee_name: employee.name,
+          payment_date: payment.payment_date,
+          payment_amount: centsToDecimal(paymentCents),
+          refunded_amount: centsToDecimal(refundedCents),
+          remaining_refund_amount: centsToDecimal(
+            paymentCents - refundedCents,
+          ),
+        },
+      ];
     });
   }
 

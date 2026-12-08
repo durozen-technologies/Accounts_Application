@@ -38,6 +38,7 @@ export class User extends BaseEntity {
       RECEIVABLES: false,
       PAYABLES: true,
       VENDOR_BILLS: false,
+      EMPLOYEE_PAYROLL: false,
     },
   })
   reversal_page_permissions: Record<ReversalPage, boolean>;

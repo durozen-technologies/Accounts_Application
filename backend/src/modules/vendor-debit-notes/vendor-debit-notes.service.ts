@@ -10,8 +10,10 @@ import { DataSource, Repository } from 'typeorm';
 import { VendorDebitNote } from './entities/vendor-debit-note.entity';
 import { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
+import { Vendor } from '../vendors/entities/vendor.entity';
 import { AccountingService } from '../accounting/accounting.service';
 import { AuditService } from '../audit/audit.service';
+import type { AuditActorContext } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
@@ -34,7 +36,11 @@ export class VendorDebitNotesService {
     private readonly notificationsService: NotificationsService,
   ) {}
 
-  async create(dto: CreateVendorDebitNoteDto, userId: string) {
+  async create(
+    dto: CreateVendorDebitNoteDto,
+    userId: string,
+    actor: AuditActorContext,
+  ) {
     return this.dataSource.transaction(async (manager) => {
       const financialYear = await manager.findOne(FinancialYear, {
         where: { status: FinancialYearStatus.ACTIVE },
@@ -157,7 +163,37 @@ export class VendorDebitNotesService {
         created_by_id: userId,
       });
 
-      return manager.save(VendorDebitNote, note);
+      const savedNote = await manager.save(VendorDebitNote, note);
+      const vendor = await manager.findOne(Vendor, {
+        where: { id: savedNote.vendor_id },
+      });
+
+      if (!vendor) {
+        throw new NotFoundException('Vendor not found');
+      }
+
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'CREATE_VENDOR_DEBIT_NOTE',
+          entity_type: 'VENDOR_DEBIT_NOTE',
+          entity_id: savedNote.id,
+          new_values: {
+            id: savedNote.id,
+            note_number: savedNote.note_number,
+            vendor_id: savedNote.vendor_id,
+            vendor_name: vendor.name,
+            bill_id: savedNote.bill_id,
+            note_date: savedNote.note_date,
+            status: savedNote.status,
+            user_name: actor.name ?? null,
+            user_role: actor.role ?? null,
+          },
+        },
+        manager,
+      );
+
+      return savedNote;
     });
   }
 
@@ -202,8 +238,8 @@ export class VendorDebitNotesService {
     return note;
   }
 
-  async post(id: string, userId: string) {
-    const postedNote = await this.dataSource.transaction(async (manager) => {
+  async post(id: string, userId: string, actor: AuditActorContext) {
+    const result = await this.dataSource.transaction(async (manager) => {
       const note = await manager.findOne(VendorDebitNote, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -218,6 +254,8 @@ export class VendorDebitNotesService {
           'Only draft debit notes can be posted',
         );
       }
+
+      const previousStatus = note.status;
 
       // Lock only the vendor bill row.
       const bill = await manager
@@ -386,25 +424,42 @@ export class VendorDebitNotesService {
       note.status = 'POSTED';
       note.journal_entry_id = journal.id;
 
-      return manager.save(VendorDebitNote, note);
-    });
+      const postedNote = await manager.save(VendorDebitNote, note);
+      const vendor = await manager.findOne(Vendor, {
+        where: { id: postedNote.vendor_id },
+      });
 
-    // Audit and notification happen only after the posting transaction succeeds.
-    const auditLog = await this.auditService.log({
-      user_id: userId,
-      action: 'POST_VENDOR_DEBIT_NOTE',
-      entity_type: 'VENDOR_DEBIT_NOTE',
-      entity_id: postedNote.id,
-      new_values: {
-        id: postedNote.id,
-        note_number: postedNote.note_number,
-        vendor_id: postedNote.vendor_id,
-        bill_id: postedNote.bill_id,
-        total_amount: Number(postedNote.total_amount),
-        status: postedNote.status,
-        journal_entry_id: postedNote.journal_entry_id,
-      },
+      if (!vendor) {
+        throw new NotFoundException('Vendor not found');
+      }
+
+      const auditLog = await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'POST_VENDOR_DEBIT_NOTE',
+          entity_type: 'VENDOR_DEBIT_NOTE',
+          entity_id: postedNote.id,
+          old_values: { status: previousStatus },
+          new_values: {
+            id: postedNote.id,
+            note_number: postedNote.note_number,
+            vendor_id: postedNote.vendor_id,
+            vendor_name: vendor.name,
+            bill_id: postedNote.bill_id,
+            total_amount: Number(postedNote.total_amount),
+            journal_entry_id: postedNote.journal_entry_id,
+            previous_status: previousStatus,
+            status: postedNote.status,
+            user_name: actor.name ?? null,
+            user_role: actor.role ?? null,
+          },
+        },
+        manager,
+      );
+
+      return { postedNote, auditLog };
     });
+    const { postedNote, auditLog } = result;
 
     await this.notificationsService.notifyOtherRoleSafely(userId, {
       title: 'Vendor Debit Note Posted',

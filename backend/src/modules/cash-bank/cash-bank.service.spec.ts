@@ -9,6 +9,10 @@ import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { AccountTransactionType } from '../../shared/enums/account-transaction-type.enum';
 import { CashBankAccountType } from '../../shared/enums/cash-bank-account-type.enum';
+import { PayrollStatus } from '../../shared/enums/payroll-status.enum';
+import { SalaryPayment } from '../payroll/entities/salary-payment.entity';
+import { PayrollItem } from '../payroll/entities/payroll-item.entity';
+import { PayrollRun } from '../payroll/entities/payroll-run.entity';
 
 describe('CashBankService journal reversal reporting', () => {
   it('nets original reversed and posted reversal entries to zero in cash balance', async () => {
@@ -311,6 +315,116 @@ describe('CashBankService posted transaction statement', () => {
     });
   });
 
+  describe('CashBankService eligible salary refunds', () => {
+    it('lists only posted payment journals and subtracts posted, unreversed receipts', async () => {
+      const payments = [
+        {
+          id: 'payment-1',
+          amount: 100,
+          journal_entry_id: 'payment-journal-1',
+          payment_date: new Date('2026-12-01T00:00:00.000Z'),
+          payroll_item: {
+            employee_id: 'employee-1',
+            employee: { id: 'employee-1', employee_code: 'EMP-01', name: 'Employee One' },
+            payroll_run: { id: 'run-1', payroll_month: 12, payroll_year: 2026, status: PayrollStatus.PARTIALLY_PAID },
+          },
+        },
+        {
+          id: 'payment-2',
+          amount: 80,
+          journal_entry_id: 'payment-journal-2',
+          payroll_item: {
+            employee_id: 'employee-2',
+            employee: { id: 'employee-2', employee_code: 'EMP-02', name: 'Employee Two' },
+            payroll_run: { id: 'run-2', payroll_month: 12, payroll_year: 2026, status: PayrollStatus.PAID },
+          },
+        },
+        {
+          id: 'payment-3',
+          amount: 50,
+          journal_entry_id: 'payment-journal-3',
+          payroll_item: {
+            employee_id: 'employee-3',
+            employee: { id: 'employee-3', employee_code: 'EMP-03', name: 'Employee Three' },
+            payroll_run: { id: 'run-3', payroll_month: 12, payroll_year: 2026, status: PayrollStatus.PAID },
+          },
+        },
+      ] as SalaryPayment[];
+      const journals = [
+        {
+          id: 'payment-journal-1',
+          status: JournalStatus.POSTED,
+          source_type: JournalSourceType.PAYROLL,
+          source_id: 'payment-1',
+          reversed_by_id: null,
+        },
+        {
+          id: 'payment-journal-2',
+          status: JournalStatus.POSTED,
+          source_type: JournalSourceType.PAYROLL,
+          source_id: 'payment-2',
+          reversed_by_id: null,
+        },
+        {
+          id: 'payment-journal-3',
+          status: JournalStatus.REVERSED,
+          source_type: JournalSourceType.PAYROLL,
+          source_id: 'payment-3',
+          reversed_by_id: 'payment-reversal',
+        },
+        { id: 'active-refund', status: JournalStatus.POSTED, reversed_by_id: null },
+        { id: 'reversed-refund', status: JournalStatus.REVERSED, reversed_by_id: 'refund-reversal' },
+      ];
+      const refunds = [
+        {
+          salary_payment_id: 'payment-1',
+          transaction_type: AccountTransactionType.RECEIPT,
+          amount: 20,
+          reference_type: 'JOURNAL',
+          reference_id: 'active-refund',
+        },
+        {
+          salary_payment_id: 'payment-1',
+          transaction_type: AccountTransactionType.RECEIPT,
+          amount: 10,
+          reference_type: 'JOURNAL',
+          reference_id: 'reversed-refund',
+        },
+        {
+          salary_payment_id: 'payment-2',
+          transaction_type: AccountTransactionType.RECEIPT,
+          amount: 80,
+          reference_type: 'JOURNAL',
+          reference_id: 'active-refund',
+        },
+      ];
+      const manager = {
+        getRepository: (entity: unknown) =>
+          entity === SalaryPayment
+            ? { find: vi.fn(async () => payments) }
+            : { find: vi.fn(async () => journals) },
+      };
+      const transactionRepository = {
+        find: vi.fn(async () => refunds),
+      };
+      const service = new CashBankService(
+        {} as any,
+        transactionRepository as any,
+        {} as any,
+        {} as any,
+        { manager } as any,
+      );
+
+      await expect(service.getEligibleSalaryPaymentRefunds()).resolves.toEqual([
+        expect.objectContaining({
+          salary_payment_id: 'payment-1',
+          employee_code: 'EMP-01',
+          remaining_refund_amount: '80.00',
+        }),
+      ]);
+    });
+  });
+
   it('returns null source details when the optional journal source reference is absent', async () => {
     const account = { id: 'cash-account', ledger_account_id: 'cash-ledger' };
     const queryBuilder: any = {
@@ -366,7 +480,18 @@ describe('CashBankService account types', () => {
   });
 });
 
-function createTransactionHarness(options: { account?: any; existingJournal?: any; postJournal?: any } = {}) {
+function createTransactionHarness(options: {
+  account?: any;
+  existingJournal?: any;
+  postJournal?: any;
+  contra?: any;
+  salaryPayment?: any;
+  payrollItem?: any;
+  payrollRun?: any;
+  paymentJournal?: any;
+  previousRefunds?: any[];
+  refundJournals?: any[];
+} = {}) {
   const account = options.account || {
     id: 'cash-account',
     account_name: 'Cash',
@@ -375,7 +500,7 @@ function createTransactionHarness(options: { account?: any; existingJournal?: an
     is_active: true,
     ledger_account: { id: 'cash-ledger', is_active: true, account_type: 'ASSET' },
   };
-  const contra = { id: 'revenue-ledger', is_active: true, account_type: 'INCOME' };
+  const contra = options.contra || { id: 'revenue-ledger', is_active: true, account_type: 'INCOME' };
   const accountQueryBuilder: any = {
     setLock: () => accountQueryBuilder,
     where: () => accountQueryBuilder,
@@ -390,7 +515,12 @@ function createTransactionHarness(options: { account?: any; existingJournal?: an
     addSelect: () => ledgerQueryBuilder,
     getRawOne: async () => ({ debit: 100, credit: 0 }),
   };
-  const journalRepository = { findOne: vi.fn(async () => options.existingJournal || null) };
+  const journalRepository = {
+    findOne: vi.fn(async ({ where }: any) =>
+      where.id ? options.paymentJournal || null : options.existingJournal || null,
+    ),
+    find: vi.fn(async () => options.refundJournals ?? []),
+  };
   const manager: any = {
     getRepository: (entity: any) => entity === CashBankAccount
       ? { createQueryBuilder: () => accountQueryBuilder }
@@ -398,6 +528,17 @@ function createTransactionHarness(options: { account?: any; existingJournal?: an
         ? { findOne: vi.fn(async ({ where }: any) => where.id === contra.id ? contra : account.ledger_account) }
         : entity === JournalEntry
           ? journalRepository
+          : entity === AccountTransaction
+            ? {
+                find: vi.fn(async () => options.previousRefunds ?? []),
+                findOne: vi.fn(async () => null),
+              }
+            : entity === SalaryPayment
+              ? { findOne: vi.fn(async () => options.salaryPayment || null) }
+              : entity === PayrollItem
+                ? { findOne: vi.fn(async () => options.payrollItem || null) }
+                : entity === PayrollRun
+                  ? { findOne: vi.fn(async () => options.payrollRun || null) }
           : entity === JournalEntryLine
             ? { createQueryBuilder: () => ledgerQueryBuilder }
             : {},
@@ -430,6 +571,169 @@ function createTransactionHarness(options: { account?: any; existingJournal?: an
 
 describe('CashBankService transaction safety', () => {
   const date = new Date('2026-04-01');
+
+  it.each([AccountTransactionType.RECEIPT, AccountTransactionType.PAYMENT])(
+    'requires the payroll workflow for unlinked Salary Payable %s entries',
+    async (type) => {
+      const { service, accountingService } = createTransactionHarness({
+        contra: {
+          id: 'salary-payable-ledger',
+          code: '2200',
+          is_active: true,
+          account_type: 'LIABILITY',
+        },
+      });
+
+      await expect(
+        service.postTransaction(
+          'cash-account',
+          type,
+          'salary-payable-ledger',
+          50,
+          date,
+          'Unlinked salary transaction',
+          'salary-unlinked-key',
+          'user-1',
+        ),
+      ).rejects.toThrow('Salary payable transactions must use payroll payment');
+      expect(accountingService.postJournalEntry).not.toHaveBeenCalled();
+    },
+  );
+
+  it('records an eligible salary refund against its payment and remaining amount', async () => {
+    const salaryPayment = {
+      id: 'salary-payment-1',
+      amount: 100,
+      journal_entry_id: 'salary-payment-journal',
+    };
+    const { service, account, manager, accountingService } =
+      createTransactionHarness({
+        contra: {
+          id: 'salary-payable-ledger',
+          code: '2200',
+          is_active: true,
+          account_type: 'LIABILITY',
+        },
+        salaryPayment,
+        payrollItem: { id: 'payroll-item-1', payroll_run_id: 'payroll-run-1' },
+        payrollRun: { id: 'payroll-run-1', status: PayrollStatus.PARTIALLY_PAID },
+        paymentJournal: {
+          id: 'salary-payment-journal',
+          status: JournalStatus.POSTED,
+          source_type: JournalSourceType.PAYROLL,
+          source_id: salaryPayment.id,
+          reversed_by_id: null,
+        },
+        previousRefunds: [
+          {
+            salary_payment_id: salaryPayment.id,
+            transaction_type: AccountTransactionType.RECEIPT,
+            amount: 20,
+            reference_type: 'JOURNAL',
+            reference_id: 'previous-refund-journal',
+          },
+        ],
+        refundJournals: [
+          {
+            id: 'previous-refund-journal',
+            status: JournalStatus.POSTED,
+            reversed_by_id: null,
+          },
+        ],
+      });
+
+    const result = await service.postTransaction(
+      'cash-account',
+      AccountTransactionType.RECEIPT,
+      'salary-payable-ledger',
+      80,
+      date,
+      'Salary refund',
+      'salary-refund-key',
+      'user-1',
+      salaryPayment.id,
+    );
+
+    expect(result.transaction.salary_payment_id).toBe(salaryPayment.id);
+    expect(account.current_balance).toBe(180);
+    expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+    expect(accountingService.postJournalEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source_type: JournalSourceType.MANUAL,
+        lines: [
+          { account_id: 'cash-ledger', debit: 80, credit: 0 },
+          {
+            account_id: 'salary-payable-ledger',
+            debit: 0,
+            credit: 80,
+          },
+        ],
+      }),
+      manager,
+    );
+    expect(manager.create).toHaveBeenCalledWith(
+      AccountTransaction,
+      expect.objectContaining({ salary_payment_id: salaryPayment.id }),
+    );
+  });
+
+  it('rejects a salary refund that exceeds the unrefunded payment amount', async () => {
+    const salaryPayment = {
+      id: 'salary-payment-1',
+      amount: 100,
+      journal_entry_id: 'salary-payment-journal',
+    };
+    const { service, accountingService, manager } = createTransactionHarness({
+      contra: {
+        id: 'salary-payable-ledger',
+        code: '2200',
+        is_active: true,
+        account_type: 'LIABILITY',
+      },
+      salaryPayment,
+      payrollItem: { id: 'payroll-item-1', payroll_run_id: 'payroll-run-1' },
+      payrollRun: { id: 'payroll-run-1', status: PayrollStatus.PAID },
+      paymentJournal: {
+        id: 'salary-payment-journal',
+        status: JournalStatus.POSTED,
+        source_type: JournalSourceType.PAYROLL,
+        source_id: salaryPayment.id,
+        reversed_by_id: null,
+      },
+      previousRefunds: [
+        {
+          salary_payment_id: salaryPayment.id,
+          transaction_type: AccountTransactionType.RECEIPT,
+          amount: 20,
+          reference_type: 'JOURNAL',
+          reference_id: 'previous-refund-journal',
+        },
+      ],
+      refundJournals: [
+        {
+          id: 'previous-refund-journal',
+          status: JournalStatus.POSTED,
+          reversed_by_id: null,
+        },
+      ],
+    });
+
+    await expect(
+      service.postTransaction(
+        'cash-account',
+        AccountTransactionType.RECEIPT,
+        'salary-payable-ledger',
+        80.01,
+        date,
+        'Over-refund',
+        'salary-refund-over-key',
+        'user-1',
+        salaryPayment.id,
+      ),
+    ).rejects.toThrow('cannot exceed the remaining unrefunded');
+    expect(accountingService.postJournalEntry).not.toHaveBeenCalled();
+    expect(manager.save).not.toHaveBeenCalled();
+  });
 
   it.each([
     [AccountTransactionType.RECEIPT, 150, 250],

@@ -96,7 +96,17 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
   const dataSource = {
     transaction: vi.fn(
       <T>(callback: (manager: typeof transactionManager) => Promise<T>) => {
-        const result = transactionTail.then(() => callback(transactionManager));
+        const result = transactionTail.then(async () => {
+          const previous = saved
+            ? Object.assign(new EmployeeSalaryAdvance(), saved)
+            : null;
+          try {
+            return await callback(transactionManager);
+          } catch (error) {
+            saved = previous;
+            throw error;
+          }
+        });
         transactionTail = result.then(
           () => undefined,
           () => undefined,
@@ -123,10 +133,17 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
     ),
   };
 
+  const auditService = {
+    log: vi.fn(async () => ({ id: 'audit-log-id' })),
+  };
+  const notificationsService = {
+    notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined),
+  };
   const service = new SalaryAdvancesService(
     advanceRepository as never,
     dataSource as never,
-    { notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined) } as never,
+    notificationsService as never,
+    auditService as never,
   );
 
   const createSavedAgreement = () => {
@@ -153,6 +170,8 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
     advanceRepository,
     dataSource,
     transactionManager,
+    auditService,
+    notificationsService,
     transitionQueryBuilder,
     getSaved: () => saved,
     createSavedAgreement,
@@ -171,10 +190,12 @@ async function expectOneConflict(results: PromiseSettledResult<unknown>[]) {
 
 describe('SalaryAdvancesService', () => {
   it('creates a pending agreement with derived final month and initial balances', async () => {
-    const { service, transactionManager } = createHarness();
+    const { service, transactionManager, auditService } = createHarness();
 
     const result = await service.create(
       validDto({ reason: '  Emergency expense  ' }),
+      'requester-id',
+      { name: 'Accountant', role: 'ACCOUNTANT' },
     );
 
     expect(result.status).toBe(SalaryAdvanceStatus.PENDING_APPROVAL);
@@ -193,6 +214,24 @@ describe('SalaryAdvancesService', () => {
       where: { id: employeeId },
       lock: { mode: 'pessimistic_write' },
     });
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: 'requester-id',
+        action: 'CREATE_SALARY_ADVANCE',
+        entity_type: 'EMPLOYEE_PAYROLL',
+        entity_id: result.id,
+        new_values: expect.objectContaining({
+          payroll_period: '2026-12',
+          user_name: 'Accountant',
+          user_role: 'ACCOUNTANT',
+          operation_result: 'SUCCESS',
+        }),
+      }),
+      transactionManager,
+    );
+    const auditPayload = JSON.stringify(auditService.log.mock.calls[0]?.[0]);
+    expect(auditPayload).not.toContain('Emergency expense');
+    expect(auditPayload).not.toContain('1000');
   });
 
   it.each([
@@ -208,6 +247,19 @@ describe('SalaryAdvancesService', () => {
     );
 
     expect(transactionManager.save).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a salary advance when its audit record fails', async () => {
+    const { service, auditService, getSaved, notificationsService } =
+      createHarness();
+    auditService.log.mockRejectedValueOnce(new Error('audit unavailable'));
+
+    await expect(
+      service.create(validDto(), 'requester-id'),
+    ).rejects.toThrow('audit unavailable');
+
+    expect(getSaved()).toBeNull();
+    expect(notificationsService.notifyOtherRoleSafely).not.toHaveBeenCalled();
   });
 
   it('rejects inconsistent instalments and monthly recovery above the balance', async () => {
@@ -370,12 +422,16 @@ describe('SalaryAdvancesService', () => {
       dataSource,
       transactionManager,
       transitionQueryBuilder,
+      auditService,
     } = createHarness();
 
     createSavedAgreement();
 
     const results = await Promise.allSettled([
-      service.approve(advanceId, 'approver-id'),
+      service.approve(advanceId, 'approver-id', {
+        name: 'CEO Administrator',
+        role: 'CEO',
+      }),
       service.approve(advanceId, 'other-approver'),
     ]);
 
@@ -407,10 +463,32 @@ describe('SalaryAdvancesService', () => {
     });
 
     expect(getSaved()?.advance_amount).toBe(1000);
+    expect(auditService.log).toHaveBeenCalledOnce();
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'APPROVE_SALARY_ADVANCE',
+        entity_type: 'EMPLOYEE_PAYROLL',
+        entity_id: advanceId,
+        old_values: { status: SalaryAdvanceStatus.PENDING_APPROVAL },
+        new_values: expect.objectContaining({
+          status: SalaryAdvanceStatus.APPROVED,
+          user_name: 'CEO Administrator',
+          user_role: 'CEO',
+          operation_result: 'SUCCESS',
+        }),
+      }),
+      transactionManager,
+    );
   });
 
   it('records rejector identity and time and rejects concurrent duplicate rejections', async () => {
-    const { service, createSavedAgreement, getSaved } = createHarness();
+    const {
+      service,
+      createSavedAgreement,
+      getSaved,
+      auditService,
+      transactionManager,
+    } = createHarness();
 
     createSavedAgreement();
 
@@ -424,6 +502,17 @@ describe('SalaryAdvancesService', () => {
     expect(getSaved()?.status).toBe(SalaryAdvanceStatus.REJECTED);
     expect(getSaved()?.rejected_by_id).toBe('rejector-id');
     expect(getSaved()?.rejected_at).toBeInstanceOf(Date);
+    expect(auditService.log).toHaveBeenCalledOnce();
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'REJECT_SALARY_ADVANCE',
+        old_values: { status: SalaryAdvanceStatus.PENDING_APPROVAL },
+        new_values: expect.objectContaining({
+          status: SalaryAdvanceStatus.REJECTED,
+        }),
+      }),
+      transactionManager,
+    );
   });
 
   it('rejects concurrent duplicate activation, cancellation, and completion', async () => {
@@ -438,6 +527,10 @@ describe('SalaryAdvancesService', () => {
     );
 
     expect(approvedHarness.getSaved()?.status).toBe(SalaryAdvanceStatus.ACTIVE);
+    expect(approvedHarness.auditService.log).toHaveBeenCalledOnce();
+    expect(approvedHarness.auditService.log.mock.calls[0]?.[0]).toMatchObject({
+      action: 'ACTIVATE_SALARY_ADVANCE',
+    });
 
     const pendingHarness = createHarness();
     pendingHarness.createSavedAgreement();
@@ -450,6 +543,10 @@ describe('SalaryAdvancesService', () => {
     );
 
     expect(pendingHarness.getSaved()?.status).toBe(SalaryAdvanceStatus.CANCELLED);
+    expect(pendingHarness.auditService.log).toHaveBeenCalledOnce();
+    expect(pendingHarness.auditService.log.mock.calls[0]?.[0]).toMatchObject({
+      action: 'CANCEL_SALARY_ADVANCE',
+    });
 
     const activeHarness = createHarness(SalaryAdvanceStatus.ACTIVE);
     activeHarness.createSavedAgreement();
@@ -465,5 +562,9 @@ describe('SalaryAdvancesService', () => {
     );
 
     expect(activeHarness.getSaved()?.status).toBe(SalaryAdvanceStatus.COMPLETED);
+    expect(activeHarness.auditService.log).toHaveBeenCalledOnce();
+    expect(activeHarness.auditService.log.mock.calls[0]?.[0]).toMatchObject({
+      action: 'COMPLETE_SALARY_ADVANCE',
+    });
   });
 });

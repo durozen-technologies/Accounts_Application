@@ -1,6 +1,7 @@
 
-import * as dotenv from 'dotenv';
-dotenv.config();
+import { getRequiredEnv, loadRootEnv } from '../../config/root-env';
+
+loadRootEnv();
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 import { DataSource, In } from 'typeorm';
 import { Customer } from './entities/customer.entity';
@@ -59,13 +60,23 @@ async function runTests() {
   console.log('🚀 DUROZEN ACCOUNTS — CUSTOMER MANAGEMENT 20-SCENARIO VERIFICATION');
   console.log('================================================================\n');
 
+  const dbPort = Number(getRequiredEnv('DB_PORT'));
+  if (!Number.isInteger(dbPort) || dbPort <= 0) {
+    throw new Error('DB_PORT must be a positive integer.');
+  }
+  const dbSsl = getRequiredEnv('DB_SSL').toLowerCase();
+  if (dbSsl !== 'true' && dbSsl !== 'false') {
+    throw new Error('DB_SSL must be true or false.');
+  }
+
   const dataSource = new DataSource({
     type: 'postgres',
-    host: process.env.DB_HOST || 'localhost',
-    port: Number(process.env.DB_PORT) || 5432,
-    username: process.env.DB_USER || 'postgres',
-    password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'S_Account_db',
+    host: getRequiredEnv('DB_HOST'),
+    port: dbPort,
+    username: getRequiredEnv('DB_USER'),
+    password: getRequiredEnv('DB_PASSWORD'),
+    database: getRequiredEnv('DB_NAME'),
+    ssl: dbSsl === 'true' ? { rejectUnauthorized: true } : false,
     entities: [__dirname + '/../../**/*.entity.{ts,js}'],
     synchronize: false,
   });

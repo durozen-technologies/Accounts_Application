@@ -149,4 +149,45 @@ describe('ReversalPermissionGuard', () => {
       } as any),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
+
+  it('allows and denies Employee Payroll reversal from the persisted permission value', async () => {
+    const { ReversalPermissionGuard } = await import('./guards/reversal-permission.guard');
+    const { ForbiddenException } = await import('@nestjs/common');
+    const { ReversalPage } = await import('../../shared/enums/reversal-page.enum');
+    const reflector = {
+      getAllAndOverride: vi.fn(() => ReversalPage.EMPLOYEE_PAYROLL),
+    };
+    const makeContext = () => ({
+      switchToHttp: () => ({
+        getRequest: () => ({
+          user: { id: 'accountant-id', role: Role.ACCOUNTANT },
+        }),
+      }),
+      getHandler: () => ({}),
+      getClass: () => ({}),
+    }) as any;
+    const enabledGuard = new ReversalPermissionGuard(
+      reflector as any,
+      {
+        isInitialized: true,
+        query: vi.fn(async () => [
+          { reversal_page_permissions: { EMPLOYEE_PAYROLL: true } },
+        ]),
+      } as any,
+    );
+    await expect(enabledGuard.canActivate(makeContext())).resolves.toBe(true);
+
+    const disabledGuard = new ReversalPermissionGuard(
+      reflector as any,
+      {
+        isInitialized: true,
+        query: vi.fn(async () => [
+          { reversal_page_permissions: { EMPLOYEE_PAYROLL: false } },
+        ]),
+      } as any,
+    );
+    await expect(
+      disabledGuard.canActivate(makeContext()),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
 });

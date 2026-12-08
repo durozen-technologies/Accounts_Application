@@ -27,7 +27,10 @@ import {
   InactivePeriodHistoryInputDto,
   ResolveEmploymentHistoryDto,
 } from './dto/resolve-employment-history.dto';
-import { AuditService } from '../audit/audit.service';
+import {
+  AuditActorContext,
+  AuditService,
+} from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 const EMPLOYEE_CODE_SEQUENCE = 'public.employees_employee_code_seq';
@@ -431,6 +434,7 @@ export class EmployeesService {
     id: string,
     data: ResolveEmploymentHistoryDto,
     userId: string,
+    actor?: AuditActorContext,
   ) {
     const result = await this.dataSource.transaction(async (manager) => {
       const employee = await manager.findOne(Employee, {
@@ -454,6 +458,9 @@ export class EmployeesService {
         );
       }
 
+      const previousTerminationDate = employee.termination_effective_date
+        ? dateOnly(employee.termination_effective_date)
+        : null;
       const terminationDate = data.termination_effective_date ?? null;
       if (
         employee.status === EmployeeStatus.TERMINATED &&
@@ -509,9 +516,27 @@ export class EmployeesService {
           action: 'RESOLVE_EMPLOYEE_EMPLOYMENT_HISTORY',
           entity_type: 'EMPLOYEE',
           entity_id: employee.id,
+          old_values: {
+            employment_history_complete: false,
+            termination_effective_date: previousTerminationDate,
+            inactive_periods: [],
+          },
           new_values: {
-            inactive_period_count: savedPeriods.length,
+            employment_history_complete: true,
             termination_effective_date: terminationDate,
+            inactive_periods: savedPeriods.map((period) => ({
+              inactive_from: dateOnly(period.inactive_from),
+              inactive_to: period.inactive_to
+                ? dateOnly(period.inactive_to)
+                : null,
+              reactivation_date: period.reactivation_date
+                ? dateOnly(period.reactivation_date)
+                : null,
+              inactive_type: period.inactive_type,
+            })),
+            ...(actor?.name ? { user_name: actor.name } : {}),
+            ...(actor?.role ? { user_role: actor.role } : {}),
+            operation_result: 'SUCCESS',
           },
         },
         manager,

@@ -20,6 +20,10 @@ import {
 import { EmployeeSalaryAdvance } from './entities/employee-salary-advance.entity';
 import { SalaryAdvanceStatus } from './salary-advance-status.enum';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  AuditActorContext,
+  AuditService,
+} from '../audit/audit.service';
 
 @Injectable()
 export class SalaryAdvancesService {
@@ -28,11 +32,13 @@ export class SalaryAdvancesService {
     private readonly advanceRepository: Repository<EmployeeSalaryAdvance>,
     private readonly dataSource: DataSource,
     private readonly notificationsService: NotificationsService,
+    private readonly auditService: AuditService,
   ) {}
 
   async create(
     dto: CreateSalaryAdvanceDto,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     const expectedFinalMonth = this.validateTerms(dto);
 
@@ -84,6 +90,31 @@ export class SalaryAdvancesService {
       });
 
       const saved = await manager.save(advance);
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: 'CREATE_SALARY_ADVANCE',
+          entity_type: 'EMPLOYEE_PAYROLL',
+          entity_id: saved.id,
+          old_values: null,
+          new_values: {
+            employee_salary_advance_id: saved.id,
+            employee_id: saved.employee_id,
+            payroll_period: saved.recovery_start_month,
+            payroll_reference_number: saved.id,
+            request_date: saved.request_date,
+            recovery_start_month: saved.recovery_start_month,
+            expected_final_recovery_month:
+              saved.expected_final_recovery_month,
+            number_of_instalments: saved.number_of_instalments,
+            status: saved.status,
+            ...(actor?.name ? { user_name: actor.name } : {}),
+            ...(actor?.role ? { user_role: actor.role } : {}),
+            operation_result: 'SUCCESS',
+          },
+        },
+        manager,
+      );
       return saved.id;
     });
 
@@ -118,6 +149,7 @@ export class SalaryAdvancesService {
   async approve(
     id: string,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     return this.transition(
       id,
@@ -128,6 +160,8 @@ export class SalaryAdvancesService {
         advance.approved_by_id = userId;
         advance.approved_at = new Date();
       },
+      'APPROVE_SALARY_ADVANCE',
+      actor,
       {
         title: 'Salary Advance Approved',
         type: 'SALARY_ADVANCE_APPROVED',
@@ -141,6 +175,7 @@ export class SalaryAdvancesService {
   async reject(
     id: string,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     return this.transition(
       id,
@@ -151,6 +186,8 @@ export class SalaryAdvancesService {
         advance.rejected_by_id = userId;
         advance.rejected_at = new Date();
       },
+      'REJECT_SALARY_ADVANCE',
+      actor,
       {
         title: 'Salary Advance Rejected',
         type: 'SALARY_ADVANCE_REJECTED',
@@ -164,6 +201,7 @@ export class SalaryAdvancesService {
   async activate(
     id: string,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     return this.transition(
       id,
@@ -172,6 +210,8 @@ export class SalaryAdvancesService {
         this.requireStatus(advance, SalaryAdvanceStatus.APPROVED);
         advance.status = SalaryAdvanceStatus.ACTIVE;
       },
+      'ACTIVATE_SALARY_ADVANCE',
+      actor,
       {
         title: 'Salary Advance Activated',
         type: 'SALARY_ADVANCE_ACTIVATED',
@@ -185,6 +225,7 @@ export class SalaryAdvancesService {
   async cancel(
     id: string,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     return this.transition(
       id,
@@ -201,6 +242,8 @@ export class SalaryAdvancesService {
 
         advance.status = SalaryAdvanceStatus.CANCELLED;
       },
+      'CANCEL_SALARY_ADVANCE',
+      actor,
       {
         title: 'Salary Advance Cancelled',
         type: 'SALARY_ADVANCE_CANCELLED',
@@ -214,6 +257,7 @@ export class SalaryAdvancesService {
   async complete(
     id: string,
     userId: string,
+    actor?: AuditActorContext,
   ): Promise<EmployeeSalaryAdvanceResponse> {
     return this.transition(
       id,
@@ -229,6 +273,8 @@ export class SalaryAdvancesService {
 
         advance.status = SalaryAdvanceStatus.COMPLETED;
       },
+      'COMPLETE_SALARY_ADVANCE',
+      actor,
       {
         title: 'Salary Advance Completed',
         type: 'SALARY_ADVANCE_COMPLETED',
@@ -243,6 +289,8 @@ export class SalaryAdvancesService {
     id: string,
     userId: string,
     change: (advance: EmployeeSalaryAdvance) => void,
+    auditAction: string,
+    actor: AuditActorContext | undefined,
     notification: {
       title: string;
       type: string;
@@ -261,15 +309,35 @@ export class SalaryAdvancesService {
         throw new NotFoundException('Salary advance not found');
       }
 
+      const oldStatus = advance.status;
       advance.employee = await manager.findOne(Employee, {
         where: { id: advance.employee_id },
       });
 
       change(advance);
 
-      return toEmployeeSalaryAdvanceResponse(
-        await manager.save(advance),
+      const savedAdvance = await manager.save(advance);
+      await this.auditService.log(
+        {
+          user_id: userId,
+          action: auditAction,
+          entity_type: 'EMPLOYEE_PAYROLL',
+          entity_id: savedAdvance.id,
+          old_values: { status: oldStatus },
+          new_values: {
+            employee_salary_advance_id: savedAdvance.id,
+            employee_id: savedAdvance.employee_id,
+            payroll_period: savedAdvance.recovery_start_month,
+            payroll_reference_number: savedAdvance.id,
+            status: savedAdvance.status,
+            ...(actor?.name ? { user_name: actor.name } : {}),
+            ...(actor?.role ? { user_role: actor.role } : {}),
+            operation_result: 'SUCCESS',
+          },
+        },
+        manager,
       );
+      return toEmployeeSalaryAdvanceResponse(savedAdvance);
     });
 
     await this.notificationsService.notifyOtherRoleSafely(userId, {

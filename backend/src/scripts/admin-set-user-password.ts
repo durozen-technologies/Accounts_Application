@@ -1,5 +1,7 @@
 
-import 'dotenv/config';
+import { getRequiredEnv, loadRootEnv } from '../config/root-env';
+
+loadRootEnv();
 
 import { createInterface } from 'readline/promises';
 import { stdin, stdout } from 'process';
@@ -12,13 +14,23 @@ import { AuditLog } from '../modules/audit/entities/audit-log.entity';
 import { Role } from '../shared/enums/role.enum';
 import { UserStatus } from '../shared/enums/user-status.enum';
 
+const dbPort = Number(getRequiredEnv('DB_PORT'));
+const dbSsl = getRequiredEnv('DB_SSL').toLowerCase();
+if (!Number.isInteger(dbPort) || dbPort < 1 || dbPort > 65535) {
+  throw new Error('DB_PORT must be a valid TCP port.');
+}
+if (!['true', 'false'].includes(dbSsl)) {
+  throw new Error('DB_SSL must be true or false.');
+}
+
 const dataSource = new DataSource({
   type: 'postgres',
-  host: process.env.DB_HOST || 'localhost',
-  port: Number(process.env.DB_PORT || 5432),
-  username: process.env.DB_USER || 'postgres',
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME || 'S_Account_db',
+  host: getRequiredEnv('DB_HOST'),
+  port: dbPort,
+  username: getRequiredEnv('DB_USER'),
+  password: getRequiredEnv('DB_PASSWORD'),
+  database: getRequiredEnv('DB_NAME'),
+  ssl: dbSsl === 'true' ? { rejectUnauthorized: true } : false,
   entities: [User, AuditLog],
   synchronize: false,
   logging: false,
@@ -82,7 +94,7 @@ async function main() {
   try {
     if (!process.env.DB_PASSWORD) {
       throw new Error(
-        'DB_PASSWORD is missing from backend/.env',
+        'DB_PASSWORD is missing from the repository root .env',
       );
     }
 

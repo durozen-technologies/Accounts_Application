@@ -1,4 +1,4 @@
-﻿require("dotenv").config({ path: "./backend/.env" });
+require("dotenv").config({ path: require("node:path").join(__dirname, ".env") });
 
 const { Client } = require("pg");
 

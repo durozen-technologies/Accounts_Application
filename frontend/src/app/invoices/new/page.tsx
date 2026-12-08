@@ -186,7 +186,10 @@ export default function NewInvoicePage() {
     let active = true;
     api.get("/customers")
       .then((res) => {
-        if (active) setCustomers(res.data.data || []);
+        if (!Array.isArray(res.data?.data)) {
+          throw new Error('Customers response has an invalid structure.');
+        }
+        if (active) setCustomers(res.data.data);
       })
       .catch((err: unknown) => {
         if (!active) return;

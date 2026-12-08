@@ -76,11 +76,16 @@ export class EmployeesController {
 
   @Post(':id/employment-history/resolve')
   resolveEmploymentHistory(
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string; name: string; role: Role },
     @Param('id') id: string,
     @Body() dto: ResolveEmploymentHistoryDto,
   ) {
-    return this.employeesService.resolveEmploymentHistory(id, dto, user.id);
+    return this.employeesService.resolveEmploymentHistory(
+      id,
+      dto,
+      user.id,
+      user,
+    );
   }
 
   @Put(':id/employment-status')

@@ -1,11 +1,15 @@
 'use client';
 
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useState, useMemo } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
-import api from '../../lib/api';
+import api, { getApiErrorMessage } from '../../lib/api';
 import { hasValidGSTINChecksum } from '../../lib/gstin';
+import {
+  filterCustomerLedgerRows,
+  formatCustomerLedgerBalance,
+} from './customer-ledger-utils';
 
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -338,6 +342,7 @@ export default function CustomersPage() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [customersError, setCustomersError] = useState('');
 
   // Form State
   const [form, setForm] = useState<CustomerForm>({ ...EMPTY_FORM });
@@ -363,46 +368,36 @@ export default function CustomersPage() {
   const [receivablesPage, setReceivablesPage] = useState(1);
   const receivablesPageSize = 10;
 
-  // Ledger Date & Financial Year Filters
+  // Ledger Date Filters
   const [ledgerStartDate, setLedgerStartDate] = useState('');
   const [ledgerEndDate, setLedgerEndDate] = useState('');
-  const [ledgerFyFilter, setLedgerFyFilter] = useState('ALL');
 
   // --------------------------------------------------
   // LOAD CUSTOMERS
   // --------------------------------------------------
-  const loadCustomers = async () => {
+  const loadCustomers = useCallback(async () => {
+    setLoading(true);
+    setCustomersError('');
     try {
       const res = await api.get('/customers');
       const result = res.data?.data;
-      setCustomers(Array.isArray(result) ? result : result?.customers || []);
+      const data = Array.isArray(result) ? result : result?.customers;
+      if (!Array.isArray(data)) {
+        throw new Error('Customer response has an invalid structure.');
+      }
+      setCustomers(data);
     } catch (err) {
-      console.error('Customer loading error:', err);
-      setCustomers([]);
+      setCustomersError(
+        getApiErrorMessage(err, 'Customer records could not be loaded.'),
+      );
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    let active = true;
-    void api.get('/customers')
-      .then((res) => {
-        if (!active) return;
-        const result = res.data?.data;
-        setCustomers(Array.isArray(result) ? result : result?.customers || []);
-      })
-      .catch((err: unknown) => {
-        console.error('Customer loading error:', err);
-        if (active) setCustomers([]);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    void loadCustomers();
+  }, [loadCustomers]);
 
   // --------------------------------------------------
   // FORM HELPERS & STRICT VALIDATION
@@ -650,28 +645,20 @@ export default function CustomersPage() {
     setFormError('');
     setFieldErrors({});
     setTouched({});
-    if (customer.gstin && customer.gstin.length === 15) {
-      setGstVerificationStatus('VERIFIED');
-      setGstVerifiedData({
-        gstin: customer.gstin,
-        legalName: customer.business_name || customer.name,
-        tradeName: customer.name,
-        status: 'Active Regular Taxpayer',
-        state: customer.state,
-      });
-      setGstVerificationMessage('Verified on GST Portal: Active Regular Taxpayer');
-    } else {
-      setGstVerificationStatus('IDLE');
-      setGstVerifiedData(null);
-      setGstVerificationMessage('');
-    }
+    setGstVerificationStatus('IDLE');
+    setGstVerifiedData(null);
+    setGstVerificationMessage(
+      customer.gstin
+        ? 'GSTIN is saved but has not been verified through a live portal service.'
+        : '',
+    );
     setShowCreateModal(true);
   };
 
   // --------------------------------------------------
   // GST PORTAL VERIFICATION
   // --------------------------------------------------
-  const handleVerifyGstin = async () => {
+  const handleVerifyGstin = () => {
     const cleanGstin = (form.gstin || '').trim().toUpperCase();
     if (cleanGstin.length !== 15) {
       alert('Please enter a full 15-character GSTIN before verifying on the GST Portal.');
@@ -686,56 +673,11 @@ export default function CustomersPage() {
       return;
     }
 
-    setGstVerificationStatus('VERIFYING');
-    setGstVerificationMessage('Querying Goods and Services Tax Network (GSTN) Portal...');
-
-    // Simulate verified GST portal response
-    await new Promise((resolve) => setTimeout(resolve, 600));
-
-    const statePrefix = cleanGstin.slice(0, 2);
-    const matchedState = INDIAN_STATES.find((s) => s.code === statePrefix);
-    const pan = cleanGstin.slice(2, 12);
-    const entityTypeChar = cleanGstin[5];
-    const entityTypeNames: Record<string, string> = {
-      C: 'Company (Private Limited / Public Limited)',
-      P: 'Individual / Proprietorship',
-      H: 'Hindu Undivided Family (HUF)',
-      F: 'Partnership / Limited Liability Partnership (LLP)',
-      A: 'Association of Persons (AOP)',
-      T: 'Trust',
-      B: 'Body of Individuals (BOI)',
-      L: 'Local Authority',
-      J: 'Artificial Juridical Person',
-      G: 'Government Authority',
-    };
-
-    const derivedTrade = form.businessName || form.name || `Enterprise (${matchedState?.name || 'India'})`;
-    const verifiedResult = {
-      gstin: cleanGstin,
-      legalName: form.businessName || form.name || `${derivedTrade} Pvt Ltd`,
-      tradeName: derivedTrade,
-      status: 'Active Regular Taxpayer',
-      taxpayerType: 'Taxpayer (Regular)',
-      state: matchedState?.name || 'Tamil Nadu',
-      stateCode: statePrefix,
-      panNumber: pan,
-      entityType: entityTypeNames[entityTypeChar] || 'Registered Commercial Entity',
-      registrationDate: '01/07/2017',
-    };
-
-    setGstVerifiedData(verifiedResult);
-    setGstVerificationStatus('VERIFIED');
-    setGstVerificationMessage('✓ GST Portal Verified: Active Regular Taxpayer');
-
-    // Auto-populate state and state code if empty
-    if (!form.stateCode && matchedState) {
-      setForm((prev) => ({
-        ...prev,
-        state: matchedState.name,
-        stateCode: matchedState.code,
-      }));
-      setStateSearch(matchedState.name);
-    }
+    setGstVerifiedData(null);
+    setGstVerificationStatus('FAILED');
+    setGstVerificationMessage(
+      'Live GST portal verification is unavailable. The GSTIN passed structural validation only and was not verified.',
+    );
   };
 
   const handleApplyGstDetails = () => {
@@ -863,11 +805,25 @@ export default function CustomersPage() {
     setLedgerLoading(true);
     setLedgerStartDate('');
     setLedgerEndDate('');
-    setLedgerFyFilter('ALL');
 
     try {
       const res = await api.get(`/customers/${customer.id}/ledger`);
-      setCustomerLedger(res.data?.data || null);
+      const data = res.data?.data;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !data.summary ||
+        typeof data.summary !== 'object' ||
+        !data.ageing ||
+        typeof data.ageing !== 'object' ||
+        !Array.isArray(data.invoices) ||
+        !Array.isArray(data.payments) ||
+        !Array.isArray(data.credit_notes) ||
+        !Array.isArray(data.ledger)
+      ) {
+        throw new Error('Customer ledger response has an invalid structure.');
+      }
+      setCustomerLedger(data);
     } catch (err: unknown) {
       console.error('Customer ledger error:', err);
       setProfileError(getErrorMessage(err));
@@ -1060,24 +1016,14 @@ export default function CustomersPage() {
   );
   const rawLedgerRows = ledger.ledger || EMPTY_LEDGER_ROWS;
 
-  // Filtered Ledger Rows by Date & FY
+  // Filtered Ledger Rows by Date
   const filteredLedgerRows = useMemo(() => {
-    return rawLedgerRows.filter((row) => {
-      const rowDate = new Date(row.date).getTime();
-      if (ledgerStartDate && rowDate < new Date(ledgerStartDate).getTime()) {
-        return false;
-      }
-      if (ledgerEndDate && rowDate > new Date(ledgerEndDate).getTime() + 86400000) {
-        return false;
-      }
-      if (ledgerFyFilter === '2026-27') {
-        const fyStart = new Date('2026-04-01').getTime();
-        const fyEnd = new Date('2027-03-31T23:59:59').getTime();
-        if (rowDate < fyStart || rowDate > fyEnd) return false;
-      }
-      return true;
-    });
-  }, [rawLedgerRows, ledgerStartDate, ledgerEndDate, ledgerFyFilter]);
+    return filterCustomerLedgerRows(
+      rawLedgerRows,
+      ledgerStartDate,
+      ledgerEndDate,
+    );
+  }, [rawLedgerRows, ledgerStartDate, ledgerEndDate]);
 
   const uniqueStates = useMemo(() => {
     const set = new Set<string>();
@@ -1259,6 +1205,20 @@ export default function CustomersPage() {
             </div>
           </div>
 
+          {customersError && (
+            <div className="flex flex-col gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 sm:flex-row sm:items-center sm:justify-between">
+              <p role="alert">{customersError}</p>
+              <button
+                type="button"
+                onClick={() => void loadCustomers()}
+                disabled={loading}
+                className="font-bold underline disabled:opacity-60"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* PHASE 3: CUSTOMER LIST DATA TABLE WITH ALL 13 REQUIRED COLUMNS */}
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-xs">
             <div className="flex flex-col justify-between gap-2 border-b border-[#e8edf3] bg-[#fcfdfe] px-4 py-3 sm:flex-row sm:items-center sm:px-5">
@@ -1384,7 +1344,11 @@ export default function CustomersPage() {
                   {paginatedCustomers.length === 0 ? (
                     <tr>
                       <td colSpan={14} className="py-14 text-center text-[#8993a5]">
-                        {loading ? 'Loading customer directory...' : 'No customers found matching search criteria.'}
+                        {loading
+                          ? 'Loading customer directory...'
+                          : customersError
+                            ? 'Customer directory data is unavailable.'
+                            : 'No customers found matching search criteria.'}
                       </td>
                     </tr>
                   ) : (
@@ -1671,7 +1635,7 @@ export default function CustomersPage() {
               ) : (
                 <div className="space-y-5">
                   {/* Financial KPI Banner */}
-                  <div className="customer-financial-kpis grid grid-cols-2 sm:grid-cols-4 bg-[#173e48] text-white rounded-xl border border-[#42636b] overflow-hidden">
+                  <div className="customer-financial-kpis grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 bg-[#173e48] text-white rounded-xl border border-[#42636b] overflow-hidden">
                     <div className="p-3.5 border-r border-[#42636b]">
                       <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Opening Balance</span>
                       <strong className="text-lg font-bold text-white block mt-0.5">
@@ -1694,6 +1658,12 @@ export default function CustomersPage() {
                       <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Net Outstanding</span>
                       <strong className="text-lg font-bold text-white block mt-0.5">
                         {money(summary.outstanding_balance)}
+                      </strong>
+                    </div>
+                    <div className="p-3.5 border-t sm:border-t-0 sm:border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Unadjusted Customer Advance</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
+                        {money(summary.unallocated_advances)}
                       </strong>
                     </div>
                   </div>
@@ -1892,11 +1862,11 @@ export default function CustomersPage() {
                         <div>
                           <h3 className="text-sm font-bold text-[#17223a]">Customer Ledger Statement</h3>
                           <p className="text-[11px] text-[#8993a5]">
-                            Chronological journal transactions with running balance
+                            Chronological transactions with running balance. A negative balance represents customer advances, shown separately from outstanding receivables.
                           </p>
                         </div>
 
-                        {/* Date and Financial Year Filters */}
+                        {/* Date Filters */}
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <div className="flex items-center gap-1 bg-[#f6f8fb] px-2 py-1 rounded border border-[#e8edf3]">
                             <Calendar className="h-3.5 w-3.5 text-[#8993a5]" />
@@ -1915,21 +1885,11 @@ export default function CustomersPage() {
                             />
                           </div>
 
-                          <select
-                            value={ledgerFyFilter}
-                            onChange={(e) => setLedgerFyFilter(e.target.value)}
-                            className="px-2.5 py-1 rounded border border-[#e8edf3] bg-white text-xs font-semibold"
-                          >
-                            <option value="ALL">All Financial Years</option>
-                            <option value="2026-27">FY 2026-27</option>
-                          </select>
-
-                          {(ledgerStartDate || ledgerEndDate || ledgerFyFilter !== 'ALL') && (
+                          {(ledgerStartDate || ledgerEndDate) && (
                             <button
                               onClick={() => {
                                 setLedgerStartDate('');
                                 setLedgerEndDate('');
-                                setLedgerFyFilter('ALL');
                               }}
                               className="px-2 py-1 text-xs text-[#d75a67] font-semibold hover:underline"
                             >
@@ -1970,10 +1930,12 @@ export default function CustomersPage() {
                                           ? 'bg-[#e9f1ff] text-[#2769d7]'
                                           : row.type === 'CREDIT_NOTE'
                                             ? 'bg-[#fff4e5] text-[#c18a2a]'
-                                            : 'bg-[#edf6f4] text-[#1b9e76]'
+                                            : row.type === 'CUSTOMER_ADVANCE'
+                                              ? 'bg-[#fff4e5] text-[#c18a2a]'
+                                              : 'bg-[#edf6f4] text-[#1b9e76]'
                                       }`}
                                     >
-                                      {row.type}
+                                      {row.type === 'CUSTOMER_ADVANCE' ? 'CUSTOMER ADVANCE' : row.type}
                                     </span>
                                   </td>
                                   <td className="p-3 font-mono font-bold text-[#173e48]">{row.ref_number}</td>
@@ -1985,7 +1947,7 @@ export default function CustomersPage() {
                                     {Number(row.credit) > 0 ? money(row.credit) : '-'}
                                   </td>
                                   <td className="p-3 text-right font-bold text-[#173e48]">
-                                    {money(row.running_balance)}
+                                    {formatCustomerLedgerBalance(row.running_balance)}
                                   </td>
                                 </tr>
                               ))

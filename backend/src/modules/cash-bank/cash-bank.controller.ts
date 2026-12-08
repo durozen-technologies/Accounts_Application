@@ -74,7 +74,14 @@ export class CashBankController {
       body.description || '',
       body.idempotency_key,
       user.id,
+      body.salary_payment_id,
     );
+  }
+
+  @Get('salary-refunds/eligible')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  getEligibleSalaryPaymentRefunds() {
+    return this.cashBankService.getEligibleSalaryPaymentRefunds();
   }
 
   @Post('transfer')

@@ -152,7 +152,7 @@ export class UsersController {
     @Param('id') id: string,
     @Body('reversal_page_permissions')
     permissions: Record<ReversalPage, boolean>,
-    @CurrentUser() admin: { id: string },
+    @CurrentUser() admin: { id: string; name: string; role: Role },
     @Req() request: Request,
   ) {
     const ipAddress =
@@ -163,6 +163,7 @@ export class UsersController {
       permissions,
       admin.id,
       ipAddress,
+      admin,
     );
   }
 }

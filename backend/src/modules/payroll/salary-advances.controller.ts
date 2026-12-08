@@ -14,6 +14,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 
 import { Role } from '../../shared/enums/role.enum';
+import { AuditActorContext } from '../audit/audit.service';
 import { CreateSalaryAdvanceDto } from './dto/create-salary-advance.dto';
 import { SalaryAdvancesService } from './salary-advances.service';
 
@@ -28,9 +29,9 @@ export class SalaryAdvancesController {
   @Post()
   create(
     @Body() dto: CreateSalaryAdvanceDto,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.create(dto, user.id);
+    return this.salaryAdvancesService.create(dto, user.id, user);
   }
 
   @Get()
@@ -46,40 +47,40 @@ export class SalaryAdvancesController {
   @Post(':id/approve')
   approve(
     @Param('id') id: string,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.approve(id, user.id);
+    return this.salaryAdvancesService.approve(id, user.id, user);
   }
 
   @Post(':id/reject')
   reject(
     @Param('id') id: string,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.reject(id, user.id);
+    return this.salaryAdvancesService.reject(id, user.id, user);
   }
 
   @Post(':id/activate')
   activate(
     @Param('id') id: string,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.activate(id, user.id);
+    return this.salaryAdvancesService.activate(id, user.id, user);
   }
 
   @Post(':id/cancel')
   cancel(
     @Param('id') id: string,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.cancel(id, user.id);
+    return this.salaryAdvancesService.cancel(id, user.id, user);
   }
 
   @Post(':id/complete')
   complete(
     @Param('id') id: string,
-    @CurrentUser() user: { id: string },
+    @CurrentUser() user: { id: string } & AuditActorContext,
   ) {
-    return this.salaryAdvancesService.complete(id, user.id);
+    return this.salaryAdvancesService.complete(id, user.id, user);
   }
 }

@@ -127,11 +127,13 @@ export default function VendorDebitNotesPage() {
     const noteData = getResponseData<VendorDebitNote[]>(notesRes);
     const billData = getResponseData<VendorBill[]>(billsRes);
 
-    const availableNotes = Array.isArray(noteData) ? noteData : [];
+    if (!Array.isArray(noteData) || !Array.isArray(billData)) {
+      throw new Error('Vendor debit notes response has an invalid structure.');
+    }
 
-    const availableBills = (
-      Array.isArray(billData) ? billData : []
-    ).filter(
+    const availableNotes = noteData;
+
+    const availableBills = billData.filter(
       (bill) =>
         ['POSTED', 'PARTIALLY_PAID'].includes(bill.status) &&
         Number(bill.balance_due) > 0,

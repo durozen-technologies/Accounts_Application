@@ -7,24 +7,42 @@ import { MigrationExecutor } from 'typeorm/migration/MigrationExecutor';
 import deploymentDataSource from '../database/deployment-data-source';
 
 const APPROVED_MIGRATIONS = [
+  'AddEmployeeEmploymentHistory1796500000000',
+  'AddPayrollEmploymentDayBreakdown1796500000001',
+  'AddSalaryPaymentIdempotencyKey1796600000000',
+  'AddPayrollRefundAndReversalLinks1796600000001',
+];
+const EXPECTED_REGISTERED_MIGRATIONS = [
+  'InitialSchema1795167913012',
   'AddGstComplianceFields1795167914013',
+  'AddUserTokenVersion1795400000000',
+  'AddAuthenticationSessionSchema1795401000000',
+  'AddCustomerPaymentFields1795402000000',
   'AddBankStatementReconciliation1795403000000',
   'AddVendorBillItcClassification1795404000000',
-  'AddVendorBillGstFields1795405000000',
   'CompleteExpenseIntegrationFields1795406000000',
   'AddBankStatementMatchUniqueness1795407000000',
   'AddOtherCashEquivalentAccountType1795408000000',
   'AddVendorBankVerificationFields1795409000000',
+  'AddExpensePaymentsAndFixedAssets1795410000000',
+  'AddAccountantReversalPermission1795673000000',
+  'AddUnallocatedAmountToCustomerPayments1795775577489',
+  'AddJournalEntryReversalPermission1795867800000',
+  'ReplaceGlobalReversalPermissionWithPagePermissions1795871400000',
+  'AddVendorDebitNotesEligibleItcAndPaymentIdempotency1795872000000',
+  'AddIdempotencyKeyToCustomerPayments1796040000000',
+  'AddAutomaticDraftNumbers1796102400000',
+  'BackfillDraftNumbers1796103000000',
+  'AddEmployeeIncentivesColumn1796190753060',
+  'AddEmployeeDeductionsColumn1796190753061',
+  'CreateEmployeeSalaryAdvances1796190753062',
+  'CreateEmployeeSalaryAdvanceRecoveryAllocations1796190753063',
+  'AddNotificationEventMetadata1796190753064',
+  'AddEmployeeEmploymentHistory1796500000000',
+  'AddPayrollEmploymentDayBreakdown1796500000001',
+  'AddSalaryPaymentIdempotencyKey1796600000000',
+  'AddPayrollRefundAndReversalLinks1796600000001',
 ];
-const EXPECTED_REGISTERED_MIGRATIONS = [
-  'InitialSchema1795167913012',
-  ...APPROVED_MIGRATIONS.slice(0, 1),
-  'AddUserTokenVersion1795400000000',
-  'AddAuthenticationSessionSchema1795401000000',
-  'AddCustomerPaymentFields1795402000000',
-  ...APPROVED_MIGRATIONS.slice(1),
-];
-
 const BACKUP_FILE = process.env.DEPLOYMENT_BACKUP_FILE;
 const ADVISORY_LOCK_KEY = 1795407000000;
 const PROTECTED_TABLES = [
@@ -89,7 +107,15 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
     `SELECT table_name FROM information_schema.tables
      WHERE table_schema = 'public'
        AND table_name = ANY($1::text[])`,
-    [['bank_statements', 'bank_statement_lines', 'vendor_bill_itc_classifications']],
+    [[
+  'bank_statements',
+  'bank_statement_lines',
+  'vendor_bill_itc_classifications',
+  'employee_inactive_periods',
+  'payroll_runs',
+  'salary_payments',
+  'account_transactions',
+]],
   );
   const actualTables = new Set(tables.map((row: { table_name: string }) => row.table_name));
   for (const table of ['bank_statements', 'bank_statement_lines', 'vendor_bill_itc_classifications']) {
@@ -101,6 +127,20 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
     vendor_bills: ['cess_amount', 'is_reverse_charge', 'itc_eligible', 'itc_blocked_reason', 'notes'],
     vendor_bill_items: ['cess_rate', 'cess_amount'],
     expenses: ['employee_id', 'attachment_path', 'recurring_frequency', 'next_recurring_date', 'recurring_end_date', 'is_fixed_asset', 'fixed_asset_account_id'],
+    employees: [
+  'employment_history_complete',
+  'termination_effective_date',
+],
+
+payroll_items: [
+  'active_days',
+  'paid_inactive_days',
+  'unpaid_inactive_days',
+  'unpaid_salary_deduction',
+],
+payroll_runs: ['reversal_journal_entry_id'],
+salary_payments: ['idempotency_key'],
+account_transactions: ['salary_payment_id'],
   };
   for (const [table, columns] of Object.entries(expectedColumns)) {
     const rows = await queryRunner.query(
@@ -114,16 +154,53 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
     }
   }
 
-  const indexes = await queryRunner.query(
-    `SELECT indexname FROM pg_indexes
-     WHERE schemaname = 'public'
-       AND indexname = ANY($1::text[])`,
-    [['idx_bank_statement_lines_statement_date', 'idx_vendor_bill_itc_status', 'uq_bank_statement_lines_matched_journal_line']],
+  const nullablePayrollColumns = await queryRunner.query(
+    `SELECT table_name, column_name, is_nullable
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND (table_name, column_name) IN (
+         ('payroll_runs', 'reversal_journal_entry_id'),
+         ('salary_payments', 'idempotency_key'),
+         ('account_transactions', 'salary_payment_id')
+       )`,
   );
-  const actualIndexes = new Set(indexes.map((row: { indexname: string }) => row.indexname));
-  for (const index of ['idx_bank_statement_lines_statement_date', 'idx_vendor_bill_itc_status', 'uq_bank_statement_lines_matched_journal_line']) {
-    if (!actualIndexes.has(index)) fail(`Required index is missing after migration: ${index}`);
+  for (const column of nullablePayrollColumns) {
+    if (column.is_nullable !== 'YES') {
+      fail(`Expected nullable payroll link column: ${column.table_name}.${column.column_name}`);
+    }
   }
+  if (nullablePayrollColumns.length !== 3) {
+    fail('Required nullable payroll reversal/refund columns are missing.');
+  }
+
+  const indexes = await queryRunner.query(
+  `SELECT indexname FROM pg_indexes
+   WHERE schemaname = 'public'
+     AND indexname = ANY($1::text[])`,
+  [[
+    'idx_bank_statement_lines_statement_date',
+    'idx_vendor_bill_itc_status',
+    'uq_bank_statement_lines_matched_journal_line',
+    'IDX_employee_inactive_periods_employee_from',
+    'IDX_account_transactions_salary_payment_id',
+  ]],
+);
+
+const actualIndexes = new Set(
+  indexes.map((row: { indexname: string }) => row.indexname),
+);
+
+for (const index of [
+  'idx_bank_statement_lines_statement_date',
+  'idx_vendor_bill_itc_status',
+  'uq_bank_statement_lines_matched_journal_line',
+  'IDX_employee_inactive_periods_employee_from',
+  'IDX_account_transactions_salary_payment_id',
+]) {
+  if (!actualIndexes.has(index)) {
+    fail(`Required index is missing after migration: ${index}`);
+  }
+}
 
   const constraints = await queryRunner.query(
     `SELECT conname FROM pg_constraint
@@ -134,6 +211,21 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
   const actualConstraints = new Set(constraints.map((row: { conname: string }) => row.conname));
   for (const constraint of ['bank_statements_period_order', 'bank_statement_lines_amount_direction', 'bank_statement_lines_status_valid']) {
     if (!actualConstraints.has(constraint)) fail(`Required constraint is missing after migration: ${constraint}`);
+  }
+
+  const uniquePayrollColumns = await queryRunner.query(
+    `SELECT tc.table_name, kcu.column_name
+     FROM information_schema.table_constraints tc
+     JOIN information_schema.key_column_usage kcu
+       ON tc.constraint_schema = kcu.constraint_schema
+      AND tc.constraint_name = kcu.constraint_name
+      AND tc.table_name = kcu.table_name
+     WHERE tc.constraint_schema = 'public'
+       AND tc.constraint_type = 'UNIQUE'
+       AND (tc.table_name, kcu.column_name) = ('salary_payments', 'idempotency_key')`,
+  );
+  if (uniquePayrollColumns.length !== 1) {
+    fail('Required salary payment idempotency uniqueness constraint is missing.');
   }
 
   const foreignKeys = await queryRunner.query(
@@ -152,7 +244,17 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
        AND tc.constraint_type = 'FOREIGN KEY'
        AND tc.table_name = ANY($1::text[])`,
     [
-      ['bank_statements', 'bank_statement_lines', 'vendor_bill_itc_classifications', 'expenses'],
+     [
+  [
+    'bank_statements',
+    'bank_statement_lines',
+    'vendor_bill_itc_classifications',
+    'expenses',
+    'employee_inactive_periods',
+    'payroll_runs',
+    'account_transactions',
+  ],
+],
     ],
   );
   const fkKeys = new Set(foreignKeys.map((row: any) => `${row.table_name}.${row.column_name}->${row.foreign_table_name}.${row.foreign_column_name}`));
@@ -164,6 +266,10 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
     'vendor_bill_itc_classifications.vendor_bill_id->vendor_bills.id',
     'expenses.employee_id->employees.id',
     'expenses.fixed_asset_account_id->chart_of_accounts.id',
+    'employee_inactive_periods.employee_id->employees.id',
+'employee_inactive_periods.created_by_id->users.id',
+    'payroll_runs.reversal_journal_entry_id->journal_entries.id',
+    'account_transactions.salary_payment_id->salary_payments.id',
   ]) {
     if (!fkKeys.has(key)) fail(`Required foreign key is missing after migration: ${key}`);
   }
@@ -204,9 +310,13 @@ async function verifyMigrationPolicy(queryRunner: QueryRunner): Promise<void> {
     fail(`Unexpected pending migration set: ${pending.join(', ')}`);
   }
 }
-
 async function main(): Promise<void> {
-  validateBackup();
+  const preflightOnly = process.argv.includes('--preflight-only');
+
+  if (!preflightOnly) {
+    validateBackup();
+  }
+
   await deploymentDataSource.initialize();
   const queryRunner = deploymentDataSource.createQueryRunner();
   let transactionStarted = false;
