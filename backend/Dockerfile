@@ -27,4 +27,4 @@ RUN mkdir -p /app/backend/uploads
 
 EXPOSE 4000
 
-CMD ["sh", "-c", "node dist/database/run-startup-migrations.js && ( [ -z \"$SUPERADMIN_PASSWORD\" ] || node dist/database/seeds/seed.js ) && node dist/main"]
+CMD ["sh", "-c", "node dist/database/run-startup-migrations.js && node dist/main"]
