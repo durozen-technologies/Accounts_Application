@@ -263,6 +263,7 @@ export class EmployeesService {
     return {
       id: employee.id,
       employee_code: employee.employee_code,
+      employee_id: employee.employee_id,
       department: employee.department,
       designation: employee.designation,
       joining_date: employee.joining_date,
@@ -291,6 +292,7 @@ export class EmployeesService {
     return employees.map((employee) => ({
       id: employee.id,
       employee_code: employee.employee_code,
+      employee_id: employee.employee_id,
       name: employee.name,
       department: employee.department,
       designation: employee.designation,
@@ -331,6 +333,7 @@ export class EmployeesService {
     return {
       id: employee.id,
       employee_code: employee.employee_code,
+      employee_id: employee.employee_id,
       name: employee.name,
       department: employee.department,
       designation: employee.designation,
@@ -375,6 +378,7 @@ export class EmployeesService {
       entity_id: employee.id,
       new_values: {
         employee_code: employee.employee_code,
+        employee_id: employee.employee_id,
         fields_viewed: [...SENSITIVE_EMPLOYEE_FIELDS],
       },
     });
@@ -926,10 +930,21 @@ export class EmployeesService {
 
       const employeeCode =
         data.employee_code ?? (await this.allocateEmployeeCode(queryRunner));
+      const employeeId = data.employee_id?.trim();
+
+      if (employeeId) {
+        const existing = await queryRunner.manager.findOne(Employee, {
+          where: { employee_id: employeeId },
+        });
+        if (existing) {
+          throw new ConflictException('Employee ID already exists');
+        }
+      }
 
       const employee = queryRunner.manager.create(Employee, {
         ...encryptedData,
         employee_code: employeeCode,
+        employee_id: employeeId,
         employment_history_complete: data.status === EmployeeStatus.ACTIVE,
         termination_effective_date: null,
       });
@@ -969,7 +984,12 @@ export class EmployeesService {
         error instanceof QueryFailedError &&
         'code' in error.driverError &&
         error.driverError.code === '23505'
-          ? new ConflictException('Employee code already exists')
+        ? new ConflictException(
+            'constraint' in error.driverError &&
+              error.driverError.constraint === 'UQ_employees_employee_id'
+              ? 'Employee ID already exists'
+              : 'Employee code already exists',
+          )
           : error;
 
       if (queryRunner.isTransactionActive) {
@@ -1027,6 +1047,9 @@ export class EmployeesService {
         const updatePatch: Partial<Employee> = Object.fromEntries(
           Object.entries(data).filter(([, value]) => value !== undefined),
         );
+        if (updatePatch.employee_id !== undefined) {
+          updatePatch.employee_id = updatePatch.employee_id.trim();
+        }
 
         if (Object.keys(updatePatch).length === 0) {
           throw new BadRequestException(
@@ -1054,6 +1077,18 @@ export class EmployeesService {
             throw new ConflictException(
               'Employee code already exists',
             );
+          }
+        }
+        if (
+          updatePatch.employee_id !== undefined &&
+          updatePatch.employee_id !== employee.employee_id
+        ) {
+          const existing = await manager.findOne(Employee, {
+            where: { employee_id: updatePatch.employee_id },
+          });
+
+          if (existing && existing.id !== employee.id) {
+            throw new ConflictException('Employee ID already exists');
           }
         }
 
@@ -1222,7 +1257,10 @@ export class EmployeesService {
         error.driverError.code === '23505'
       ) {
         throw new ConflictException(
-          'Employee code already exists',
+          'constraint' in error.driverError &&
+            error.driverError.constraint === 'UQ_employees_employee_id'
+            ? 'Employee ID already exists'
+            : 'Employee code already exists',
         );
       }
 

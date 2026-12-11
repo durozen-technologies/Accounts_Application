@@ -8,7 +8,7 @@ const DECIMAL_AMOUNT_PATTERN = /^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/;
 
 export type SalaryAdvanceEmployeeResponse = Pick<
   Employee,
-  'id' | 'employee_code' | 'name' | 'department' | 'designation'
+  'id' | 'employee_code' | 'employee_id' | 'name' | 'department' | 'designation'
 >;
 
 export type EmployeeSalaryAdvanceResponse = Pick<
@@ -121,6 +121,7 @@ export function toEmployeeSalaryAdvanceResponse(
       ? {
           id: employee.id,
           employee_code: employee.employee_code,
+          employee_id: employee.employee_id,
           name: employee.name,
           department: employee.department,
           designation: employee.designation,

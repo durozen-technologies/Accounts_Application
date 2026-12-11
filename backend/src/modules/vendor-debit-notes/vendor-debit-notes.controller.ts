@@ -10,6 +10,7 @@ import {
 
 import { VendorDebitNotesService } from './vendor-debit-notes.service';
 import { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
+import { VendorDebitNotesQueryDto } from './dto/vendor-debit-notes-query.dto';
 import type { AuditActorContext } from '../audit/audit.service';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -38,7 +39,7 @@ export class VendorDebitNotesController {
   }
 
   @Get()
-  async findAll(@Query() query: any) {
+  async findAll(@Query() query: VendorDebitNotesQueryDto) {
     const data = await this.vendorDebitNotesService.findAll(query);
 
     return {

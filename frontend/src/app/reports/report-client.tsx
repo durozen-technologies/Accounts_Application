@@ -9,6 +9,8 @@ import type { RowInput, UserOptions as AutoTableUserOptions } from 'jspdf-autota
 import api from '../../lib/api';
 import { Download, FileSpreadsheet, Printer, CheckCircle2, RefreshCw } from 'lucide-react';
 import { exportReportExcel } from '../../lib/exportExcel';
+import { addCompanyPdfHeaders } from '../../lib/company-pdf-header';
+import { printElementWithCompanyPdfFooter } from '../../lib/company-pdf-footer';
 import { useAuthStore } from '../../store/auth.store';
 import { filterCustomerLedger } from './report-utils';
 
@@ -1196,9 +1198,17 @@ export default function ReportsPage() {
       isRenderableEmptyReportPayload(activeReport, selectedReportData)) &&
     !hasRequiresSelection(selectedReportData);
 
-  const handlePrintReport = () => {
+  const handlePrintReport = async () => {
     if (!canPrintSelectedReport) return;
-    window.print();
+    try {
+      await printElementWithCompanyPdfFooter(
+        document.getElementById('m5-report-print-root'),
+      );
+    } catch (error: unknown) {
+      alert(
+        error instanceof Error ? error.message : 'Unable to print the report.',
+      );
+    }
   };
 
   const updateActiveDraftFilters = (updates: Partial<ReportFilters>) => {
@@ -1380,12 +1390,7 @@ export default function ReportsPage() {
       const doc = new JsPdfCtor({ orientation: isLandscapeReport(report) ? 'landscape' : 'portrait', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
       const marginX = 10;
-      let y = 12;
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(14);
-      doc.text(reportLabels[report], marginX, y);
-      y += 6;
+      let y = 38;
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
       const meta: string[] = [];
@@ -1428,7 +1433,7 @@ export default function ReportsPage() {
           theme: 'grid',
           styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak', valign: 'middle', lineColor: [232, 237, 243], lineWidth: 0.2 },
           headStyles: { fillColor: [246, 248, 251], textColor: [23, 34, 58], fontStyle: 'bold' },
-          margin: { left: marginX, right: marginX, top: 10, bottom: 10 },
+          margin: { left: marginX, right: marginX, top: 36, bottom: 10 },
           rowPageBreak: 'avoid',
           showHead: 'everyPage',
           ...options,
@@ -1614,6 +1619,7 @@ export default function ReportsPage() {
         commonTable([['Info']], [[`${reportLabels[report]} data is not available for PDF export.`]]);
       }
 
+      await addCompanyPdfHeaders(doc, reportLabels[report], y);
       doc.save(`report-${String(report).toLowerCase()}-${new Date().toISOString().slice(0, 10)}.pdf`);
     } catch (error) {
       console.error(error);

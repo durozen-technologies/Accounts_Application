@@ -82,6 +82,49 @@ describe('NotificationsService.notifyOtherRoleSafely', () => {
   });
 });
 
+describe('NotificationsService.createOrUpdateNotification', () => {
+  it('upserts by the unique user event key without resetting read state', async () => {
+    const insertBuilder = {
+      insert: vi.fn(() => insertBuilder),
+      into: vi.fn(() => insertBuilder),
+      values: vi.fn(() => insertBuilder),
+      orUpdate: vi.fn(() => insertBuilder),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const notificationRepository = {
+      create: vi.fn((values: Record<string, unknown>) => values),
+      createQueryBuilder: vi.fn(() => insertBuilder),
+    };
+    const service = new NotificationsService(
+      notificationRepository as never,
+      {} as never,
+    );
+
+    await service.createOrUpdateNotification({
+      user_id: 'user-id',
+      title: 'Invoice due',
+      message: 'Outstanding amount: ₹750.00',
+      type: 'WARNING',
+      module: 'invoices',
+      related_record_id: 'invoice-id',
+      event_key: 'customer-invoice-due:invoice-id:two-days',
+    });
+
+    expect(insertBuilder.orUpdate).toHaveBeenCalledWith(
+      ['title', 'message', 'type', 'module', 'related_record_id'],
+      ['user_id', 'event_key'],
+    );
+    expect(insertBuilder.execute).toHaveBeenCalledOnce();
+    expect(notificationRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: 'user-id',
+        event_key: 'customer-invoice-due:invoice-id:two-days',
+        read_at: null,
+      }),
+    );
+  });
+});
+
 describe('NotificationsService notification access', () => {
   it('returns pagination data scoped to the authenticated user', async () => {
     const records = [{ id: 'notification-id', user_id: 'user-id' }];

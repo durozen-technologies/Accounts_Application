@@ -5,7 +5,6 @@ import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api, { getApiErrorMessage } from '../../lib/api';
-import { hasValidGSTINChecksum } from '../../lib/gstin';
 import {
   filterCustomerLedgerRows,
   formatCustomerLedgerBalance,
@@ -20,7 +19,6 @@ import {
   Building,
   Phone,
   Mail,
-  Printer,
   Pencil,
   RefreshCw,
   FileText,
@@ -31,8 +29,7 @@ import {
   Wallet,
   AlertCircle,
   CheckCircle,
-  ShieldCheck,
-  Globe,
+
   User,
   Download,
   ArrowUpDown,
@@ -139,6 +136,7 @@ type Amount = number | string | null | undefined;
 
 interface CustomerRecord {
   id: string;
+  party_id?: string;
   customer_code?: string;
   name: string;
   business_name?: string;
@@ -156,6 +154,12 @@ interface CustomerRecord {
   outstanding_balance?: Amount;
   status?: string;
   created_at?: string;
+  party?: {
+    vendor?: {
+      id: string;
+      vendor_code: string;
+    } | null;
+  } | null;
 }
 
 interface CustomerForm {
@@ -171,7 +175,10 @@ interface CustomerForm {
   stateCode: string;
   openingBalance: string;
   status: string;
+  businessRoles: Array<'CUSTOMER' | 'VENDOR'>;
 }
+
+type CustomerFormField = Exclude<keyof CustomerForm, 'businessRoles'>;
 
 interface CustomerInvoice {
   id?: string;
@@ -249,16 +256,6 @@ interface CustomerLedger {
   ledger?: LedgerRow[];
 }
 
-interface GstVerificationData {
-  gstin?: string;
-  tradeName?: string;
-  legalName?: string;
-  state?: string;
-  stateCode?: string;
-  status?: string;
-  entityType?: string;
-}
-
 interface ApiError {
   message?: string;
   response?: {
@@ -282,6 +279,15 @@ interface CustomerRequest {
   state_code: string;
   status: string;
   opening_balance?: number;
+  business_roles: Array<'CUSTOMER' | 'VENDOR'>;
+}
+
+interface CustomerRoleSummary {
+  total_customers: number;
+  active_customers: number;
+  inactive_customers: number;
+  total_vendors: number;
+  both_roles: number;
 }
 
 const EMPTY_LEDGER_ROWS: LedgerRow[] = [];
@@ -300,6 +306,7 @@ const EMPTY_FORM: CustomerForm = {
   stateCode: '',
   openingBalance: '0',
   status: 'ACTIVE',
+  businessRoles: ['CUSTOMER'],
 };
 
 const inputClass =
@@ -323,6 +330,9 @@ const getErrorMessage = (err: unknown) => {
 export default function CustomersPage() {
   const [customers, setCustomers] = useState<CustomerRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [roleSummary, setRoleSummary] = useState<CustomerRoleSummary | null>(null);
+  const [roleSummaryLoading, setRoleSummaryLoading] = useState(true);
+  const [roleSummaryError, setRoleSummaryError] = useState('');
 
   // Search & Filters
   const [searchTerm, setSearchTerm] = useState('');
@@ -351,13 +361,6 @@ export default function CustomersPage() {
   const [touched, setTouched] = useState<{ [key: string]: boolean }>({});
   const [stateSearch, setStateSearch] = useState('');
   const [showStateDropdown, setShowStateDropdown] = useState(false);
-
-  // GST Portal Verification State
-  const [gstVerificationStatus, setGstVerificationStatus] = useState<
-    'IDLE' | 'VERIFYING' | 'VERIFIED' | 'FAILED'
-  >('IDLE');
-  const [gstVerifiedData, setGstVerifiedData] = useState<GstVerificationData | null>(null);
-  const [gstVerificationMessage, setGstVerificationMessage] = useState('');
 
   // Customer Profile State
   const [profileCustomer, setProfileCustomer] = useState<CustomerRecord | null>(null);
@@ -395,15 +398,60 @@ export default function CustomersPage() {
     }
   }, []);
 
+  const loadRoleSummary = useCallback(async () => {
+    setRoleSummaryLoading(true);
+    setRoleSummaryError('');
+    try {
+      const res = await api.get('/customers/role-summary');
+      const data = res.data?.data?.data ?? res.data?.data;
+      const fields: Array<keyof CustomerRoleSummary> = [
+        'total_customers',
+        'active_customers',
+        'inactive_customers',
+        'total_vendors',
+        'both_roles',
+      ];
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !fields.every(
+          (field) =>
+            (typeof data[field] === 'number' ||
+              typeof data[field] === 'string') &&
+            String(data[field]).trim() !== '' &&
+            Number.isFinite(Number(data[field])),
+        )
+      ) {
+        throw new Error('Customer and Vendor summary has an invalid structure.');
+      }
+      setRoleSummary({
+        total_customers: Number(data.total_customers),
+        active_customers: Number(data.active_customers),
+        inactive_customers: Number(data.inactive_customers),
+        total_vendors: Number(data.total_vendors),
+        both_roles: Number(data.both_roles),
+      });
+    } catch (err) {
+      setRoleSummary(null);
+      setRoleSummaryError(
+        getApiErrorMessage(err, 'Customer and Vendor counts could not be loaded.'),
+      );
+    } finally {
+      setRoleSummaryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => {
-      if (active) void loadCustomers();
+      if (!active) return;
+      void loadCustomers();
+      void loadRoleSummary();
     });
     return () => {
       active = false;
     };
-  }, [loadCustomers]);
+  }, [loadCustomers, loadRoleSummary]);
 
   // --------------------------------------------------
   // FORM HELPERS & STRICT VALIDATION
@@ -487,24 +535,16 @@ export default function CustomersPage() {
       const cleanGstin = currentForm.gstin.trim().toUpperCase();
 
       if (cleanGstin.length !== 15) {
-        errors.gstin = `GSTIN must be exactly 15 characters (currently entered ${cleanGstin.length} characters).`;
-      }
-      else if (!hasValidGSTINChecksum(cleanGstin)) {
-        errors.gstin = 'GSTIN format or checksum is invalid.';
-      }
-      else if (
-        currentForm.stateCode &&
-        cleanGstin.slice(0, 2) !== String(currentForm.stateCode).padStart(2, '0')
-      ) {
-        errors.gstin = 'GSTIN state code must match the customer state code.';
-      }
-      else {
+        errors.gstin = 'GSTIN must be exactly 15 characters.';
+      } else if (!/^[A-Z0-9]{15}$/.test(cleanGstin)) {
+        errors.gstin = 'GSTIN may contain only letters and numbers.';
+      } else {
         const gstinDuplicate = customers.find((c) => {
           if (editingCustomer && c.id === editingCustomer.id) return false;
           return String(c.gstin || '').trim().toUpperCase() === cleanGstin;
         });
         if (gstinDuplicate) {
-          errors.gstin = `GSTIN "${cleanGstin}" is already registered for customer "${gstinDuplicate.name}" (${gstinDuplicate.customer_code}).`;
+          errors.gstin = 'This GSTIN is already registered.';
         }
       }
     }
@@ -533,7 +573,7 @@ export default function CustomersPage() {
     return errors;
   };
 
-  const updateForm = (field: keyof CustomerForm, value: string) => {
+  const updateForm = (field: CustomerFormField, value: string) => {
     let cleanVal = value;
     const hasInvalidNameCharacters =
       field === 'name' && /[^\p{L}\p{M} ]/u.test(value);
@@ -548,7 +588,7 @@ export default function CustomersPage() {
       cleanVal = value.replace(/\D/g, '').slice(0, 10);
       updated[field] = cleanVal;
     } else if (field === 'gstin') {
-      cleanVal = value.toUpperCase().slice(0, 15);
+      cleanVal = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
       updated[field] = cleanVal;
 
       // Auto-populate State & State Code from first 2 digits of GSTIN if not set or different
@@ -561,8 +601,6 @@ export default function CustomersPage() {
           setStateSearch(matched.name);
         }
       }
-      setGstVerificationStatus('IDLE');
-      setGstVerifiedData(null);
     } else {
       updated[field] = cleanVal;
     }
@@ -579,7 +617,7 @@ export default function CustomersPage() {
     }
   };
 
-  const handleBlur = (field: keyof CustomerForm) => {
+  const handleBlur = (field: CustomerFormField) => {
     setTouched((prev) => ({ ...prev, [field]: true }));
     const errs = validateForm(form);
     setFieldErrors(errs);
@@ -596,17 +634,9 @@ export default function CustomersPage() {
     setShowStateDropdown(false);
     setFormError('');
 
-    // Clear state error immediately and re-validate GSTIN match only if GSTIN is entered
     setFieldErrors((prev) => {
       const next = { ...prev };
       delete next.state;
-      if (updated.gstin && updated.gstin.trim().length >= 2) {
-        if (updated.gstin.trim().slice(0, 2) === selectedState.code) {
-          delete next.gstin;
-        } else {
-          next.gstin = `GSTIN state code (${updated.gstin.trim().slice(0, 2)}) must match the customer state code (${selectedState.code}).`;
-        }
-      }
       return next;
     });
   };
@@ -620,9 +650,6 @@ export default function CustomersPage() {
     setFormError('');
     setFieldErrors({});
     setTouched({});
-    setGstVerificationStatus('IDLE');
-    setGstVerifiedData(null);
-    setGstVerificationMessage('');
   };
 
   const openCreateModal = () => {
@@ -632,7 +659,7 @@ export default function CustomersPage() {
 
   const openEditCustomer = (customer: CustomerRecord) => {
     setEditingCustomer(customer);
-    const loaded = {
+    const loaded: CustomerForm = {
       name: customer.name || '',
       businessName: customer.business_name || '',
       contactPerson: customer.contact_person || '',
@@ -645,60 +672,16 @@ export default function CustomersPage() {
       stateCode: String(customer.state_code || ''),
       openingBalance: String(customer.opening_balance || '0'),
       status: customer.status || 'ACTIVE',
+      businessRoles: customer.party?.vendor
+        ? ['CUSTOMER', 'VENDOR']
+        : ['CUSTOMER'],
     };
     setForm(loaded);
     setStateSearch(customer.state || '');
     setFormError('');
     setFieldErrors({});
     setTouched({});
-    setGstVerificationStatus('IDLE');
-    setGstVerifiedData(null);
-    setGstVerificationMessage(
-      customer.gstin
-        ? 'GSTIN is saved but has not been verified through a live portal service.'
-        : '',
-    );
     setShowCreateModal(true);
-  };
-
-  // --------------------------------------------------
-  // GST PORTAL VERIFICATION
-  // --------------------------------------------------
-  const handleVerifyGstin = () => {
-    const cleanGstin = (form.gstin || '').trim().toUpperCase();
-    if (cleanGstin.length !== 15) {
-      alert('Please enter a full 15-character GSTIN before verifying on the GST Portal.');
-      return;
-    }
-
-    const errs = validateForm({ ...form, gstin: cleanGstin });
-    if (errs.gstin) {
-      alert(`GSTIN Structural Verification Failed:\n${errs.gstin}`);
-      setGstVerificationStatus('FAILED');
-      setGstVerificationMessage(errs.gstin);
-      return;
-    }
-
-    setGstVerifiedData(null);
-    setGstVerificationStatus('FAILED');
-    setGstVerificationMessage(
-      'Live GST portal verification is unavailable. The GSTIN passed structural validation only and was not verified.',
-    );
-  };
-
-  const handleApplyGstDetails = () => {
-    if (!gstVerifiedData) return;
-    setForm((prev) => ({
-      ...prev,
-      name: prev.name || gstVerifiedData.tradeName || '',
-      businessName: prev.businessName || gstVerifiedData.legalName || '',
-      state: prev.state || gstVerifiedData.state || '',
-      stateCode: prev.stateCode || gstVerifiedData.stateCode || '',
-    }));
-    if (!stateSearch && gstVerifiedData.state) {
-      setStateSearch(gstVerifiedData.state);
-    }
-    alert('Customer Name and Business Name auto-filled from verified GST registration!');
   };
 
   // --------------------------------------------------
@@ -747,9 +730,24 @@ export default function CustomersPage() {
     const errors = validateForm(form);
     setFieldErrors(errors);
 
+    if (!form.businessRoles.length) {
+      setFormError('Select at least one business role.');
+      return;
+    }
+
     const firstError = Object.values(errors)[0];
     if (firstError) {
       setFormError(firstError);
+      return;
+    }
+
+    if (
+      !form.businessRoles.includes('CUSTOMER') &&
+      Number(form.openingBalance) !== 0
+    ) {
+      setFormError(
+        'Opening balance applies to the Customer role. Set it to zero for a Vendor-only party.',
+      );
       return;
     }
 
@@ -768,21 +766,63 @@ export default function CustomersPage() {
       state: form.state,
       state_code: form.stateCode,
       status: form.status, // Transmits ACTIVE or INACTIVE
+      business_roles: form.businessRoles,
     };
 
     try {
+      if (payload.gstin) {
+        const vendorResponse = await api.get('/vendors');
+        const vendorResult =
+          vendorResponse.data?.data?.data ?? vendorResponse.data?.data;
+        if (!Array.isArray(vendorResult)) {
+          throw new Error('Vendor response has an invalid structure.');
+        }
+        const duplicateVendor = (
+          vendorResult as Array<{ gstin?: string; party_id?: string }>
+        ).some(
+          (vendor) =>
+            String(vendor.gstin || '').trim().toUpperCase() === payload.gstin &&
+            (!editingCustomer?.party_id ||
+              vendor.party_id !== editingCustomer.party_id),
+        );
+        if (duplicateVendor) {
+          setFieldErrors((previous) => ({
+            ...previous,
+            gstin: 'This GSTIN is already registered.',
+          }));
+          setFormError('This GSTIN is already registered.');
+          return;
+        }
+      }
+
       if (editingCustomer) {
         await api.put(`/customers/${editingCustomer.id}`, payload);
         alert('Customer updated successfully!');
-      } else {
+      } else if (form.businessRoles.includes('CUSTOMER')) {
         payload.opening_balance = Number(form.openingBalance) || 0;
         await api.post('/customers', payload);
         alert('Customer created successfully!');
+      } else {
+        await api.post('/vendors', {
+          name: payload.name,
+          business_name: payload.business_name,
+          contact_person: payload.contact_person,
+          mobile: payload.mobile,
+          email: payload.email,
+          gstin: payload.gstin,
+          address: payload.billing_address,
+          city: payload.city,
+          state: payload.state,
+          state_code: payload.state_code,
+          status: payload.status,
+          business_roles: payload.business_roles,
+        });
+        alert('Vendor created successfully!');
       }
 
       setShowCreateModal(false);
       resetForm();
-      await loadCustomers();
+      await Promise.all([loadCustomers(), loadRoleSummary()]);
     } catch (err: unknown) {
       const msg = getErrorMessage(err);
       setFormError(msg);
@@ -989,14 +1029,6 @@ export default function CustomersPage() {
   // --------------------------------------------------
   // SUMMARY KPI TOTALS
   // --------------------------------------------------
-  const totalCustomers = customers.length;
-  const activeCustomers = customers.filter(
-    (c) => String(c.status || 'ACTIVE').toUpperCase() === 'ACTIVE',
-  ).length;
-  const inactiveCustomers = customers.filter(
-    (c) => String(c.status || 'ACTIVE').toUpperCase() === 'INACTIVE',
-  ).length;
-
   const totalInvoicedAll = customers.reduce(
     (sum, c) => sum + Number(c.total_invoiced || 0),
     0,
@@ -1067,13 +1099,15 @@ export default function CustomersPage() {
 
         <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto w-full">
           {/* SUMMARY CARDS */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-4">
             <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs">
               <div className="flex justify-between items-center">
                 <span className="text-xs text-[#8993a5] font-semibold">Total Customers</span>
                 <User className="h-4 w-4 text-[#367b80]" />
               </div>
-              <div className="text-2xl font-bold text-[#173e48] mt-2">{totalCustomers}</div>
+              <div className="text-2xl font-bold text-[#173e48] mt-2">
+                {roleSummaryLoading ? '...' : roleSummary?.total_customers ?? '—'}
+              </div>
               <div className="text-[11px] text-[#8993a5] mt-1">Master customer entities</div>
             </div>
 
@@ -1082,7 +1116,9 @@ export default function CustomersPage() {
                 <span className="text-xs text-[#8993a5] font-semibold">Active Customers</span>
                 <CheckCircle className="h-4 w-4 text-[#1b9e76]" />
               </div>
-              <div className="text-2xl font-bold text-[#1b9e76] mt-2">{activeCustomers}</div>
+              <div className="text-2xl font-bold text-[#1b9e76] mt-2">
+                {roleSummaryLoading ? '...' : roleSummary?.active_customers ?? '—'}
+              </div>
               <div className="text-[11px] text-[#8993a5] mt-1">Operating customer records</div>
             </div>
 
@@ -1091,7 +1127,9 @@ export default function CustomersPage() {
                 <span className="text-xs text-[#8993a5] font-semibold">Inactive Customers</span>
                 <AlertCircle className="h-4 w-4 text-[#d75a67]" />
               </div>
-              <div className="text-2xl font-bold text-[#d75a67] mt-2">{inactiveCustomers}</div>
+              <div className="text-2xl font-bold text-[#d75a67] mt-2">
+                {roleSummaryLoading ? '...' : roleSummary?.inactive_customers ?? '—'}
+              </div>
               <div className="text-[11px] text-[#8993a5] mt-1">Inactive customer records</div>
             </div>
 
@@ -1112,7 +1150,48 @@ export default function CustomersPage() {
               <div className="text-xl font-bold text-[#c18a2a] mt-2">{money(totalOutstandingAll)}</div>
               <div className="text-[11px] text-[#8993a5] mt-1">Derived net receivables balance</div>
             </div>
+
+            <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-xs text-[#8993a5] font-semibold">Customer &amp; Vendor</span>
+                <User className="h-4 w-4 text-[#367b80]" />
+              </div>
+              <div className="mt-2 space-y-1 text-[11px]">
+                <div className="flex justify-between text-[#758195]">
+                  <span>Customers</span>
+                  <span className="font-bold text-[#173e48]">
+                    {roleSummaryLoading ? '...' : roleSummary?.total_customers ?? '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between text-[#758195]">
+                  <span>Vendors</span>
+                  <span className="font-bold text-[#173e48]">
+                    {roleSummaryLoading ? '...' : roleSummary?.total_vendors ?? '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between text-[#758195]">
+                  <span>Both Roles</span>
+                  <span className="font-bold text-[#173e48]">
+                    {roleSummaryLoading ? '...' : roleSummary?.both_roles ?? '—'}
+                  </span>
+                </div>
+              </div>
+            </div>
           </div>
+
+          {roleSummaryError && (
+            <div className="flex flex-col gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 sm:flex-row sm:items-center sm:justify-between">
+              <p role="alert">{roleSummaryError}</p>
+              <button
+                type="button"
+                onClick={() => void loadRoleSummary()}
+                disabled={roleSummaryLoading}
+                className="font-bold underline disabled:opacity-60"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {/* CONTROLS BAR: SEARCH & FILTERS */}
           <div className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-xs space-y-3">
@@ -1188,16 +1267,6 @@ export default function CustomersPage() {
                 >
                   <Download className="h-4 w-4 text-[#367b80]" />
                   <span>Export CSV</span>
-                </button>
-
-                <button
-                  onClick={loadCustomers}
-                  disabled={loading}
-                  title="Refresh customer records"
-                  className="px-3 py-2 rounded-lg bg-white border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] text-xs font-bold flex items-center gap-1.5 transition-colors"
-                >
-                  <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
                 </button>
 
                 <button
@@ -1552,13 +1621,6 @@ export default function CustomersPage() {
                   >
                     <Pencil size={13} />
                     <span>Edit Profile</span>
-                  </button>
-                  <button
-                    onClick={() => window.print()}
-                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f6f8fb] border border-[#e8edf3] text-xs font-bold text-[#173e48] hover:bg-[#e8edf3]"
-                  >
-                    <Printer size={13} />
-                    <span>Print</span>
                   </button>
                   <button
                     onClick={closeCustomerProfile}
@@ -2078,13 +2140,71 @@ export default function CustomersPage() {
               <form onSubmit={handleSubmitCustomer} className="p-5 space-y-4 text-xs">
                 {/* 1. Customer ID (Auto-generated unique, read-only) */}
                 <div className="p-3 rounded-lg bg-[#edf6f4] border border-[#dfe5e4] flex justify-between items-center">
-                  <span className="font-bold text-[#173e48]">Customer ID:</span>
+                  <span className="font-bold text-[#173e48]">
+                    {form.businessRoles.includes('CUSTOMER') ? 'Customer ID:' : 'Vendor ID:'}
+                  </span>
                   <span className="font-mono font-bold text-[#173e48]">
                     {editingCustomer
                       ? editingCustomer.customer_code || editingCustomer.id
-                      : 'Auto-generated by system (e.g. CUST-0001)'}
+                      : form.businessRoles.includes('CUSTOMER')
+                        ? 'Auto-generated by system (e.g. CUST-0001)'
+                        : 'Auto-generated by system (e.g. VEN-00001)'}
                   </span>
                 </div>
+
+                <fieldset className="rounded-lg border border-[#d5e0dd] p-3">
+                  <legend className="px-1 text-xs font-bold text-[#17223a]">
+                    Business Role <span className="text-[#d75a67]">*</span>
+                  </legend>
+                  <div className="flex flex-wrap gap-5">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#17223a]">
+                      <input
+                        type="checkbox"
+                        checked={form.businessRoles.includes('CUSTOMER')}
+                        disabled={Boolean(editingCustomer)}
+                        onChange={(event) => {
+                          const businessRoles: CustomerForm['businessRoles'] =
+                            event.target.checked
+                              ? form.businessRoles.includes('VENDOR')
+                                ? ['CUSTOMER', 'VENDOR']
+                                : ['CUSTOMER']
+                              : form.businessRoles.filter(
+                                  (role) => role !== 'CUSTOMER',
+                                );
+                          setForm((current) => ({ ...current, businessRoles }));
+                        }}
+                        className="h-4 w-4 accent-[#367b80]"
+                      />
+                      Customer
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#17223a]">
+                      <input
+                        type="checkbox"
+                        checked={form.businessRoles.includes('VENDOR')}
+                        disabled={Boolean(editingCustomer?.party?.vendor)}
+                        onChange={(event) => {
+                          const businessRoles: CustomerForm['businessRoles'] =
+                            event.target.checked
+                              ? form.businessRoles.includes('CUSTOMER')
+                                ? ['CUSTOMER', 'VENDOR']
+                                : ['VENDOR']
+                              : form.businessRoles.filter(
+                                  (role) => role !== 'VENDOR',
+                                );
+                          setForm((current) => ({
+                            ...current,
+                            businessRoles,
+                          }));
+                        }}
+                        className="h-4 w-4 accent-[#367b80]"
+                      />
+                      Vendor
+                    </label>
+                  </div>
+                  <p className="mt-2 text-[10px] text-[#758195]">
+                    Select Customer, Vendor, or both roles for this party.
+                  </p>
+                </fieldset>
 
                 {/* 2. Customer Name (Mandatory) */}
                 <div>
@@ -2196,17 +2316,6 @@ export default function CustomersPage() {
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className={labelClass}>GSTIN (15 Characters)</label>
-                    {form.gstin && form.gstin.trim().length === 15 && (
-                      <button
-                        type="button"
-                        onClick={handleVerifyGstin}
-                        disabled={gstVerificationStatus === 'VERIFYING'}
-                        className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#edf6f4] hover:bg-[#d0ece7] text-[#173e48] border border-[#173e48]/30 flex items-center gap-1 transition-colors"
-                      >
-                        <Globe className="h-3 w-3 text-[#367b80]" />
-                        <span>{gstVerificationStatus === 'VERIFYING' ? 'Verifying...' : 'Verify on GST Portal'}</span>
-                      </button>
-                    )}
                   </div>
                   <input
                     maxLength={15}
@@ -2220,30 +2329,6 @@ export default function CustomersPage() {
                         : ''
                     }`}
                   />
-
-                  {/* GST Portal Verified Banner */}
-                  {gstVerificationStatus === 'VERIFIED' && gstVerifiedData && (
-                    <div className="mt-2 p-2.5 rounded-lg bg-[#edf6f4] border border-[#a3e0ce] text-[#173e48] text-[11px] space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold flex items-center gap-1 text-[#1b9e76]">
-                          <ShieldCheck className="h-4 w-4" />
-                          <span>{gstVerificationMessage || 'GST Portal Verified: Active Regular Taxpayer'}</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleApplyGstDetails}
-                          className="px-2 py-0.5 rounded bg-[#173e48] hover:bg-[#2059bd] text-white text-[10px] font-bold shadow-2xs"
-                        >
-                          Auto-fill Names
-                        </button>
-                      </div>
-                      <div className="text-[10px] text-[#758195] flex flex-wrap gap-x-3">
-                        <span>Legal: <strong className="text-[#17223a]">{gstVerifiedData.legalName}</strong></span>
-                        <span>State: <strong className="text-[#17223a]">{gstVerifiedData.state} ({gstVerifiedData.stateCode})</strong></span>
-                        <span>Type: <strong className="text-[#17223a]">{gstVerifiedData.entityType || 'Regular'}</strong></span>
-                      </div>
-                    </div>
-                  )}
 
                   {touched.gstin && fieldErrors.gstin ? (
                     <p className="text-[11px] text-[#d75a67] mt-1 font-semibold flex items-center gap-1">
@@ -2345,13 +2430,6 @@ export default function CustomersPage() {
                             setFieldErrors((prev) => {
                               const next = { ...prev };
                               delete next.state;
-                              if (form.gstin && form.gstin.trim().length >= 2) {
-                                if (form.gstin.trim().slice(0, 2) === matched.code) {
-                                  delete next.gstin;
-                                } else {
-                                  next.gstin = `GSTIN state code (${form.gstin.trim().slice(0, 2)}) must match the customer state code (${matched.code}).`;
-                                }
-                              }
                               return next;
                             });
                           } else {

@@ -118,6 +118,46 @@ export class NotificationsService {
     }
   }
 
+  async createOrUpdateNotification(
+    data: CreateNotificationDto,
+  ): Promise<void> {
+    if (!data.user_id) {
+      throw new BadRequestException('User ID is required');
+    }
+
+    if (!data.message?.trim()) {
+      throw new BadRequestException('Notification message is required');
+    }
+
+    if (!data.event_key) {
+      throw new BadRequestException(
+        'An event key is required for an idempotent notification.',
+      );
+    }
+
+    const notification = this.notificationRepository.create({
+      user_id: data.user_id,
+      message: data.message.trim(),
+      type: data.type || 'INFO',
+      title: data.title,
+      module: data.module,
+      related_record_id: data.related_record_id,
+      event_key: data.event_key,
+      read_at: null,
+    });
+
+    await this.notificationRepository
+      .createQueryBuilder()
+      .insert()
+      .into(Notification)
+      .values(notification)
+      .orUpdate(
+        ['title', 'message', 'type', 'module', 'related_record_id'],
+        ['user_id', 'event_key'],
+      )
+      .execute();
+  }
+
   async notifyOtherRoleSafely(
     actorId: string,
     data: Omit<CreateNotificationDto, 'user_id'> & {

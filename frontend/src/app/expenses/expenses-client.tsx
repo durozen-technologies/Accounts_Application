@@ -1,11 +1,19 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Image from 'next/image';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
-import { formatINR, formatDate } from '../../lib/format';
+import {
+  formatINR,
+  formatDate,
+  getBusinessDateInputValue,
+} from '../../lib/format';
 import api from '../../lib/api';
+import { addCompanyPdfHeaders } from '../../lib/company-pdf-header';
 import { useFinancialYearStore } from '../../store/financial-year.store';
+import { useAuthStore } from '../../store/auth.store';
+import { jsPDF } from 'jspdf';
 import {
   PlusCircle,
   Receipt,
@@ -17,6 +25,8 @@ import {
   Tag,
   RefreshCw,
   Trash2,
+  FileDown,
+  Upload,
 } from 'lucide-react';
 import axios from 'axios';
 
@@ -86,6 +96,22 @@ interface Expense {
   fixed_asset_account_id?: string | null;
   status: 'DRAFT' | 'POSTED' | 'REVERSED';
   journal_entry_id?: string | null;
+  voucher_type?: 'VOUCHER' | 'NON_VOUCHER' | null;
+  voucher_no?: string | null;
+  voucher_id?: string | null;
+  non_voucher_reference?: string | null;
+}
+
+interface ExpenseProofAttachment {
+  id: string;
+  file_name: string;
+  file_size: number;
+  mime_type: string;
+}
+
+interface LocalExpenseProof {
+  file: File;
+  previewUrl: string | null;
 }
 
 interface ApiEnvelope<T> {
@@ -125,7 +151,7 @@ const initialForm: ExpenseForm = {
   vendor_id: '',
   employee_id: '',
   description: '',
-  expense_date: new Date().toISOString().slice(0, 10),
+  expense_date: getBusinessDateInputValue(),
   taxable_amount: '0',
   gst_rate: '0',
   gst_type: 'INTRA',
@@ -184,7 +210,7 @@ function getErrorMessage(err: unknown, fallback: string): string {
 }
 
 function toDateInput(value: string): string {
-  if (!value) return new Date().toISOString().slice(0, 10);
+  if (!value) return getBusinessDateInputValue();
   return value.slice(0, 10);
 }
 
@@ -192,10 +218,37 @@ function money(value: number | string | undefined): string {
   return formatINR(Number(value || 0));
 }
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Unable to read image proof'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('Unable to read image proof'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function ExpensesPage() {
+  const user = useAuthStore((state) => state.user);
+  const canReverseExpenses =
+    user?.role === 'CEO' ||
+    (user?.role === 'ACCOUNTANT' &&
+      user.reversal_page_permissions?.EXPENSES === true);
   const activeFinancialYear = useFinancialYearStore(
     (state) => state.activeFinancialYear,
   );
+  const businessToday = getBusinessDateInputValue();
+  const expenseDateMinimum = activeFinancialYear
+    ? toDateInput(activeFinancialYear.start_date)
+    : undefined;
+  const expenseDateMaximum = activeFinancialYear
+    ? [businessToday, toDateInput(activeFinancialYear.end_date)].sort()[0]
+    : businessToday;
   const fetchFinancialYears = useFinancialYearStore(
     (state) => state.fetchFinancialYears,
   );
@@ -211,6 +264,31 @@ export default function ExpensesPage() {
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [selectedExpense, setSelectedExpense] = useState<Expense | null>(null);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [classificationExpense, setClassificationExpense] =
+    useState<Expense | null>(null);
+  const [classificationType, setClassificationType] = useState<
+    'VOUCHER' | 'NON_VOUCHER' | null
+  >(null);
+  const [classificationReference, setClassificationReference] = useState('');
+  const [classificationDate, setClassificationDate] = useState('');
+  const [classificationDescription, setClassificationDescription] =
+    useState('');
+  const [voucherId, setVoucherId] = useState('');
+  const [voucherProofFiles, setVoucherProofFiles] = useState<
+    LocalExpenseProof[]
+  >([]);
+  const [classificationLoading, setClassificationLoading] = useState(false);
+  const [classificationSubmitting, setClassificationSubmitting] =
+    useState(false);
+  const [classificationError, setClassificationError] = useState('');
+  const [detailProofs, setDetailProofs] = useState<ExpenseProofAttachment[]>(
+    [],
+  );
+  const [detailProofsLoading, setDetailProofsLoading] = useState(false);
+  const [detailProofsError, setDetailProofsError] = useState('');
+  const [pdfLoadingExpenseId, setPdfLoadingExpenseId] = useState<string | null>(
+    null,
+  );
 
   const [form, setForm] = useState<ExpenseForm>(initialForm);
   const [categoryName, setCategoryName] = useState('');
@@ -303,13 +381,12 @@ export default function ExpensesPage() {
   }, [loadData, fetchFinancialYears]);
 
   const resetForm = () => {
-    const today = new Date().toISOString().slice(0, 10);
     const defaultExpenseDate =
       activeFinancialYear &&
-      today >= activeFinancialYear.start_date &&
-      today <= activeFinancialYear.end_date
-        ? today
-        : activeFinancialYear?.start_date || today;
+      businessToday >= toDateInput(activeFinancialYear.start_date) &&
+      businessToday <= toDateInput(activeFinancialYear.end_date)
+        ? businessToday
+        : expenseDateMinimum || businessToday;
     setForm({
       ...initialForm,
       expense_date: defaultExpenseDate,
@@ -404,12 +481,16 @@ export default function ExpensesPage() {
     }
     if (
       activeFinancialYear &&
-      (form.expense_date < activeFinancialYear.start_date ||
-        form.expense_date > activeFinancialYear.end_date)
+      (form.expense_date < toDateInput(activeFinancialYear.start_date) ||
+        form.expense_date > toDateInput(activeFinancialYear.end_date))
     ) {
       setError(
         `Expense date must be within active financial year ${activeFinancialYear.name}`,
       );
+      return;
+    }
+    if (form.expense_date > expenseDateMaximum) {
+      setError('Expense date cannot be in the future.');
       return;
     }
 
@@ -682,8 +763,345 @@ export default function ExpensesPage() {
     }
   };
 
+  const openClassificationForm = async (
+    expense: Expense,
+    voucherType: 'VOUCHER' | 'NON_VOUCHER',
+  ) => {
+    setClassificationExpense(expense);
+    setClassificationType(voucherType);
+    setClassificationDate(toDateInput(expense.expense_date));
+    setClassificationDescription(expense.description);
+    setClassificationReference('');
+    setVoucherId('');
+    setVoucherProofFiles([]);
+    setClassificationError('');
+    setClassificationLoading(true);
+
+    try {
+      const response = await api.get(
+        `/expenses/${expense.id}/classification-reference/${voucherType}`,
+      );
+      const responseData = response.data as {
+        reference?: string;
+        data?: { reference?: string };
+      };
+      const reference =
+        responseData.data?.reference ?? responseData.reference;
+      if (!reference) {
+        throw new Error('Unable to generate an expense reference.');
+      }
+      setClassificationReference(reference);
+    } catch (requestError: unknown) {
+      setClassificationError(
+        getErrorMessage(
+          requestError,
+          'Unable to generate an expense reference.',
+        ),
+      );
+    } finally {
+      setClassificationLoading(false);
+    }
+  };
+
+  const closeClassificationForm = () => {
+    voucherProofFiles.forEach((proof) => {
+      if (proof.previewUrl) URL.revokeObjectURL(proof.previewUrl);
+    });
+    setClassificationExpense(null);
+    setClassificationType(null);
+    setClassificationReference('');
+    setClassificationDate('');
+    setClassificationDescription('');
+    setVoucherId('');
+    setVoucherProofFiles([]);
+    setClassificationError('');
+  };
+
+  const handleVoucherProofSelection = (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const selectedFiles = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (voucherProofFiles.length + selectedFiles.length > 10) {
+      setClassificationError('You can upload a maximum of 10 proof files.');
+      return;
+    }
+
+    const allowedMimeTypes: Record<string, string> = {
+      '.pdf': 'application/pdf',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+    };
+    const acceptedFiles: LocalExpenseProof[] = [];
+
+    for (const file of selectedFiles) {
+      const extension = file.name
+        .slice(file.name.lastIndexOf('.'))
+        .toLowerCase();
+      if (
+        !allowedMimeTypes[extension] ||
+        (file.type && file.type !== allowedMimeTypes[extension]) ||
+        file.size === 0 ||
+        file.size > 10 * 1024 * 1024
+      ) {
+        setClassificationError(
+          'Proofs must be PDF, JPG, JPEG or PNG files no larger than 10 MB each.',
+        );
+        acceptedFiles.forEach((proof) => {
+          if (proof.previewUrl) URL.revokeObjectURL(proof.previewUrl);
+        });
+        return;
+      }
+
+      acceptedFiles.push({
+        file,
+        previewUrl: file.type.startsWith('image/')
+          ? URL.createObjectURL(file)
+          : null,
+      });
+    }
+
+    setClassificationError('');
+    setVoucherProofFiles((current) => [...current, ...acceptedFiles]);
+  };
+
+  const removeVoucherProof = (fileToRemove: File) => {
+    setVoucherProofFiles((current) => {
+      const removed = current.find((proof) => proof.file === fileToRemove);
+      if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+      return current.filter((proof) => proof.file !== fileToRemove);
+    });
+  };
+
+  const handleClassificationSubmit = async (
+    event: React.FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    if (!classificationExpense || !classificationType) return;
+
+    if (
+      classificationType === 'VOUCHER' &&
+      !voucherId.trim()
+    ) {
+      setClassificationError('Voucher ID is required.');
+      return;
+    }
+    if (
+      classificationType === 'VOUCHER' &&
+      expenses.some(
+        (expense) =>
+          expense.voucher_id?.trim().toLowerCase() ===
+          voucherId.trim().toLowerCase(),
+      )
+    ) {
+      setClassificationError('Voucher ID already exists.');
+      return;
+    }
+    if (
+      classificationType === 'VOUCHER' &&
+      voucherProofFiles.length === 0
+    ) {
+      setClassificationError('Upload at least one expense proof.');
+      return;
+    }
+
+    setClassificationSubmitting(true);
+    setClassificationError('');
+    try {
+      const url = `/expenses/${classificationExpense.id}/classification`;
+      if (classificationType === 'VOUCHER') {
+        const formData = new FormData();
+        formData.append('voucher_type', classificationType);
+        formData.append('voucher_id', voucherId.trim());
+        formData.append('expense_date', classificationDate);
+        formData.append('description', classificationDescription.trim());
+        voucherProofFiles.forEach(({ file }) =>
+          formData.append('proofs', file),
+        );
+        await api.post(url, formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+      } else {
+        await api.post(url, {
+          voucher_type: classificationType,
+          expense_date: classificationDate,
+          description: classificationDescription.trim(),
+        });
+      }
+
+      closeClassificationForm();
+      await loadData();
+    } catch (requestError: unknown) {
+      setClassificationError(
+        getErrorMessage(requestError, 'Failed to save expense classification.'),
+      );
+    } finally {
+      setClassificationSubmitting(false);
+    }
+  };
+
+  const handleDownloadProof = async (
+    attachment: ExpenseProofAttachment,
+  ) => {
+    try {
+      const response = await api.get(`/attachments/file/${attachment.id}`, {
+        responseType: 'blob',
+      });
+      const url = URL.createObjectURL(response.data as Blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = attachment.file_name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (requestError: unknown) {
+      setDetailProofsError(
+        getErrorMessage(requestError, 'Failed to download expense proof.'),
+      );
+    }
+  };
+
+  const handleOpenProof = async (attachment: ExpenseProofAttachment) => {
+    try {
+      const response = await api.get(`/attachments/file/${attachment.id}`, {
+        responseType: 'blob',
+      });
+      const url = URL.createObjectURL(response.data as Blob);
+      window.open(url, '_blank', 'noopener,noreferrer');
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (requestError: unknown) {
+      setDetailProofsError(
+        getErrorMessage(requestError, 'Failed to open expense proof.'),
+      );
+    }
+  };
+
+  const handleDownloadExpensePdf = async (expense: Expense) => {
+    if (
+      expense.voucher_type !== 'VOUCHER' &&
+      expense.voucher_type !== 'NON_VOUCHER'
+    ) {
+      return;
+    }
+
+    setPdfLoadingExpenseId(expense.id);
+    setError('');
+    try {
+      const attachments =
+        expense.voucher_type === 'VOUCHER'
+          ? unwrapList<ExpenseProofAttachment>(
+              (
+                await api.get(`/attachments/expense-voucher/${expense.id}`)
+              ).data,
+            )
+          : [];
+      const pdf = new jsPDF();
+      const left = 18;
+      let y = 38;
+      const reference =
+        expense.voucher_type === 'VOUCHER'
+          ? expense.voucher_no || 'Voucher'
+          : expense.non_voucher_reference || 'Reference';
+
+      const addField = (label: string, value: string) => {
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(10);
+        pdf.text(label, left, y);
+        y += 5;
+        pdf.setFont('helvetica', 'normal');
+        const lines = pdf.splitTextToSize(value || '-', 174);
+        pdf.text(lines, left, y);
+        y += lines.length * 5 + 4;
+      };
+
+      addField(
+        expense.voucher_type === 'VOUCHER' ? 'Voucher No' : 'Reference No',
+        reference,
+      );
+      if (expense.voucher_type === 'VOUCHER') {
+        addField('Voucher ID', expense.voucher_id || '');
+      } else {
+        addField('Classification', 'Non-Voucher');
+      }
+      addField('Date', formatDate(expense.expense_date));
+      addField('Description', expense.description);
+      addField('Payment Mode', expense.payment_mode || '');
+      const pdfAmount = new Intl.NumberFormat('en-IN', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(Number(expense.total_amount || 0));
+      addField('Amount', `INR ${pdfAmount}`);
+
+      if (attachments.length > 0) {
+        addField(
+          'Uploaded Proofs',
+          attachments.map((attachment) => attachment.file_name).join('\n'),
+        );
+      }
+
+      for (const attachment of attachments) {
+        if (
+          attachment.mime_type !== 'image/jpeg' &&
+          attachment.mime_type !== 'image/png'
+        ) {
+          continue;
+        }
+        const response = await api.get(
+          `/attachments/file/${attachment.id}`,
+          { responseType: 'blob' },
+        );
+        const imageData = await blobToDataUrl(response.data as Blob);
+        const imageProperties = pdf.getImageProperties(imageData);
+        const scale = Math.min(
+          170 / imageProperties.width,
+          220 / imageProperties.height,
+          1,
+        );
+        const width = imageProperties.width * scale;
+        const height = imageProperties.height * scale;
+        if (y + height > 275) {
+          pdf.addPage();
+          y = 38;
+        }
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(9);
+        pdf.text(attachment.file_name, left, y);
+        y += 5;
+        pdf.addImage(
+          imageData,
+          attachment.mime_type === 'image/png' ? 'PNG' : 'JPEG',
+          left,
+          y,
+          width,
+          height,
+        );
+        y += height + 8;
+      }
+
+      await addCompanyPdfHeaders(
+        pdf,
+        expense.voucher_type === 'VOUCHER'
+          ? 'PAYMENT VOUCHER'
+          : 'NON-VOUCHER EXPENSE',
+        y,
+      );
+      pdf.save(`${reference.replace(/[^\w.-]/g, '_')}.pdf`);
+    } catch (requestError: unknown) {
+      setError(
+        getErrorMessage(requestError, 'Failed to generate expense PDF.'),
+      );
+    } finally {
+      setPdfLoadingExpenseId(null);
+    }
+  };
+
   const handleViewExpense = async (expense: Expense) => {
     setError('');
+    setDetailProofs([]);
+    setDetailProofsLoading(false);
+    setDetailProofsError('');
 
     try {
       const response = await api.get(`/expenses/${expense.id}`);
@@ -693,11 +1111,27 @@ export default function ExpensesPage() {
           ? data.data
           : data;
 
-      setSelectedExpense(detail as Expense);
+      const detailedExpense = detail as Expense;
+      setSelectedExpense(detailedExpense);
+      if (detailedExpense.voucher_type === 'VOUCHER') {
+        setDetailProofsLoading(true);
+        try {
+          const proofResponse = await api.get(
+            `/attachments/expense-voucher/${expense.id}`,
+          );
+          setDetailProofs(
+            unwrapList<ExpenseProofAttachment>(proofResponse.data),
+          );
+        } catch (proofError: unknown) {
+          setDetailProofsError(
+            getErrorMessage(proofError, 'Failed to load voucher proofs.'),
+          );
+        } finally {
+          setDetailProofsLoading(false);
+        }
+      }
     } catch (err: unknown) {
-      setError(
-        getErrorMessage(err, 'Failed to load expense details'),
-      );
+      setError(getErrorMessage(err, 'Failed to load expense details'));
     }
   };
 
@@ -892,6 +1326,7 @@ export default function ExpensesPage() {
                     <th className="px-4 py-3.5 text-right">Taxable</th>
                     <th className="px-4 py-3.5 text-right">Total</th>
                     <th className="px-4 py-3.5 text-center">Status</th>
+                    <th className="px-4 py-3.5 text-center">Voucher Type</th>
                     <th className="px-4 py-3.5 text-center">Actions</th>
                   </tr>
                 </thead>
@@ -900,7 +1335,7 @@ export default function ExpensesPage() {
                   {loading ? (
                     <tr>
                       <td
-                        colSpan={9}
+                        colSpan={10}
                         className="py-12 text-center text-[#758195]"
                       >
                         Loading expenses...
@@ -909,7 +1344,7 @@ export default function ExpensesPage() {
                   ) : filteredExpenses.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={9}
+                        colSpan={10}
                         className="py-12 text-center text-[#758195]"
                       >
                         No matching expenses found.
@@ -963,6 +1398,40 @@ export default function ExpensesPage() {
                           </span>
                         </td>
 
+                        <td className="px-3 py-3.5 text-center">
+                          {expense.voucher_type ? (
+                            <span className="inline-flex whitespace-nowrap rounded-full bg-[#edf6f4] px-2.5 py-1 text-[10px] font-bold text-[#173e48]">
+                              {expense.voucher_type === 'VOUCHER'
+                                ? 'Voucher'
+                                : 'Non-Voucher'}
+                            </span>
+                          ) : (
+                            <div className="flex items-center justify-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void openClassificationForm(expense, 'VOUCHER')
+                                }
+                                className="rounded-md border border-[#d5e0dd] px-2 py-1 text-[10px] font-semibold text-[#173e48] hover:bg-[#edf6f4]"
+                              >
+                                Voucher
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void openClassificationForm(
+                                    expense,
+                                    'NON_VOUCHER',
+                                  )
+                                }
+                                className="rounded-md border border-[#e8edf3] px-2 py-1 text-[10px] font-semibold text-[#758195] hover:bg-[#f6f8fb]"
+                              >
+                                Non-Voucher
+                              </button>
+                            </div>
+                          )}
+                        </td>
+
                         <td className="px-4 py-3.5">
                           <div className="flex items-center justify-center gap-2">
                             <button
@@ -973,6 +1442,28 @@ export default function ExpensesPage() {
                             >
                               <Eye className="h-4 w-4" />
                             </button>
+
+                            {expense.voucher_type && (
+                              <button
+                                type="button"
+                                title={
+                                  expense.voucher_type === 'VOUCHER'
+                                    ? 'Download voucher PDF'
+                                    : 'Download non-voucher PDF'
+                                }
+                                disabled={pdfLoadingExpenseId === expense.id}
+                                onClick={() =>
+                                  void handleDownloadExpensePdf(expense)
+                                }
+                                className="rounded-md p-1.5 text-[#173e48] hover:bg-[#edf6f4] disabled:opacity-50"
+                              >
+                                {pdfLoadingExpenseId === expense.id ? (
+                                  <RefreshCw className="h-4 w-4 animate-spin" />
+                                ) : (
+                                  <FileDown className="h-4 w-4" />
+                                )}
+                              </button>
+                            )}
 
                             {expense.status === 'DRAFT' && (
                               <>
@@ -1010,7 +1501,7 @@ export default function ExpensesPage() {
                               </>
                             )}
 
-                            {expense.status === 'POSTED' && (
+                            {expense.status === 'POSTED' && canReverseExpenses && (
                               <button
                                 type="button"
                                 title="Reverse expense"
@@ -1162,8 +1653,8 @@ export default function ExpensesPage() {
                       <input
                         required
                         type="date"
-                        min={activeFinancialYear?.start_date}
-                        max={activeFinancialYear?.end_date}
+                        min={expenseDateMinimum}
+                        max={expenseDateMaximum}
                         value={form.expense_date}
                         onChange={(event) =>
                           setField('expense_date', event.target.value)
@@ -1539,6 +2030,204 @@ export default function ExpensesPage() {
             </div>
           )}
 
+          {classificationExpense && classificationType && (
+            <div className="fixed inset-0 z-[80] flex items-center justify-center overflow-y-auto bg-[#0a2025]/60 p-4 backdrop-blur-sm">
+              <div className="my-auto w-full max-w-lg space-y-4 rounded-xl border border-[#e8edf3] bg-white p-5 shadow-2xl md:p-6">
+                <div className="flex items-center justify-between border-b border-[#e8edf3] pb-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#17223a]">
+                      {classificationType === 'VOUCHER'
+                        ? 'Add Voucher Expense'
+                        : 'Add Non-Voucher Expense'}
+                    </h3>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleClassificationSubmit}
+                  className="space-y-3 text-xs"
+                >
+                  <div>
+                    <label className="mb-1 block font-bold text-[#17223a]">
+                      Date
+                    </label>
+                    <input
+                      required
+                      type="date"
+                      min={expenseDateMinimum}
+                      max={expenseDateMaximum}
+                      value={classificationDate}
+                      readOnly={classificationExpense.status !== 'DRAFT'}
+                      onChange={(event) =>
+                        setClassificationDate(event.target.value)
+                      }
+                      className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48] read-only:bg-[#f6f8fb]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block font-bold text-[#17223a]">
+                      {classificationType === 'VOUCHER'
+                        ? 'Voucher No'
+                        : 'Reference No'}
+                    </label>
+                    <input
+                      readOnly
+                      value={
+                        classificationLoading
+                          ? 'Generating...'
+                          : classificationReference
+                      }
+                      className="w-full rounded-lg border border-[#e8edf3] bg-[#f6f8fb] px-3 py-2.5 text-[#758195]"
+                    />
+                  </div>
+
+                  {classificationType === 'VOUCHER' && (
+                    <div>
+                      <label className="mb-1 block font-bold text-[#17223a]">
+                        Voucher ID *
+                      </label>
+                      <input
+                        required
+                        maxLength={100}
+                        value={voucherId}
+                        onChange={(event) => setVoucherId(event.target.value)}
+                        placeholder="Enter Voucher ID"
+                        className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48]"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="mb-1 block font-bold text-[#17223a]">
+                      Description
+                    </label>
+                    <input
+                      required
+                      maxLength={500}
+                      value={classificationDescription}
+                      readOnly={classificationExpense.status !== 'DRAFT'}
+                      onChange={(event) =>
+                        setClassificationDescription(event.target.value)
+                      }
+                      className="w-full rounded-lg border border-[#e8edf3] px-3 py-2.5 outline-none focus:border-[#173e48] read-only:bg-[#f6f8fb]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block font-bold text-[#17223a]">
+                      Payment Mode
+                    </label>
+                    <input
+                      readOnly
+                      value={classificationExpense.payment_mode || 'Not specified'}
+                      className="w-full rounded-lg border border-[#e8edf3] bg-[#f6f8fb] px-3 py-2.5 text-[#758195]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block font-bold text-[#17223a]">
+                      Amount
+                    </label>
+                    <input
+                      readOnly
+                      value={formatINR(
+                        Number(classificationExpense.total_amount || 0),
+                      )}
+                      className="w-full rounded-lg border border-[#e8edf3] bg-[#f6f8fb] px-3 py-2.5 font-bold text-[#173e48]"
+                    />
+                  </div>
+
+                  {classificationType === 'VOUCHER' && (
+                    <div>
+                      <label className="mb-1 block font-bold text-[#17223a]">
+                        Upload Expense Proof *
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#b8c9c5] bg-[#f9fafc] px-3 py-3 text-xs font-semibold text-[#173e48] hover:bg-[#edf6f4]">
+                        <Upload className="h-4 w-4" />
+                        Select PDF, JPG or PNG files
+                        <input
+                          type="file"
+                          multiple
+                          accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                          onChange={handleVoucherProofSelection}
+                          className="sr-only"
+                        />
+                      </label>
+                      <div className="mt-2 space-y-2">
+                        {voucherProofFiles.map(({ file, previewUrl }) => (
+                          <div
+                            key={`${file.name}-${file.lastModified}-${file.size}`}
+                            className="flex items-center justify-between gap-3 rounded-lg border border-[#e8edf3] px-3 py-2"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              {previewUrl && (
+                                <Image
+                                  src={previewUrl}
+                                  alt={`Preview of ${file.name}`}
+                                  width={40}
+                                  height={40}
+                                  unoptimized
+                                  className="h-10 w-10 rounded object-cover"
+                                />
+                              )}
+                              <span className="truncate text-[#17223a]">
+                                {file.name}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => removeVoucherProof(file)}
+                              aria-label={`Remove ${file.name}`}
+                              className="shrink-0 rounded-md p-1 text-red-600 hover:bg-red-50"
+                            >
+                              <X className="h-4 w-4" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {classificationError && (
+                    <p
+                      role="alert"
+                      className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700"
+                    >
+                      {classificationError}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2 border-t border-[#e8edf3] pt-3">
+                    <button
+                      type="button"
+                      onClick={closeClassificationForm}
+                      disabled={classificationSubmitting}
+                      className="rounded-lg border border-[#e8edf3] px-4 py-2.5 text-xs font-semibold text-[#758195]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={
+                        classificationSubmitting ||
+                        classificationLoading ||
+                        !classificationReference
+                      }
+                      className="rounded-lg bg-[#173e48] px-4 py-2.5 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {classificationSubmitting
+                        ? 'Saving...'
+                        : classificationType === 'VOUCHER'
+                          ? 'Save Voucher'
+                          : 'Save Non-Voucher'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
           {showCategoryModal && (
             <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#0a2025]/60 p-4 backdrop-blur-sm">
               <div className="w-full max-w-md space-y-4 rounded-xl bg-white p-6 shadow-2xl">
@@ -1748,6 +2437,84 @@ export default function ExpensesPage() {
                     {selectedExpense.journal_entry_id || 'Not posted'}
                   </p>
                 </div>
+
+                {selectedExpense.voucher_type && (
+                  <div className="rounded-lg border border-[#e8edf3] p-3">
+                    <p className="text-xs font-bold text-[#17223a]">
+                      {selectedExpense.voucher_type === 'VOUCHER'
+                        ? 'Voucher Details and Proofs'
+                        : 'Non-Voucher Reference'}
+                    </p>
+                    {selectedExpense.voucher_type === 'VOUCHER' ? (
+                      <div className="mt-2 space-y-2">
+                        <div className="grid gap-2 text-xs sm:grid-cols-2">
+                          <p>
+                            <span className="text-[#8993a5]">Voucher No:</span>{' '}
+                            <span className="font-mono font-semibold">
+                              {selectedExpense.voucher_no || '-'}
+                            </span>
+                          </p>
+                          <p>
+                            <span className="text-[#8993a5]">Voucher ID:</span>{' '}
+                            <span className="font-mono font-semibold">
+                              {selectedExpense.voucher_id || '-'}
+                            </span>
+                          </p>
+                        </div>
+                        {detailProofsLoading ? (
+                          <p className="text-xs text-[#758195]">
+                            Loading proof files...
+                          </p>
+                        ) : detailProofsError ? (
+                          <p role="alert" className="text-xs text-red-600">
+                            {detailProofsError}
+                          </p>
+                        ) : detailProofs.length > 0 ? (
+                          <div className="space-y-2">
+                            {detailProofs.map((attachment) => (
+                              <div
+                                key={attachment.id}
+                                className="flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="min-w-0 truncate text-[#758195]">
+                                  {attachment.file_name}
+                                </span>
+                                <div className="flex shrink-0 gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleOpenProof(attachment)
+                                    }
+                                    className="font-semibold text-[#173e48] hover:underline"
+                                  >
+                                    View
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleDownloadProof(attachment)
+                                    }
+                                    className="font-semibold text-[#173e48] hover:underline"
+                                  >
+                                    Download
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-[#758195]">
+                            No voucher proof files found.
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="mt-1 font-mono text-xs text-[#758195]">
+                        {selectedExpense.non_voucher_reference || '-'}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="button"

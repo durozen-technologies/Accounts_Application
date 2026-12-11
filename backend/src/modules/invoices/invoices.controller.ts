@@ -10,6 +10,7 @@ import {
   UseGuards,
   Res,
   Headers,
+  Query,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { InvoicesService } from './invoices.service';
@@ -36,6 +37,22 @@ export class InvoicesController {
   @Get()
   findAll() {
     return this.invoicesService.findAll();
+  }
+
+  @Get('customer-counts')
+  getCustomerCounts() {
+    return this.invoicesService.getCustomerCounts();
+  }
+
+  @Get('validate-duplicates')
+  checkDuplicateNumbers(
+    @Query('po_reference_number') poReferenceNumber?: string,
+    @Query('invoice_number') invoiceNumber?: string,
+  ) {
+    return this.invoicesService.checkDuplicateNumbers(
+      poReferenceNumber,
+      invoiceNumber,
+    );
   }
 
   @Post()

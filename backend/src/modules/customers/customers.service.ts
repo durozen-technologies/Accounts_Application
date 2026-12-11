@@ -32,6 +32,10 @@ import { AuditService } from '../audit/audit.service';
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { BusinessRole } from '../../shared/enums/business-role.enum';
+import { PartiesService } from '../parties/parties.service';
+import { VendorsService } from '../vendors/vendors.service';
+import { Vendor } from '../vendors/entities/vendor.entity';
 
 interface AuditActor {
   user_id: string;
@@ -48,6 +52,8 @@ export class CustomersService {
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
     private readonly notificationsService: NotificationsService,
+    private readonly partiesService: PartiesService,
+    private readonly vendorsService: VendorsService,
   ) {}
 
   private getAuditSnapshot(customer: Customer) {
@@ -83,6 +89,9 @@ export class CustomersService {
         'payment_allocations',
       )
       .leftJoinAndSelect('customer.credit_notes', 'credit_notes');
+    qb.leftJoinAndSelect('customer.party', 'party')
+      .leftJoin('party.vendor', 'party_vendor')
+      .addSelect(['party_vendor.id', 'party_vendor.vendor_code']);
 
     if (query?.status) {
       qb.andWhere('customer.status = :status', {
@@ -211,6 +220,7 @@ export class CustomersService {
         'customer_payments.receiving_account',
         'customer_payments.allocations',
         'credit_notes',
+        'party',
       ],
     });
 
@@ -296,6 +306,13 @@ export class CustomersService {
     dto: CreateCustomerDto,
     actor: AuditActor,
   ): Promise<Customer> {
+    const businessRoles = dto.business_roles ?? [BusinessRole.CUSTOMER];
+    if (!businessRoles.includes(BusinessRole.CUSTOMER)) {
+      throw new BadRequestException(
+        'The Customer role is required in Customer Master. Create vendor-only parties from Vendor Master.',
+      );
+    }
+
     if (!dto.name || !dto.name.trim()) {
       throw new BadRequestException(
         'Customer Name is mandatory.',
@@ -378,8 +395,12 @@ export class CustomersService {
 
     let cleanGstin: string | undefined = undefined;
 
-    if (dto.gstin && dto.gstin.trim()) {
-      cleanGstin = dto.gstin.trim().toUpperCase();
+    if (
+      dto.gstin !== undefined &&
+      dto.gstin !== null &&
+      dto.gstin !== ''
+    ) {
+      cleanGstin = dto.gstin.toUpperCase();
 
       const gstinValidation =
         validateGSTINFormat(cleanGstin);
@@ -418,15 +439,6 @@ export class CustomersService {
       stateValidation.code ||
       dto.state_code.trim().padStart(2, '0');
 
-    if (
-      cleanGstin &&
-      cleanGstin.slice(0, 2) !== canonicalStateCode
-    ) {
-      throw new BadRequestException(
-        `GSTIN state code "${cleanGstin.slice(0, 2)}" must match the customer state code "${canonicalStateCode}" (${canonicalState}).`,
-      );
-    }
-
     const openingBalance =
       dto.opening_balance === undefined
         ? 0
@@ -460,7 +472,7 @@ export class CustomersService {
 
       if (existingGstin) {
         throw new ConflictException(
-          `A customer with GSTIN "${cleanGstin}" already exists (${existingGstin.name} - ${existingGstin.customer_code}).`,
+          'This GSTIN is already registered.',
         );
       }
     }
@@ -502,9 +514,44 @@ export class CustomersService {
     });
 
     try {
-      const savedCustomer =
+      const creation =
         await this.dataSource.transaction(async (manager) => {
+          const party = await this.partiesService.upsertFromCustomer(
+            manager,
+            customer,
+            true,
+          );
+          const existingCustomer = await manager
+            .getRepository(Customer)
+            .findOne({ where: { party_id: party.id } });
+          if (existingCustomer) {
+            throw new ConflictException(
+              `This party already has customer ID ${existingCustomer.customer_code}.`,
+            );
+          }
+
+          customer.party_id = party.id;
+          customer.name = party.name;
+          customer.business_name = party.business_name;
+          customer.contact_person = party.contact_person;
+          customer.mobile = party.mobile;
+          customer.email = party.email;
+          customer.gstin = party.gstin;
+          customer.billing_address = party.address;
+          customer.city = party.city;
+          customer.state = party.state;
+          customer.state_code = party.state_code;
+          customer.pincode = party.pincode;
           const saved = await manager.save(customer);
+          let createdVendor: Vendor | null = null;
+
+          if (businessRoles.includes(BusinessRole.VENDOR)) {
+            createdVendor =
+              await this.vendorsService.createLinkedPartyRole(
+                manager,
+                party,
+              );
+          }
 
           if (openingBalance > 0) {
             const activeFy =
@@ -525,9 +572,10 @@ export class CustomersService {
             );
           }
 
-          return saved;
+          return { savedCustomer: saved, createdVendor };
         });
 
+      const { savedCustomer, createdVendor } = creation;
       const auditLog = await this.auditService.log({
         user_id: actor.user_id,
         action: 'CREATE',
@@ -550,9 +598,23 @@ export class CustomersService {
         },
       );
 
+      if (createdVendor) {
+        await this.vendorsService.recordVendorCreation(
+          createdVendor,
+          actor.user_id,
+        );
+      }
+
       return savedCustomer;
     } catch (error: any) {
       if (error?.code === '23505') {
+        const constraint =
+          error?.constraint ?? error?.driverError?.constraint;
+        if (constraint === 'UQ_parties_gstin') {
+          throw new ConflictException(
+            'This GSTIN is already registered.',
+          );
+        }
         throw new ConflictException(
           'A customer with this code, mobile, or GSTIN already exists.',
         );
@@ -560,6 +622,41 @@ export class CustomersService {
 
       throw error;
     }
+  }
+
+  async getRoleSummary(): Promise<{
+    total_customers: number;
+    active_customers: number;
+    inactive_customers: number;
+    total_vendors: number;
+    both_roles: number;
+  }> {
+    const [summary]: Array<Record<string, string | number>> =
+      await this.dataSource.query(`
+        SELECT
+          (SELECT COUNT(DISTINCT c.party_id)::text
+            FROM customers c) AS total_customers,
+          (SELECT COUNT(DISTINCT c.party_id)::text
+            FROM customers c
+            WHERE c.status = 'ACTIVE') AS active_customers,
+          (SELECT COUNT(DISTINCT c.party_id)::text
+            FROM customers c
+            WHERE c.status = 'INACTIVE') AS inactive_customers,
+          (SELECT COUNT(DISTINCT v.party_id)::text
+            FROM vendors v) AS total_vendors,
+          (SELECT COUNT(DISTINCT c.party_id)::text
+            FROM customers c
+            INNER JOIN vendors v
+              ON v.party_id = c.party_id) AS both_roles
+      `);
+
+    return {
+      total_customers: Number(summary.total_customers),
+      active_customers: Number(summary.active_customers),
+      inactive_customers: Number(summary.inactive_customers),
+      total_vendors: Number(summary.total_vendors),
+      both_roles: Number(summary.both_roles),
+    };
   }
 
   /**
@@ -571,6 +668,15 @@ export class CustomersService {
     dto: UpdateCustomerDto,
     actor: AuditActor,
   ): Promise<Customer> {
+    if (
+      dto.business_roles &&
+      !dto.business_roles.includes(BusinessRole.CUSTOMER)
+    ) {
+      throw new BadRequestException(
+        'The Customer role cannot be removed from Customer Master.',
+      );
+    }
+
     const customer = await this.findById(id);
 
     const oldValues = this.getAuditSnapshot(customer);
@@ -667,7 +773,7 @@ export class CustomersService {
     let cleanGstin = customer.gstin;
 
     if (dto.gstin !== undefined) {
-      const trimmed = dto.gstin?.trim() || '';
+      const trimmed = dto.gstin ?? '';
 
       if (trimmed) {
         const uppercaseGstin = trimmed.toUpperCase();
@@ -689,7 +795,7 @@ export class CustomersService {
 
           if (existingGstin && existingGstin.id !== id) {
             throw new ConflictException(
-              `A customer with GSTIN "${uppercaseGstin}" already exists (${existingGstin.name} - ${existingGstin.customer_code}).`,
+              'This GSTIN is already registered.',
             );
           }
         }
@@ -734,15 +840,6 @@ export class CustomersService {
       const canonicalStateCode =
         stateValidation.code ||
         targetStateCode.padStart(2, '0');
-
-      if (
-        cleanGstin &&
-        cleanGstin.slice(0, 2) !== canonicalStateCode
-      ) {
-        throw new BadRequestException(
-          `GSTIN state code "${cleanGstin.slice(0, 2)}" must match the customer state code "${canonicalStateCode}" (${canonicalState}).`,
-        );
-      }
 
       customer.state = canonicalState;
       customer.state_code = canonicalStateCode;
@@ -809,9 +906,23 @@ export class CustomersService {
     }
 
     try {
-      const updatedCustomer =
+      const updateResult =
         await this.dataSource.transaction(async (manager) => {
           const savedCustomer = await manager.save(customer);
+          const party = await this.partiesService.upsertFromCustomer(
+            manager,
+            savedCustomer,
+          );
+          savedCustomer.party_id = party.id;
+          let createdVendor: Vendor | null = null;
+
+          if (dto.business_roles?.includes(BusinessRole.VENDOR)) {
+            createdVendor =
+              await this.vendorsService.createLinkedPartyRole(
+                manager,
+                party,
+              );
+          }
 
           const openingBalanceDelta =
             Number(savedCustomer.opening_balance) -
@@ -836,9 +947,10 @@ export class CustomersService {
             );
           }
 
-          return savedCustomer;
+          return { savedCustomer, createdVendor };
         });
 
+      const { savedCustomer: updatedCustomer, createdVendor } = updateResult;
       await this.auditService.log({
         user_id: actor.user_id,
         action: 'UPDATE',
@@ -849,9 +961,23 @@ export class CustomersService {
         new_values: this.getAuditSnapshot(updatedCustomer),
       });
 
+      if (createdVendor) {
+        await this.vendorsService.recordVendorCreation(
+          createdVendor,
+          actor.user_id,
+        );
+      }
+
       return updatedCustomer;
     } catch (error: any) {
       if (error?.code === '23505') {
+        const constraint =
+          error?.constraint ?? error?.driverError?.constraint;
+        if (constraint === 'UQ_parties_gstin') {
+          throw new ConflictException(
+            'This GSTIN is already registered.',
+          );
+        }
         throw new ConflictException(
           'A customer with this mobile or GSTIN already exists.',
         );

@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import { formatINR, formatDate } from '../../lib/format';
 import api from '../../lib/api';
+import { useAuthStore } from '../../store/auth.store';
 import {
   PlusCircle,
   ArrowUpRight,
@@ -15,6 +16,7 @@ import {
   Users,
   RefreshCw,
   RotateCcw,
+  Search,
 } from 'lucide-react';
 
 interface Vendor {
@@ -47,11 +49,40 @@ interface VendorPayment {
 interface VendorBill {
   id: string;
   vendor_id: string;
+  vendor?: Vendor;
   bill_number?: string;
   vendor_bill_number?: string;
+  due_date: string | Date;
+  days_overdue?: number;
+  ageing_bucket?: Exclude<AgeingBucket, 'ALL'>;
+  due_date_status?: 'WITHIN_TERM' | 'DUE_TODAY' | 'OVERDUE';
   balance_due: number;
   status?: string;
 }
+
+type AgeingBucket =
+  | 'ALL'
+  | 'CURRENT'
+  | 'DAYS_1_30'
+  | 'DAYS_31_60'
+  | 'DAYS_61_90'
+  | 'ABOVE_90';
+
+const ageingBucketLabels: Record<Exclude<AgeingBucket, 'ALL'>, string> = {
+  CURRENT: 'Current',
+  DAYS_1_30: '1–30 Days',
+  DAYS_31_60: '31–60 Days',
+  DAYS_61_90: '61–90 Days',
+  ABOVE_90: '90+ Days',
+};
+
+const ageingBucketClasses: Record<Exclude<AgeingBucket, 'ALL'>, string> = {
+  CURRENT: 'bg-[#edf6f4] text-[#1b9e76] border border-[#1b9e76]/20',
+  DAYS_1_30: 'bg-[#fff9ed] text-[#c18a2a] border border-[#c18a2a]/20',
+  DAYS_31_60: 'bg-[#fff4df] text-[#d49422] border border-[#d49422]/20',
+  DAYS_61_90: 'bg-[#feecef] text-[#d75a67] border border-[#d75a67]/20',
+  ABOVE_90: 'bg-[#f8d7da] text-[#842029] border border-[#f5c6cb] font-extrabold',
+};
 
 interface AgeingSummary {
   total_outstanding: number;
@@ -221,11 +252,25 @@ const getErrorMessage = (err: unknown): string => {
 };
 
 export default function PayablesPage() {
+  const user = useAuthStore((state) => state.user);
+  const canReversePayables =
+    user?.role === 'CEO' ||
+    (user?.role === 'ACCOUNTANT' &&
+      user.reversal_page_permissions?.PAYABLES === true);
   const [payments, setPayments] = useState<VendorPayment[]>([]);
   const [bills, setBills] = useState<VendorBill[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [ageing, setAgeing] = useState<AgeingSummary>(emptyAgeing);
+  const [ageingBucket, setAgeingBucket] =
+    useState<AgeingBucket>('ALL');
+  const [ageingSearch, setAgeingSearch] = useState('');
+  const [ageingBills, setAgeingBills] = useState<VendorBill[]>([]);
+  const [ageingBillsLoading, setAgeingBillsLoading] = useState(true);
+  const [ageingBillsError, setAgeingBillsError] = useState('');
+  const [ageingReloadVersion, setAgeingReloadVersion] = useState(0);
+  const [ageingBillPage, setAgeingBillPage] = useState(1);
+  const [ageingBillPageSize, setAgeingBillPageSize] = useState(10);
   const [advanceSummary, setAdvanceSummary] =
     useState<VendorAdvanceSummary>(emptyAdvanceSummary);
 
@@ -260,6 +305,7 @@ export default function PayablesPage() {
 
   const [reversingId, setReversingId] = useState('');
   const [reverseError, setReverseError] = useState('');
+  const ageingBillRequest = useRef(0);
 
   const loadData = async () => {
     setLoading(true);
@@ -295,6 +341,7 @@ export default function PayablesPage() {
       setBankAccounts(bankList);
       setAgeing(extractAgeing(ageingRes.data));
       setAdvanceSummary(vendorAdvanceSummary);
+      setAgeingReloadVersion((version) => version + 1);
 
       // Reset both pagination sections after refreshing data
       setActiveCurrentPage(1);
@@ -324,6 +371,54 @@ export default function PayablesPage() {
 
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (loading) {
+      return;
+    }
+
+    let active = true;
+    const timer = window.setTimeout(() => {
+      const requestId = ++ageingBillRequest.current;
+      setAgeingBillsLoading(true);
+      setAgeingBillsError('');
+
+      void api
+        .get('/vendor-bills', {
+          params: {
+            forAgeing: 'true',
+            ageingBucket,
+            search: ageingSearch.trim(),
+          },
+        })
+        .then((response) => {
+          if (!active || requestId !== ageingBillRequest.current) {
+            return;
+          }
+
+          setAgeingBills(extractArray<VendorBill>(response.data));
+          setAgeingBillPage(1);
+        })
+        .catch((error: unknown) => {
+          if (!active || requestId !== ageingBillRequest.current) {
+            return;
+          }
+
+          console.error('Payables ageing bills load error:', error);
+          setAgeingBillsError(getErrorMessage(error));
+        })
+        .finally(() => {
+          if (active && requestId === ageingBillRequest.current) {
+            setAgeingBillsLoading(false);
+          }
+        });
+    }, 250);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [ageingBucket, ageingReloadVersion, ageingSearch, loading]);
 
   if (dataLoadError || loading) {
     return (
@@ -386,6 +481,21 @@ export default function PayablesPage() {
   const paginatedReversedPayments = reversedPayments.slice(
     reversedStartIndex,
     reversedStartIndex + reversedItemsPerPage,
+  );
+
+  const ageingBillTotalPages = Math.max(
+    1,
+    Math.ceil(ageingBills.length / ageingBillPageSize),
+  );
+  const ageingBillStartIndex =
+    (ageingBillPage - 1) * ageingBillPageSize;
+  const paginatedAgeingBills = ageingBills.slice(
+    ageingBillStartIndex,
+    ageingBillStartIndex + ageingBillPageSize,
+  );
+  const filteredAgeingOutstanding = ageingBills.reduce(
+    (total, bill) => total + Number(bill.balance_due || 0),
+    0,
   );
 
   const vendorUnpaidBills = bills.filter(
@@ -621,7 +731,7 @@ export default function PayablesPage() {
                 {p.status || '-'}
               </span>
 
-              {p.status === 'POSTED' && (
+              {p.status === 'POSTED' && canReversePayables && (
                 <button
                   type="button"
                   disabled={reversingId === p.id}
@@ -641,6 +751,7 @@ export default function PayablesPage() {
 
   const ageingCards = [
     {
+      bucket: 'CURRENT' as const,
       label: 'Current',
       value: ageing.current,
       description: 'Not yet overdue',
@@ -648,6 +759,7 @@ export default function PayablesPage() {
       background: 'bg-[#edf8f4]',
     },
     {
+      bucket: 'DAYS_1_30' as const,
       label: '1–30 Days',
       value: ageing.days_1_30,
       description: 'Overdue up to 30 days',
@@ -655,6 +767,7 @@ export default function PayablesPage() {
       background: 'bg-[#fff8e8]',
     },
     {
+      bucket: 'DAYS_31_60' as const,
       label: '31–60 Days',
       value: ageing.days_31_60,
       description: 'Overdue 31 to 60 days',
@@ -662,6 +775,7 @@ export default function PayablesPage() {
       background: 'bg-[#fff3e8]',
     },
     {
+      bucket: 'DAYS_61_90' as const,
       label: '61–90 Days',
       value: ageing.days_61_90,
       description: 'Overdue 61 to 90 days',
@@ -669,6 +783,7 @@ export default function PayablesPage() {
       background: 'bg-[#fff0ed]',
     },
     {
+      bucket: 'ABOVE_90' as const,
       label: 'Above 90 Days',
       value: ageing.above_90,
       description: 'Overdue more than 90 days',
@@ -759,9 +874,19 @@ export default function PayablesPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               {ageingCards.map((item) => (
-                <div
+                <button
+                  type="button"
                   key={item.label}
-                  className="bg-white rounded-xl border border-[#e8edf3] p-4 shadow-sm"
+                  aria-pressed={ageingBucket === item.bucket}
+                  onClick={() => {
+                    setAgeingBucket(item.bucket);
+                    setAgeingBillPage(1);
+                  }}
+                  className={`w-full rounded-xl border p-4 text-left shadow-sm ${
+                    ageingBucket === item.bucket
+                      ? 'border-[#173e48] ring-2 ring-[#173e48]/20'
+                      : 'border-[#e8edf3]'
+                  } bg-white`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs font-bold text-[#17223a]">
@@ -785,9 +910,196 @@ export default function PayablesPage() {
                       }}
                     />
                   </div>
-                </div>
+                </button>
               ))}
             </div>
+
+            <section className="overflow-hidden rounded-xl border border-[#e8edf3] bg-white shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e8edf3] p-4">
+                <div>
+                  <h3 className="text-sm font-bold text-[#17223a]">
+                    Outstanding Vendor Bills
+                  </h3>
+                  <p className="mt-1 text-xs text-[#8993a5]">
+                    Filtered outstanding: {formatINR(filteredAgeingOutstanding)}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="relative">
+                    <span className="sr-only">Search vendor bills</span>
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8993a5]" />
+                    <input
+                      type="search"
+                      value={ageingSearch}
+                      onChange={(event) => {
+                        setAgeingSearch(event.target.value);
+                        setAgeingBillPage(1);
+                      }}
+                      placeholder="Search vendor or bill"
+                      className="w-48 rounded-lg border border-[#e8edf3] bg-white py-2 pl-8 pr-3 text-xs text-[#17223a] outline-none focus:border-[#173e48]"
+                    />
+                  </label>
+
+                  <label>
+                    <span className="sr-only">Filter ageing bucket</span>
+                    <select
+                      value={ageingBucket}
+                      onChange={(event) => {
+                        setAgeingBucket(event.target.value as AgeingBucket);
+                        setAgeingBillPage(1);
+                      }}
+                      className="rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs text-[#17223a]"
+                    >
+                      <option value="ALL">All Ageing Buckets</option>
+                      <option value="CURRENT">Current</option>
+                      <option value="DAYS_1_30">1–30 Days</option>
+                      <option value="DAYS_31_60">31–60 Days</option>
+                      <option value="DAYS_61_90">61–90 Days</option>
+                      <option value="ABOVE_90">Above 90 Days</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#e8edf3] bg-[#f6f8fb] text-[11px] font-semibold uppercase tracking-wider text-[#8993a5]">
+                    <tr>
+                      <th className="px-4 py-3">Bill Number</th>
+                      <th className="px-4 py-3">Vendor</th>
+                      <th className="px-4 py-3">Due Date</th>
+                      <th className="px-4 py-3">Age / Overdue</th>
+                      <th className="px-4 py-3">Ageing Bucket</th>
+                      <th className="px-4 py-3 text-right">Outstanding</th>
+                      <th className="px-4 py-3 text-center">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e8edf3]">
+                    {ageingBillsLoading ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-[#758195]">
+                          Loading outstanding vendor bills...
+                        </td>
+                      </tr>
+                    ) : ageingBillsError ? (
+                      <tr>
+                        <td colSpan={7} role="alert" className="py-8 text-center text-[#b64552]">
+                          {ageingBillsError}
+                        </td>
+                      </tr>
+                    ) : paginatedAgeingBills.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-[#758195]">
+                          No outstanding vendor bills match this filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedAgeingBills.map((bill) => {
+                        const bucket = bill.ageing_bucket ?? 'CURRENT';
+                        return (
+                          <tr key={bill.id} className="hover:bg-[#edf6f4]/40">
+                            <td className="px-4 py-3 font-mono font-bold text-[#173e48]">
+                              {bill.bill_number || bill.vendor_bill_number || '-'}
+                            </td>
+                            <td className="px-4 py-3 font-semibold text-[#17223a]">
+                              {bill.vendor?.name || '-'}
+                            </td>
+                            <td className="px-4 py-3 text-[#758195]">
+                              {formatDate(bill.due_date)}
+                            </td>
+                            <td className="px-4 py-3">
+                              {bill.due_date_status === 'OVERDUE' &&
+                              Number(bill.days_overdue) > 0 ? (
+                                <span className="font-bold text-[#d75a67]">
+                                  {bill.days_overdue} days overdue
+                                </span>
+                              ) : bill.due_date_status === 'DUE_TODAY' ? (
+                                <span className="font-medium text-[#d49422]">
+                                  Due today
+                                </span>
+                              ) : (
+                                <span className="font-medium text-[#1b9e76]">
+                                  Within term
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${ageingBucketClasses[bucket]}`}
+                              >
+                                {ageingBucketLabels[bucket]}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-right font-bold text-[#17223a]">
+                              {formatINR(Number(bill.balance_due || 0))}
+                            </td>
+                            <td className="px-4 py-3 text-center text-[#758195]">
+                              {bill.status || '-'}
+                            </td>
+                          </tr>
+                          );
+                        })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {!ageingBillsLoading && !ageingBillsError && ageingBills.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8edf3] px-4 py-3 text-xs">
+                  <span className="text-[#758195]">
+                    Showing {ageingBillStartIndex + 1}–
+                    {Math.min(
+                      ageingBillStartIndex + ageingBillPageSize,
+                      ageingBills.length,
+                    )}{' '}
+                    of {ageingBills.length}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-2 text-[#758195]">
+                      Rows per page:
+                      <select
+                        value={ageingBillPageSize}
+                        onChange={(event) => {
+                          setAgeingBillPageSize(Number(event.target.value));
+                          setAgeingBillPage(1);
+                        }}
+                        className="rounded-lg border border-[#e8edf3] bg-white px-2 py-1.5 text-[#17223a]"
+                      >
+                        <option value={10}>10</option>
+                        <option value={25}>25</option>
+                        <option value={50}>50</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={ageingBillPage === 1}
+                      onClick={() =>
+                        setAgeingBillPage((page) => Math.max(1, page - 1))
+                      }
+                      className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Previous
+                    </button>
+                    <span className="whitespace-nowrap text-[#17223a]">
+                      Page {ageingBillPage} of {ageingBillTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={ageingBillPage >= ageingBillTotalPages}
+                      onClick={() =>
+                        setAgeingBillPage((page) =>
+                          Math.min(ageingBillTotalPages, page + 1),
+                        )
+                      }
+                      className="rounded-lg border border-[#e8edf3] px-3 py-1.5 text-[#17223a] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
           </section>
 
           <section className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm space-y-4">

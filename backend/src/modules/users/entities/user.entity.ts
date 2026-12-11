@@ -34,9 +34,9 @@ export class User extends BaseEntity {
     default: {
       JOURNAL_ENTRIES: true,
       INVOICES: false,
-      EXPENSES: true,
+      EXPENSES: false,
       RECEIVABLES: false,
-      PAYABLES: true,
+      PAYABLES: false,
       VENDOR_BILLS: false,
       EMPLOYEE_PAYROLL: false,
     },

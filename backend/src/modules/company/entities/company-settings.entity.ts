@@ -1,5 +1,6 @@
 import { Entity, Column } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
+import { DEFAULT_PDF_FOOTER_TEXT } from '../company.constants';
 
 @Entity('company_settings')
 export class CompanySettings extends BaseEntity {
@@ -31,5 +32,8 @@ export class CompanySettings extends BaseEntity {
   email: string;
 
   @Column({ nullable: true })
-  logo_url: string;
+  logo_url: string | null;
+
+  @Column({ type: 'text', default: DEFAULT_PDF_FOOTER_TEXT })
+  pdf_footer_text: string;
 }

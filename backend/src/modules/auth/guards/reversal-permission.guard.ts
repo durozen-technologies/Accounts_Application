@@ -49,13 +49,13 @@ export class ReversalPermissionGuard implements CanActivate {
     if (user.role === Role.ACCOUNTANT) {
       let permissions = user.reversal_page_permissions;
 
-      if (!permissions && this.dataSource?.isInitialized) {
+      if (this.dataSource?.isInitialized) {
         try {
           const rows = await this.dataSource.query(
             'SELECT reversal_page_permissions FROM "users" WHERE id = $1',
             [user.id],
           );
-          permissions = rows?.[0]?.reversal_page_permissions;
+          permissions = rows?.[0]?.reversal_page_permissions ?? permissions;
         } catch (err: any) {
           if (err?.code !== '42703') {
             throw err;
@@ -68,8 +68,15 @@ export class ReversalPermissionGuard implements CanActivate {
       }
     }
 
+    const messages: Partial<Record<ReversalPage, string>> = {
+      [ReversalPage.PAYABLES]:
+        'You do not have permission to reverse Vendor Payable transactions. Please contact your administrator.',
+      [ReversalPage.EXPENSES]:
+        'You do not have permission to reverse Expense transactions. Please contact your administrator.',
+    };
     throw new ForbiddenException(
-      'You do not have permission to reverse transactions on this page. Please contact your CEO.',
+      messages[requiredPage] ??
+        'You do not have permission to reverse transactions on this page. Please contact your administrator.',
     );
   }
 }

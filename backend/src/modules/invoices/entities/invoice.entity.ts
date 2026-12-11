@@ -11,23 +11,26 @@ import { User } from '../../users/entities/user.entity';
 
 @Entity('invoices')
 export class Invoice extends BaseEntity {
-  @Column({ unique: true })
-  invoice_number: string;
+  @Column({ nullable: true })
+  invoice_number: string | null;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  po_reference_number: string | null;
 
   @Column({ type: 'uuid' })
   customer_id: string;
 
   @Column({ type: 'date' })
-  invoice_date: Date;
+  invoice_date: Date | string;
 
   @Column({ type: 'date' })
-  due_date: Date;
+  due_date: Date | string;
 
   @Column({ nullable: true })
   place_of_supply: string;
 
   @Column({ type: 'date', nullable: true })
-  supply_date: Date;
+  supply_date: Date | string | null;
 
   @Column({ type: 'boolean', default: false })
   is_reverse_charge: boolean;

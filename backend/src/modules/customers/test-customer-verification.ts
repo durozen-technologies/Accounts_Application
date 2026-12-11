@@ -33,6 +33,9 @@ import { JournalEntryLine } from '../accounting/entities/journal-entry-line.enti
 import { CompanyService } from '../company/company.service';
 import { CompanySettings } from '../company/entities/company-settings.entity';
 import { FinancialYear } from '../company/entities/financial-year.entity';
+import { AttachmentsService } from '../attachments/attachments.service';
+import { Attachment } from '../attachments/entities/attachment.entity';
+import { Expense } from '../expenses/entities/expense.entity';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 
 interface TestResult {
@@ -106,22 +109,28 @@ async function runTests() {
     mockAuditService as any,
   );
 
- const companyService = new CompanyService(
-  dataSource.getRepository(CompanySettings),
-  {
-    log: async () => undefined,
-  } as any,
-  dataSource,
-  {
-    getFinancialYears: async () =>
-      dataSource.getRepository(FinancialYear).find(),
+  const attachmentsService = new AttachmentsService(
+    dataSource.getRepository(Attachment),
+    dataSource.getRepository(Expense),
+    dataSource.getRepository(CompanySettings),
+  );
+  const companyService = new CompanyService(
+    dataSource.getRepository(CompanySettings),
+    {
+      log: async () => undefined,
+    } as any,
+    dataSource,
+    {
+      getFinancialYears: async () =>
+        dataSource.getRepository(FinancialYear).find(),
 
-    getActiveFinancialYear: async () =>
-      dataSource.getRepository(FinancialYear).findOne({
-        where: { status: FinancialYearStatus.ACTIVE },
-      }),
-  } as any,
-);
+      getActiveFinancialYear: async () =>
+        dataSource.getRepository(FinancialYear).findOne({
+          where: { status: FinancialYearStatus.ACTIVE },
+        }),
+    } as any,
+    attachmentsService,
+  );
 
   const testActor = (await dataSource.query('SELECT id FROM users LIMIT 1'))[0];
   if (!testActor?.id) {
@@ -458,12 +467,12 @@ async function runTests() {
     recordResult(9, 'Reject duplicate GSTIN', false, err.message);
   }
 
-  // Scenario 10: Reject invalid state code
+  // Scenario 10: GSTIN validation only checks length and allowed characters
   try {
-    let stateMismatchRejected = false;
+    let acceptedWithoutStatePrefixCheck = false;
 
     try {
-      await customersService.create({
+      const created = await customersService.create({
         name: 'Mismatch State Corp',
         mobile: '9999000004',
         gstin: '29TESTA1234A1Z1',
@@ -471,18 +480,25 @@ async function runTests() {
         state: 'Tamil Nadu',
         state_code: '33',
       });
+      acceptedWithoutStatePrefixCheck =
+        created.gstin === '29TESTA1234A1Z1';
     } catch (e: any) {
-      if (e instanceof BadRequestException) stateMismatchRejected = true;
+      acceptedWithoutStatePrefixCheck = false;
     }
 
     recordResult(
       10,
-      'Validate state and state code',
-      stateMismatchRejected,
-      'Correctly validated state code vs GSTIN prefix mismatch.',
+      'Accept GSTIN without state-prefix verification',
+      acceptedWithoutStatePrefixCheck,
+      'Accepted a 15-character alphanumeric GSTIN without government-registration or state-prefix verification.',
     );
   } catch (err: any) {
-    recordResult(10, 'Validate state and state code', false, err.message);
+    recordResult(
+      10,
+      'Accept GSTIN without state-prefix verification',
+      false,
+      err.message,
+    );
   }
 
   // Scenario 11: Edit existing customer

@@ -49,6 +49,11 @@ export class CustomersController {
     return this.customersService.findAll(query);
   }
 
+  @Get('role-summary')
+  getRoleSummary() {
+    return this.customersService.getRoleSummary();
+  }
+
   @Post()
   @HttpCode(HttpStatus.CREATED)
   create(

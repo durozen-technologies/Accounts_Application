@@ -4,13 +4,23 @@ import {
   Get,
   Put,
   Post,
+  Delete,
   Body,
   UseGuards,
   Req,
   Param,
+  UploadedFile,
+  UseInterceptors,
+  StreamableFile,
+  Res,
+  HttpStatus,
+  BadRequestException,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Request, Response } from 'express';
 
 import { CompanyService } from './company.service';
+import type { CompanyLogoUpload } from './company.service';
 import { CreateFinancialYearDto } from '../financial-years/dto/create-financial-year.dto';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -18,6 +28,10 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 
 import { Role } from '../../shared/enums/role.enum';
+
+interface AuthenticatedRequest extends Request {
+  user: { id: string };
+}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('company')
@@ -49,6 +63,45 @@ export class CompanyController {
       req.user.id,
       req.ip,
     );
+  }
+
+  @Get('logo')
+  @Roles(Role.CEO, Role.ACCOUNTANT)
+  async getLogo(
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<StreamableFile | undefined> {
+    const logo = await this.companyService.getCompanyLogo();
+    response.setHeader('Cache-Control', 'no-store');
+    if (!logo) {
+      response.status(HttpStatus.NO_CONTENT);
+      return undefined;
+    }
+
+    return new StreamableFile(logo.buffer, {
+      type: logo.mimeType,
+      disposition: `inline; filename="company-logo.${logo.mimeType === 'image/png' ? 'png' : 'jpg'}"`,
+    });
+  }
+
+  @Post('logo')
+  @Roles(Role.CEO)
+  @UseInterceptors(
+    FileInterceptor('logo', { limits: { fileSize: 5 * 1024 * 1024 } }),
+  )
+  uploadLogo(
+    @UploadedFile() file: CompanyLogoUpload | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    if (!file) {
+      throw new BadRequestException('A company logo file is required');
+    }
+    return this.companyService.updateCompanyLogo(file, req.user.id, req.ip);
+  }
+
+  @Delete('logo')
+  @Roles(Role.CEO)
+  removeLogo(@Req() req: AuthenticatedRequest) {
+    return this.companyService.removeCompanyLogo(req.user.id, req.ip);
   }
 
   // ==============================

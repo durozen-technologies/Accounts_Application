@@ -19,6 +19,7 @@ type SalaryDtoFactory = (field: SalaryField, value: unknown) => object;
 const createDto: SalaryDtoFactory = (field, value) =>
   Object.assign(new CreateEmployeeDto(), {
     name: 'Test Employee',
+    employee_id: 'STAFF-001',
     department: 'Engineering',
     designation: 'Engineer',
     joining_date: '2026-11-26',
@@ -77,6 +78,7 @@ it('allows all salary fields to be omitted on update', () => {
 describe('CreateEmployeeDto basic_salary requirement', () => {
   const validCreateBase = {
     name: 'Test Employee',
+    employee_id: 'STAFF-001',
     department: 'Engineering',
     designation: 'Engineer',
     joining_date: '2026-11-26',
@@ -109,6 +111,60 @@ describe('CreateEmployeeDto basic_salary requirement', () => {
 
     expect(errors.some((error) => error.property === 'basic_salary')).toBe(false);
   });
+});
+
+describe('CreateEmployeeDto employee_id requirement', () => {
+  const validCreate = {
+    employee_id: 'STAFF-001',
+    name: 'Test Employee',
+    department: 'Engineering',
+    designation: 'Engineer',
+    joining_date: '2026-11-26',
+    status: EmployeeStatus.ACTIVE,
+    basic_salary: 123.45,
+  };
+
+  it.each([undefined, '', ' \t '])('rejects employee ID %s', (employeeId) => {
+    const dto = Object.assign(new CreateEmployeeDto(), {
+      ...validCreate,
+      employee_id: employeeId,
+    });
+
+    expect(
+      validateSync(dto).some((error) => error.property === 'employee_id'),
+    ).toBe(true);
+  });
+
+  it('accepts a manually supplied employee ID', () => {
+    const dto = Object.assign(new CreateEmployeeDto(), validCreate);
+
+    expect(
+      validateSync(dto).some((error) => error.property === 'employee_id'),
+    ).toBe(false);
+  });
+});
+
+describe('UpdateEmployeeDto employee_id validation', () => {
+  it('allows employee_id to be omitted', () => {
+    expect(
+      validateSync(new UpdateEmployeeDto()).some(
+        (error) => error.property === 'employee_id',
+      ),
+    ).toBe(false);
+  });
+
+  it.each(['', ' \t ', 'x'.repeat(101)])(
+    'rejects invalid employee ID %s',
+    (employeeId) => {
+      const dto = Object.assign(new UpdateEmployeeDto(), {
+        employee_id: employeeId,
+      });
+
+      expect(
+        validateSync(dto).some((error) => error.property === 'employee_id'),
+      ).toBe(true);
+    },
+  );
 });
 
 describe('CreateEmployeeDto employment status requirement', () => {

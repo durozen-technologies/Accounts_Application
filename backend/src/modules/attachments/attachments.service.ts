@@ -11,6 +11,13 @@ import { extname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import { Attachment } from './entities/attachment.entity';
+import {
+  Expense,
+  ExpenseVoucherType,
+} from '../expenses/entities/expense.entity';
+import { CompanySettings } from '../company/entities/company-settings.entity';
+import { DEFAULT_PDF_FOOTER_TEXT } from '../company/company.constants';
+import { CompanyPdfFooter } from '../company/company-pdf-footer';
 
 @Injectable()
 export class AttachmentsService {
@@ -36,6 +43,11 @@ export class AttachmentsService {
   constructor(
     @InjectRepository(Attachment)
     private readonly attachmentRepository: Repository<Attachment>,
+    @InjectRepository(Expense)
+    private readonly expenseRepository: Repository<Expense>,
+
+    @InjectRepository(CompanySettings)
+    private readonly companySettingsRepository: Repository<CompanySettings>,
   ) {}
 
   async upload(
@@ -104,6 +116,76 @@ export class AttachmentsService {
     });
   }
 
+  async removeCompanyLogoAttachment(
+    attachmentId: string,
+    companySettingsId: string,
+  ): Promise<void> {
+    const attachment = await this.attachmentRepository.findOne({
+      where: {
+        id: attachmentId,
+        entity_type: 'company-logo',
+        entity_id: companySettingsId,
+      },
+    });
+    if (!attachment) return;
+
+    try {
+      await unlink(attachment.file_path);
+    } catch (error: unknown) {
+      if (
+        typeof error !== 'object' ||
+        error === null ||
+        !('code' in error) ||
+        error.code !== 'ENOENT'
+      ) {
+        throw error;
+      }
+    }
+
+    await this.attachmentRepository.delete(attachment.id);
+  }
+
+  async removeVoucherProofsAfterExpenseDeletion(expenseId: string): Promise<void> {
+    const expense = await this.expenseRepository.findOne({
+      where: { id: expenseId },
+      select: ['id'],
+    });
+    if (expense) {
+      throw new BadRequestException(
+        'Voucher proofs can only be removed after the expense has been deleted',
+      );
+    }
+
+    const attachments = await this.attachmentRepository.find({
+      where: {
+        entity_type: 'expense-voucher',
+        entity_id: expenseId,
+      },
+      select: ['id', 'file_path'],
+    });
+    if (attachments.length === 0) return;
+
+    await Promise.all(
+      attachments.map(async (attachment) => {
+        try {
+          await unlink(attachment.file_path);
+        } catch (error: unknown) {
+          if (
+            typeof error !== 'object' ||
+            error === null ||
+            !('code' in error) ||
+            error.code !== 'ENOENT'
+          ) {
+            throw error;
+          }
+        }
+      }),
+    );
+    await this.attachmentRepository.delete(
+      attachments.map((attachment) => attachment.id),
+    );
+  }
+
   async getFile(id: string) {
     const attachment = await this.attachmentRepository.findOne({
       where: { id },
@@ -121,6 +203,22 @@ export class AttachmentsService {
     }
   }
 
+  async getFileForDownload(id: string) {
+    const file = await this.getFile(id);
+    if (file.attachment.mime_type !== 'application/pdf') return file;
+
+    const settings = await this.companySettingsRepository.find({ take: 1 });
+    const footerText =
+      settings[0]?.pdf_footer_text ?? DEFAULT_PDF_FOOTER_TEXT;
+    return {
+      ...file,
+      buffer: await CompanyPdfFooter.appendToExistingPdf(
+        file.buffer,
+        footerText,
+      ),
+    };
+  }
+
   async remove(id: string, userId: string) {
     const attachment = await this.attachmentRepository.findOne({
       where: { id },
@@ -134,6 +232,19 @@ export class AttachmentsService {
       throw new BadRequestException(
         'Only the user who uploaded this attachment can delete it',
       );
+    }
+
+    if (attachment.entity_type === 'expense-voucher') {
+      const expense = await this.expenseRepository.findOne({
+        where: { id: attachment.entity_id },
+        select: ['id', 'voucher_type'],
+      });
+
+      if (expense?.voucher_type === ExpenseVoucherType.VOUCHER) {
+        throw new BadRequestException(
+          'Saved voucher proofs cannot be removed',
+        );
+      }
     }
 
     await this.attachmentRepository.delete(id);

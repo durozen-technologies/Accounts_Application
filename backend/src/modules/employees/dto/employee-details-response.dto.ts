@@ -4,6 +4,7 @@ export type EmployeeDetailsResponse = Pick<
   Employee,
   | 'id'
   | 'employee_code'
+  | 'employee_id'
   | 'name'
   | 'department'
   | 'designation'

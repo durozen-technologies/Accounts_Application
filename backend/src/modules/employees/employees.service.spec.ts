@@ -14,6 +14,7 @@ import { InactivePeriodType } from './inactive-period-type.enum';
 
 type HarnessOptions = {
   maxSuffix?: bigint;
+  existingEmployeeId?: string;
   sequenceLastValue?: bigint;
   sequenceIsCalled?: boolean;
   failFirstSave?: boolean;
@@ -116,6 +117,19 @@ function createHarness(options: HarnessOptions = {}) {
           throw new Error(`Unexpected SQL in employee service test: ${sql}`);
         }),
         manager: {
+          findOne: vi.fn(
+            async (
+              _target: typeof Employee,
+              findOptions: { where: { employee_id?: string } },
+            ) =>
+              typeof findOptions.where.employee_id === 'string' &&
+              options.existingEmployeeId === findOptions.where.employee_id
+                ? Object.assign(new Employee(), {
+                    id: 'existing-employee-id',
+                    employee_id: options.existingEmployeeId,
+                  })
+                : null,
+          ),
           create: vi.fn(
             (_target: typeof Employee, employee: Partial<Employee>) => employee,
           ),
@@ -156,6 +170,7 @@ function createHarness(options: HarnessOptions = {}) {
   const employeeData: Omit<Partial<Employee>, 'employee_code' | 'status'> &
     Pick<Employee, 'status'> = {
     name: 'Test Employee',
+    employee_id: 'STAFF-001',
     department: 'Engineering',
     designation: 'Developer',
     joining_date: new Date('2026-01-01'),
@@ -179,6 +194,7 @@ function createUpdateHarness(
   options: {
     affected?: number;
     updateError?: Error;
+    existingEmployeeId?: string;
     inactivePeriods?: EmployeeInactivePeriod[];
     auditError?: Error;
   } = {},
@@ -199,7 +215,16 @@ function createUpdateHarness(
       async (
         _entity: unknown,
         findOptions: { where: Record<string, unknown> },
-      ) => (findOptions.where.id === employee.id ? employee : null),
+      ) =>
+        findOptions.where.id === employee.id
+          ? employee
+          : typeof findOptions.where.employee_id === 'string' &&
+              options.existingEmployeeId === findOptions.where.employee_id
+            ? Object.assign(new Employee(), {
+                id: 'existing-employee-id',
+                employee_id: options.existingEmployeeId,
+              })
+            : null,
     ),
     find: vi.fn(async () => inactivePeriods),
     create: vi.fn(
@@ -296,6 +321,7 @@ describe('EmployeesService read response redaction', () => {
     return Object.assign(new Employee(), {
       id: 'employee-id',
       employee_code: 'EMP-0001',
+      employee_id: 'STAFF-001',
       name: 'Test Employee',
       department: 'Engineering',
       designation: 'Developer',
@@ -335,6 +361,7 @@ describe('EmployeesService read response redaction', () => {
     const [response] = await service.findAll();
 
     expectSensitiveFieldsExcluded(response);
+    expect(response.employee_id).toBe('STAFF-001');
     expect(encryptionService.decrypt).not.toHaveBeenCalled();
   });
 
@@ -355,6 +382,7 @@ describe('EmployeesService read response redaction', () => {
     const response = await service.findDetailsById(employee.id);
 
     expectSensitiveFieldsExcluded(response);
+    expect(response.employee_id).toBe('STAFF-001');
     expect(encryptionService.decrypt).not.toHaveBeenCalled();
   });
 
@@ -422,6 +450,7 @@ describe('EmployeesService read response redaction', () => {
         entity_id: employee.id,
         new_values: {
           employee_code: employee.employee_code,
+          employee_id: employee.employee_id,
           fields_viewed: sensitiveFields,
         },
       }),
@@ -679,6 +708,25 @@ describe('EmployeesService employee code generation', () => {
     expect(savedEmployees[0].employee_code).toBe('EMP-0001');
   });
 
+  it('stores the manually supplied employee ID without generating it', async () => {
+    const { service, employeeData, savedEmployees } = createHarness();
+
+    await service.create(employeeData);
+
+    expect(savedEmployees[0].employee_id).toBe('STAFF-001');
+  });
+
+  it('rejects a duplicate employee ID before saving', async () => {
+    const { service, employeeData, savedEmployees } = createHarness({
+      existingEmployeeId: 'STAFF-001',
+    });
+
+    await expect(service.create(employeeData)).rejects.toThrow(
+      'Employee ID already exists',
+    );
+    expect(savedEmployees).toHaveLength(0);
+  });
+
   it('starts after the highest existing numeric employee code', async () => {
     const { service, employeeData, savedEmployees } = createHarness({
       maxSuffix: 27n,
@@ -816,6 +864,26 @@ describe('EmployeesService employee code generation', () => {
 
     await expect(service.create(employeeData)).rejects.toThrow(
       'Employee code already exists',
+    );
+  });
+
+  it('maps an employee ID unique violation to its conflict response', async () => {
+    const duplicateDriverError = Object.assign(new Error('duplicate key'), {
+      code: '23505',
+      constraint: 'UQ_employees_employee_id',
+    });
+    const duplicateError = new QueryFailedError(
+      'INSERT',
+      [],
+      duplicateDriverError,
+    );
+    const { service, employeeData } = createHarness({
+      failFirstSave: true,
+      saveFailure: duplicateError,
+    });
+
+    await expect(service.create(employeeData)).rejects.toThrow(
+      'Employee ID already exists',
     );
   });
 });
@@ -1152,6 +1220,36 @@ describe('EmployeesService.update', () => {
     expect(updatedEmployee.employee_code).toBe('EMP-9999');
     expect(updatedEmployee.name).toBe('Updated Name');
     expect(employeeRepository.save).toHaveBeenCalledOnce();
+  });
+
+  it('updates the manually entered employee ID', async () => {
+    const employee = Object.assign(new Employee(), {
+      id: 'employee-id',
+      employee_code: 'EMP-0001',
+      employee_id: 'STAFF-001',
+    });
+    const { service, employeeRepository } = createUpdateHarness(employee);
+
+    await service.update('employee-id', { employee_id: 'STAFF-002' });
+
+    expect(employee.employee_id).toBe('STAFF-002');
+    expect(employeeRepository.save).toHaveBeenCalledOnce();
+  });
+
+  it('rejects updating an employee to another employee ID', async () => {
+    const employee = Object.assign(new Employee(), {
+      id: 'employee-id',
+      employee_code: 'EMP-0001',
+      employee_id: 'STAFF-001',
+    });
+    const { service, employeeRepository } = createUpdateHarness(employee, {
+      existingEmployeeId: 'STAFF-002',
+    });
+
+    await expect(
+      service.update('employee-id', { employee_id: 'STAFF-002' }),
+    ).rejects.toThrow('Employee ID already exists');
+    expect(employeeRepository.save).not.toHaveBeenCalled();
   });
 
   it('omits undefined fields from the partial update', async () => {

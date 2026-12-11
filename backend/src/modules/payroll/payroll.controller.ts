@@ -42,6 +42,11 @@ export class PayrollController {
     );
   }
 
+  @Get('employee/:employeeId/payment-history')
+  getEmployeeSalaryPaymentHistory(@Param('employeeId') employeeId: string) {
+    return this.payrollService.getEmployeeSalaryPaymentHistory(employeeId);
+  }
+
   @Post('draft')
   async saveDraft(
     @Body('month') month: number,
@@ -102,6 +107,24 @@ export class PayrollController {
     return this.payrollService.reversePayroll(id, dto.reason, user.id, user);
   }
 
+  @Post(':id/items/:itemId/reverse')
+  @RequireReversalPage(ReversalPage.EMPLOYEE_PAYROLL)
+  @UseGuards(ReversalPermissionGuard)
+  reversePayrollItem(
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: ReversePayrollDto,
+    @CurrentUser() user: { id: string; name: string; role: Role },
+  ) {
+    return this.payrollService.reversePayrollItem(
+      id,
+      itemId,
+      dto.reason,
+      user.id,
+      user,
+    );
+  }
+
   @Post(':id/payments')
   async recordSalaryPayment(
     @Param('id') runId: string,
@@ -124,5 +147,13 @@ export class PayrollController {
   @Get(':id/payslips')
   getPayslips(@Param('id') id: string) {
     return this.payrollService.getPayslips(id);
+  }
+
+  @Get(':id/items/:itemId/payments')
+  getPayrollItemSalaryPaymentHistory(
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+  ) {
+    return this.payrollService.getPayrollItemSalaryPaymentHistory(id, itemId);
   }
 }

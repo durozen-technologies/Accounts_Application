@@ -7,13 +7,23 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, ILike, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  ILike,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
 import { createHash } from 'crypto';
+import { extname } from 'node:path';
 
 import { AccountingService } from '../accounting/accounting.service';
 import { CompanyService } from '../company/company.service';
+import { FinancialYear } from '../company/entities/financial-year.entity';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AttachmentsService } from '../attachments/attachments.service';
+import { Attachment } from '../attachments/entities/attachment.entity';
 import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity';
 import { Employee } from '../employees/entities/employee.entity';
 import { Vendor } from '../vendors/entities/vendor.entity';
@@ -28,6 +38,7 @@ import { PaymentStatus } from '../../shared/enums/payment-status.enum';
 import { ExpenseCategory } from './entities/expense-category.entity';
 import {
   Expense,
+  ExpenseVoucherType,
   RecurringFrequency,
 } from './entities/expense.entity';
 import { ExpensePayment } from './entities/expense-payment.entity';
@@ -38,7 +49,15 @@ import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { CreateExpenseCategoryDto } from './dto/create-expense-category.dto';
 import { CreateExpensePaymentDto } from './dto/create-expense-payment.dto';
+import { ClassifyExpenseVoucherDto } from './dto/classify-expense-voucher.dto';
 import { generateDraftNumber } from '../../shared/utils/draft-number.util';
+
+export interface ExpenseProofFile {
+  buffer: Buffer;
+  originalname: string;
+  mimetype: string;
+  size: number;
+}
 
 @Injectable()
 export class ExpensesService {
@@ -58,6 +77,7 @@ export class ExpensesService {
     private readonly accountingService: AccountingService,
     private readonly companyService: CompanyService,
     private readonly dataSource: DataSource,
+    private readonly attachmentsService: AttachmentsService,
 
     // Required dependency must come before the optional AuditService.
     private readonly notificationsService: NotificationsService,
@@ -136,6 +156,24 @@ export class ExpensesService {
     }
   }
 
+  private validateExpenseDate(
+    date: Date,
+    fy: { start_date: Date | string; end_date: Date | string; name: string },
+  ) {
+    this.validateActiveFinancialYearDate(date, 'Expense date', fy);
+
+    const today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+
+    if (this.dateOnly(date) > today) {
+      throw new BadRequestException('Expense date cannot be in the future');
+    }
+  }
+
   /**
    * Creates a safe snapshot for the audit log.
    * Attachment paths and unnecessary private information are excluded.
@@ -167,6 +205,10 @@ export class ExpensesService {
       financial_year_id: expense.financial_year_id,
       journal_entry_id: expense.journal_entry_id,
       created_by_id: expense.created_by_id,
+      voucher_type: expense.voucher_type,
+      voucher_no: expense.voucher_no,
+      voucher_id: expense.voucher_id,
+      non_voucher_reference: expense.non_voucher_reference,
     };
   }
 
@@ -499,6 +541,320 @@ export class ExpensesService {
     return expense;
   }
 
+  private async nextExpenseClassificationReference(
+    manager: EntityManager,
+    expense: Expense,
+    voucherType: ExpenseVoucherType,
+    acquireLock: boolean,
+  ): Promise<string> {
+    if (acquireLock) {
+      await manager.query(
+        'SELECT pg_advisory_xact_lock(hashtext($1))',
+        [`expense_classification_sequence:${expense.financial_year_id}:${voucherType}`],
+      );
+    }
+
+    const financialYear = await manager.findOne(FinancialYear, {
+      where: { id: expense.financial_year_id },
+    });
+    if (!financialYear) {
+      throw new BadRequestException(
+        'Expense financial year could not be found',
+      );
+    }
+
+    const column =
+      voucherType === ExpenseVoucherType.VOUCHER
+        ? 'voucher_no'
+        : 'non_voucher_reference';
+    const sequenceRows: { sequence: number | string | null }[] =
+      await manager.query(
+        `SELECT COALESCE(MAX(CAST(SUBSTRING(${column} FROM '[0-9]+$') AS INTEGER)), 0) AS sequence
+         FROM expenses
+         WHERE financial_year_id = $1
+           AND voucher_type = $2
+           AND ${column} ~ '[0-9]+$'`,
+        [expense.financial_year_id, voucherType],
+      );
+    const sequence = Number(sequenceRows[0]?.sequence || 0) + 1;
+    const prefix =
+      voucherType === ExpenseVoucherType.VOUCHER
+        ? `VCH-${financialYear.name}`
+        : `REF-${financialYear.name}`;
+
+    return `${prefix}-${String(sequence).padStart(4, '0')}`;
+  }
+
+  async getExpenseClassificationReference(
+    id: string,
+    voucherType: ExpenseVoucherType,
+  ): Promise<{ reference: string }> {
+    if (!Object.values(ExpenseVoucherType).includes(voucherType)) {
+      throw new BadRequestException('Unsupported expense voucher type');
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      const expense = await manager.findOne(Expense, { where: { id } });
+      if (!expense) {
+        throw new NotFoundException('Expense not found');
+      }
+      if (expense.voucher_type) {
+        throw new BadRequestException('Expense is already classified');
+      }
+
+      return {
+        reference: await this.nextExpenseClassificationReference(
+          manager,
+          expense,
+          voucherType,
+          false,
+        ),
+      };
+    });
+  }
+
+  private validateExpenseProofFile(file: ExpenseProofFile): void {
+    const extension = extname(file.originalname).toLowerCase();
+    const buffer = file.buffer;
+    const isPdf =
+      extension === '.pdf' &&
+      file.mimetype === 'application/pdf' &&
+      buffer.subarray(0, 5).toString() === '%PDF-';
+    const isJpeg =
+      (extension === '.jpg' || extension === '.jpeg') &&
+      file.mimetype === 'image/jpeg' &&
+      buffer.length >= 3 &&
+      buffer[0] === 0xff &&
+      buffer[1] === 0xd8 &&
+      buffer[2] === 0xff;
+    const isPng =
+      extension === '.png' &&
+      file.mimetype === 'image/png' &&
+      buffer.subarray(0, 8).equals(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+
+    if (
+      !file.originalname.trim() ||
+      file.size <= 0 ||
+      file.size > 10 * 1024 * 1024 ||
+      file.buffer.length !== file.size ||
+      !(isPdf || isJpeg || isPng)
+    ) {
+      throw new BadRequestException(
+        'Voucher proofs must be PDF, JPG, JPEG or PNG files no larger than 10 MB.',
+      );
+    }
+  }
+
+  private isVoucherIdUniqueViolation(error: unknown): boolean {
+    if (!(error instanceof QueryFailedError)) return false;
+    const driverError = error.driverError as {
+      code?: string;
+      constraint?: string;
+    };
+    return (
+      driverError.code === '23505' &&
+      driverError.constraint === 'UQ_expenses_voucher_id_normalized'
+    );
+  }
+
+  async classifyExpense(
+    id: string,
+    dto: ClassifyExpenseVoucherDto,
+    files: ExpenseProofFile[] = [],
+    userId: string,
+  ): Promise<Expense> {
+    if (!Object.values(ExpenseVoucherType).includes(dto.voucher_type)) {
+      throw new BadRequestException('Unsupported expense voucher type');
+    }
+    if (
+      dto.voucher_id !== undefined &&
+      typeof dto.voucher_id !== 'string'
+    ) {
+      throw new BadRequestException('Voucher ID must be a string');
+    }
+
+    const initialExpense = await this.findById(id);
+    if (initialExpense.voucher_type) {
+      throw new ConflictException('Expense is already classified');
+    }
+
+    const proofFiles = files ?? [];
+    if (dto.voucher_type === ExpenseVoucherType.VOUCHER) {
+      if (!dto.voucher_id?.trim()) {
+        throw new BadRequestException('Voucher ID is required');
+      }
+      if (proofFiles.length === 0) {
+        throw new BadRequestException(
+          'At least one voucher proof file is required',
+        );
+      }
+      if (proofFiles.length > 10) {
+        throw new BadRequestException(
+          'A maximum of 10 voucher proof files can be uploaded',
+        );
+      }
+      proofFiles.forEach((file) => this.validateExpenseProofFile(file));
+    } else if (dto.voucher_id?.trim() || proofFiles.length > 0) {
+      throw new BadRequestException(
+        'Voucher ID and proof files are only allowed for Voucher expenses',
+      );
+    }
+
+    const uploadedAttachments: Attachment[] = [];
+    let result: {
+      expense: Expense;
+      oldValues: Record<string, unknown>;
+    };
+
+    try {
+      result = await this.dataSource.transaction(async (manager) => {
+        const expense = await manager.findOne(Expense, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!expense) {
+          throw new NotFoundException('Expense not found');
+        }
+        if (expense.voucher_type) {
+          throw new ConflictException('Expense is already classified');
+        }
+
+        const oldValues = {
+          voucher_type: expense.voucher_type,
+          voucher_no: expense.voucher_no,
+          voucher_id: expense.voucher_id,
+          non_voucher_reference: expense.non_voucher_reference,
+          expense_date: this.dateOnly(expense.expense_date),
+          description: expense.description,
+        };
+        const requestedDescription = dto.description?.trim();
+        if (dto.description !== undefined && !requestedDescription) {
+          throw new BadRequestException('Expense description is required');
+        }
+        const descriptionChanged =
+          requestedDescription !== undefined &&
+          requestedDescription !== expense.description;
+        const requestedDate = dto.expense_date
+          ? new Date(dto.expense_date)
+          : null;
+        if (requestedDate && Number.isNaN(requestedDate.getTime())) {
+          throw new BadRequestException('Invalid expense date');
+        }
+        const dateChanged =
+          requestedDate !== null &&
+          this.dateOnly(requestedDate) !== this.dateOnly(expense.expense_date);
+
+        if (
+          (descriptionChanged || dateChanged) &&
+          expense.status !== ExpenseStatus.DRAFT
+        ) {
+          throw new BadRequestException(
+            'Only draft expenses can have their date or description changed',
+          );
+        }
+
+        if (dateChanged && requestedDate) {
+          const financialYear =
+            await this.companyService.getActiveFinancialYear();
+          if (!financialYear) {
+            throw new BadRequestException('No active financial year found');
+          }
+          this.validateExpenseDate(requestedDate, financialYear);
+          expense.expense_date = requestedDate;
+        }
+
+        if (descriptionChanged && requestedDescription) {
+          expense.description = requestedDescription;
+        }
+
+        const voucherId = dto.voucher_id?.trim() || null;
+        if (voucherId) {
+          const duplicateVoucherId = await manager
+            .createQueryBuilder(Expense, 'expense')
+            .where('LOWER(expense.voucher_id) = LOWER(:voucherId)', {
+              voucherId,
+            })
+            .andWhere('expense.id <> :expenseId', { expenseId: id })
+            .getOne();
+          if (duplicateVoucherId) {
+            throw new ConflictException('Voucher ID already exists');
+          }
+        }
+
+        const reference = await this.nextExpenseClassificationReference(
+          manager,
+          expense,
+          dto.voucher_type,
+          true,
+        );
+        for (const file of proofFiles) {
+          uploadedAttachments.push(
+            await this.attachmentsService.upload(
+              'expense-voucher',
+              id,
+              file,
+              userId,
+            ),
+          );
+        }
+
+        expense.voucher_type = dto.voucher_type;
+        expense.voucher_no =
+          dto.voucher_type === ExpenseVoucherType.VOUCHER
+            ? reference
+            : null;
+        expense.voucher_id =
+          dto.voucher_type === ExpenseVoucherType.VOUCHER
+            ? voucherId
+            : null;
+        expense.non_voucher_reference =
+          dto.voucher_type === ExpenseVoucherType.NON_VOUCHER
+            ? reference
+            : null;
+
+        return {
+          expense: await manager.save(Expense, expense),
+          oldValues,
+        };
+      });
+    } catch (error: unknown) {
+      await Promise.all(
+        uploadedAttachments.map((attachment) =>
+          this.attachmentsService.remove(attachment.id, userId),
+        ),
+      );
+      if (this.isVoucherIdUniqueViolation(error)) {
+        throw new ConflictException('Voucher ID already exists');
+      }
+      throw error;
+    }
+
+    if (this.auditService) {
+      await this.auditService.log({
+        user_id: userId,
+        action: 'CLASSIFY_EXPENSE_VOUCHER',
+        entity_type: 'EXPENSE',
+        entity_id: result.expense.id,
+        old_values: result.oldValues,
+        new_values: {
+          voucher_type: result.expense.voucher_type,
+          voucher_no: result.expense.voucher_no,
+          voucher_id: result.expense.voucher_id,
+          non_voucher_reference: result.expense.non_voucher_reference,
+          expense_date: this.dateOnly(result.expense.expense_date),
+          description: result.expense.description,
+          attachment_ids: uploadedAttachments.map(
+            (attachment) => attachment.id,
+          ),
+        },
+      });
+    }
+
+    return result.expense;
+  }
+
   // ---------------------------------------------------------
   // CREATE EXPENSE + AUDIT + NOTIFICATION
   // ---------------------------------------------------------
@@ -610,7 +966,7 @@ export class ExpensesService {
     if (Number.isNaN(expenseDate.getTime())) {
       throw new BadRequestException('Invalid expense date');
     }
-    this.validateActiveFinancialYearDate(expenseDate, 'Expense date', fy);
+    this.validateExpenseDate(expenseDate, fy);
 
     const savedExpense = await this.dataSource.transaction(async (manager) => {
       const supplierBillNumber = dto.bill_number?.trim();
@@ -1008,7 +1364,7 @@ export class ExpensesService {
         if (!fy) {
           throw new BadRequestException('No active financial year found');
         }
-        this.validateActiveFinancialYearDate(date, 'Expense date', fy);
+        this.validateExpenseDate(date, fy);
         expense.expense_date = date;
       }
 
@@ -2043,7 +2399,7 @@ export class ExpensesService {
   // ---------------------------------------------------------
 
   async deleteDraft(id: string, userId?: string) {
-    const oldValues = await this.dataSource.transaction(async (manager) => {
+    const deletion = await this.dataSource.transaction(async (manager) => {
       const expense = await manager.findOne(Expense, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -2069,7 +2425,10 @@ export class ExpensesService {
 
       await manager.delete(Expense, { id });
 
-      return snapshot;
+      return {
+        oldValues: snapshot,
+        hasVoucherProofs: expense.voucher_type === ExpenseVoucherType.VOUCHER,
+      };
     });
 
     if (this.auditService) {
@@ -2078,8 +2437,12 @@ export class ExpensesService {
         action: 'DELETE_EXPENSE',
         entity_type: 'EXPENSE',
         entity_id: id,
-        old_values: oldValues,
+        old_values: deletion.oldValues,
       });
+    }
+
+    if (deletion.hasVoucherProofs) {
+      await this.attachmentsService.removeVoucherProofsAfterExpenseDeletion(id);
     }
 
     return {

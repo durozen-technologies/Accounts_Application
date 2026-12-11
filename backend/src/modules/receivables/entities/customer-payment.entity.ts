@@ -11,7 +11,7 @@ import { User } from '../../users/entities/user.entity';
 
 @Entity('customer_payments')
 export class CustomerPayment extends BaseEntity {
-  @Column({ unique: true })
+  @Column()
   receipt_number: string;
 
   @Column({ type: 'uuid' })

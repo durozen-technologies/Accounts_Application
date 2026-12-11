@@ -46,6 +46,13 @@ export class ReceivablesController {
     return this.receivablesService.getOutstandingInvoices(customerId);
   }
 
+  @Get('validate-receipt-number')
+  checkDuplicateReceiptNumber(
+    @Query('receipt_number') receiptNumber?: string,
+  ) {
+    return this.receivablesService.checkDuplicateReceiptNumber(receiptNumber);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.receivablesService.findById(id);

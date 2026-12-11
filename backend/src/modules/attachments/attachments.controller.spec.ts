@@ -16,7 +16,7 @@ describe('AttachmentsController routes', () => {
 
   it('delegates download requests to the attachment service', async () => {
     const service = {
-      getFile: vi.fn().mockResolvedValue({
+      getFileForDownload: vi.fn().mockResolvedValue({
         attachment: {
           mime_type: 'application/pdf',
           file_name: 'invoice.pdf',
@@ -28,7 +28,7 @@ describe('AttachmentsController routes', () => {
 
     const result = await controller.download('attachment-1');
 
-    expect(service.getFile).toHaveBeenCalledWith('attachment-1');
+    expect(service.getFileForDownload).toHaveBeenCalledWith('attachment-1');
     expect(result).toBeDefined();
   });
 });

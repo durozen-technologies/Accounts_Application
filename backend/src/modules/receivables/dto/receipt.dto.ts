@@ -16,6 +16,8 @@ import {
 } from 'class-validator';
 import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
 
+export const MAX_RECEIPT_AMOUNT = 5_000_000;
+
 export class ReceiptAllocationDto {
   @IsUUID()
   invoice_id: string;
@@ -23,10 +25,21 @@ export class ReceiptAllocationDto {
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
+  @Max(MAX_RECEIPT_AMOUNT, {
+    message: 'Maximum allocation amount allowed is ₹50,00,000.',
+  })
   allocated_amount: number;
 }
 
 export class CreateReceiptDto {
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim() || undefined : value,
+  )
+  @IsOptional()
+  @IsString()
+  @Length(1, 100)
+  receipt_number?: string;
+
   @IsUUID()
   customer_id: string;
 
@@ -36,7 +49,9 @@ export class CreateReceiptDto {
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
-  @Max(500000, { message: 'Receipt amount cannot exceed ₹5,00,000.' })
+  @Max(MAX_RECEIPT_AMOUNT, {
+    message: 'Maximum receipt amount allowed is ₹50,00,000.',
+  })
   amount: number;
 
   @IsEnum(PaymentMode)

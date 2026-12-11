@@ -79,6 +79,7 @@ function createEmployee(overrides: Partial<Employee> = {}): Employee {
   return Object.assign(new Employee(), {
     id: 'employee-id',
     employee_code: 'EMP-0001',
+    employee_id: 'STAFF-001',
     name: 'Test Employee',
     department: 'Engineering',
     designation: 'Developer',
@@ -105,6 +106,8 @@ function createHarness(
     failAfterAllocationSave?: boolean;
     failPayrollRunSave?: boolean;
     otherRunStatuses?: Record<string, PayrollStatus>;
+    accountTransactions?: AccountTransaction[];
+    paymentJournals?: JournalEntry[];
   } = {},
 ) {
   const employee = createEmployee();
@@ -135,6 +138,11 @@ function createHarness(
   };
 
   const employeeRepository = {
+    findOne: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
+      return (options.employees ?? [employee]).find(
+        (candidate) => candidate.id === where.id,
+      ) ?? null;
+    }),
     find: vi.fn(async (query?: { where?: { status?: EmployeeStatus } }) => {
       const employees = options.employees ?? [employee];
       const status = query?.where?.status;
@@ -256,6 +264,9 @@ function createHarness(
           return options.inactivePeriods ?? [];
         if (entity === PayrollItem) return savedItems;
         if (entity === SalaryPayment) return salaryPayments;
+        if (entity === AccountTransaction)
+          return options.accountTransactions ?? [];
+        if (entity === JournalEntry) return options.paymentJournals ?? [];
         if (entity === EmployeeSalaryAdvance) return advances;
 
         if (entity === EmployeeSalaryAdvanceRecoveryAllocation) {
@@ -276,9 +287,15 @@ function createHarness(
     save: vi.fn(async (value: any) => {
       if (Array.isArray(value)) {
         if (value[0] instanceof PayrollItem) {
-          savedItems.splice(0, savedItems.length, ...value);
+          for (const item of value as PayrollItem[]) {
+            const existingIndex = savedItems.findIndex(
+              (savedItem) => savedItem.id === item.id,
+            );
+            if (existingIndex >= 0) savedItems[existingIndex] = item;
+            else savedItems.push(item);
+          }
 
-          if (savedRun) savedRun.items = value;
+          if (savedRun) savedRun.items = [...savedItems];
         } else if (
           value[0] instanceof EmployeeSalaryAdvanceRecoveryAllocation
         ) {
@@ -328,6 +345,7 @@ function createHarness(
   let transactionTail: Promise<void> = Promise.resolve();
 
   const dataSource = {
+    manager,
     transaction: vi.fn(
       <T>(callback: (transactionManager: typeof manager) => Promise<T>) => {
         const result = transactionTail.then(async () => {
@@ -431,7 +449,7 @@ function createHarness(
     notifyOtherRoleSafely: vi.fn(async () => undefined),
   };
   const paymentRepository = {
-    find: vi.fn(async () => []),
+    find: vi.fn(async () => options.salaryPayments ?? []),
   };
 
   // FIX 3: Pass AuditService as the 10th constructor argument.
@@ -480,6 +498,8 @@ function createSalaryPaymentHarness() {
     id: 'item-id',
     payroll_run_id: run.id,
     employee_id: 'employee-id',
+    gross_earnings: 100,
+    total_deductions: 0,
     net_pay: 100,
     payment_status: SalaryPaymentStatus.PENDING,
     payment_date: new Date('2026-12-01T00:00:00.000Z'),
@@ -513,22 +533,11 @@ function createSalaryPaymentHarness() {
         return null;
       },
     ),
-    find: vi.fn(
-      async (
-        entity: unknown,
-        options?: { where?: Record<string, unknown> },
-      ) => {
+    find: vi.fn(async (entity: unknown) => {
         if (entity === PayrollItem) return [item];
-        if (entity === SalaryPayment) {
-          const itemId = options?.where?.payroll_item_id;
-          return payments.filter(
-            (payment) =>
-              itemId === undefined || payment.payroll_item_id === itemId,
-          );
-        }
+        if (entity === SalaryPayment) return payments;
         return [];
-      },
-    ),
+      }),
     create: vi.fn((entity: unknown, values: Record<string, unknown>) => {
       if (entity === SalaryPayment) {
         return Object.assign(new SalaryPayment(), values);
@@ -631,6 +640,8 @@ function createPayrollReversalHarness(options: {
   advanceRecovery?: number;
   paymentAmounts?: number[];
   refundAmounts?: { paymentIndex: number; amount: number }[];
+  postingJournalEntryId?: string | null;
+  otherItems?: PayrollItem[];
 } = {}) {
   const run = Object.assign(new PayrollRun(), {
     id: 'run-id',
@@ -649,14 +660,19 @@ function createPayrollReversalHarness(options: {
     id: 'item-id',
     payroll_run_id: run.id,
     employee_id: 'employee-id',
+    employee: createEmployee(),
+    gross_earnings: 100,
+    total_deductions: 0,
     net_pay: 100,
     advance_recovery: options.advanceRecovery ?? 0,
+    posting_journal_entry_id: options.postingJournalEntryId ?? null,
     payment_status:
       options.status === PayrollStatus.PAID
         ? SalaryPaymentStatus.PAID
         : SalaryPaymentStatus.PENDING,
   });
-  run.items = [item];
+  const payrollItems = [item, ...(options.otherItems ?? [])];
+  run.items = payrollItems;
   const payments = (options.paymentAmounts ?? []).map((amount, index) =>
     Object.assign(new SalaryPayment(), {
       id: `payment-${index + 1}`,
@@ -719,12 +735,31 @@ function createPayrollReversalHarness(options: {
   const reversalJournal = Object.assign(new JournalEntry(), {
     id: 'payroll-reversal-journal',
   });
+  const adjustmentJournal = Object.assign(new JournalEntry(), {
+    id: 'employee-adjustment-journal',
+    status: JournalStatus.POSTED,
+    reversed_by_id: null,
+  });
   const manager = {
-    findOne: vi.fn(async (entity: unknown) =>
-      entity === PayrollRun ? run : null,
+    findOne: vi.fn(
+      async (
+        entity: unknown,
+        options?: { where?: Record<string, unknown> },
+      ) => {
+        if (entity === PayrollRun) return run;
+        if (entity === PayrollItem && options?.where?.id === item.id)
+          return item;
+        if (
+          entity === JournalEntry &&
+          options?.where?.id === adjustmentJournal.id
+        ) {
+          return adjustmentJournal;
+        }
+        return null;
+      },
     ),
     find: vi.fn(async (entity: unknown) => {
-      if (entity === PayrollItem) return [item];
+      if (entity === PayrollItem) return payrollItems;
       if (entity === EmployeeSalaryAdvanceRecoveryAllocation) return [];
       if (entity === SalaryPayment) return payments;
       if (entity === JournalEntry) return journals;
@@ -733,9 +768,10 @@ function createPayrollReversalHarness(options: {
       if (entity === CashBankAccount) return [account];
       return [];
     }),
-    save: vi.fn(async (entity: PayrollRun) => entity),
+    save: vi.fn(async (entity: object) => entity),
   };
   const dataSource = {
+    manager,
     transaction: vi.fn(
       async (callback: (transactionManager: typeof manager) => Promise<unknown>) =>
         callback(manager),
@@ -746,6 +782,7 @@ function createPayrollReversalHarness(options: {
       id: 'salary-payable-ledger-id',
     })),
     reverseJournalEntry: vi.fn(async () => reversalJournal),
+    postJournalEntry: vi.fn(async () => adjustmentJournal),
   };
   const auditService = {
     log: vi.fn(async () => ({ id: 'audit-id' })),
@@ -776,7 +813,9 @@ function createPayrollReversalHarness(options: {
     service,
     run,
     item,
+    payrollItems,
     payments,
+    adjustmentJournal,
     manager,
     accountingService,
     auditService,
@@ -902,6 +941,105 @@ describe('PayrollService.saveDraft', () => {
 });
 
 describe('PayrollService.calculatePayroll salary components', () => {
+  it.each([
+    PayrollStatus.PARTIALLY_PAID,
+    PayrollStatus.PAID,
+  ] as const)(
+    'adds only new eligible employees to a %s payroll without changing existing items',
+    async (status) => {
+      const paidItem = Object.assign(new PayrollItem(), {
+        id: 'existing-paid-item',
+        payroll_run_id: 'run-id',
+        employee_id: 'previous-employee',
+        gross_earnings: 100,
+        total_deductions: 0,
+        net_pay: 100,
+        advance_recovery: 0,
+        payment_status: SalaryPaymentStatus.PAID,
+      });
+      const unpaidItem =
+        status === PayrollStatus.PARTIALLY_PAID
+          ? Object.assign(new PayrollItem(), {
+              id: 'existing-unpaid-item',
+              payroll_run_id: 'run-id',
+              employee_id: 'another-previous-employee',
+              gross_earnings: 50,
+              total_deductions: 0,
+              net_pay: 50,
+              advance_recovery: 0,
+              payment_status: SalaryPaymentStatus.PENDING,
+            })
+          : null;
+      const existingItems = unpaidItem
+        ? [paidItem, unpaidItem]
+        : [paidItem];
+      paidItem.unpaid_salary_deduction = 12.34;
+      paidItem.deductions = 7.65;
+      const originalItems = existingItems.map((item) => ({ ...item }));
+      const run = Object.assign(new PayrollRun(), {
+        id: 'run-id',
+        payroll_month: 12,
+        payroll_year: 2026,
+        status,
+        journal_entry_id: 'payroll-posting-journal',
+        total_gross: unpaidItem ? 150 : 100,
+        total_deductions: 0,
+        total_net_pay: unpaidItem ? 150 : 100,
+        items: existingItems,
+      });
+      const existingPayment = Object.assign(new SalaryPayment(), {
+        id: 'existing-payment',
+        payroll_item_id: paidItem.id,
+        amount: 100,
+        journal_entry_id: 'existing-payment-journal',
+      });
+      const { service, accountingService, savedItems, getSavedRun } =
+        createHarness(run, [], {
+          salaryPayments: [existingPayment],
+        });
+
+      await service.calculatePayroll(12, 2026, 'user-id');
+
+      expect(savedItems).toHaveLength(unpaidItem ? 3 : 2);
+      expect(savedItems[0]).toBe(paidItem);
+      expect(savedItems.slice(0, originalItems.length)).toEqual(originalItems);
+      expect(paidItem).toMatchObject({
+        gross_earnings: 100,
+        net_pay: 100,
+        payment_status: SalaryPaymentStatus.PAID,
+      });
+      expect(existingPayment.amount).toBe(100);
+      expect(getSavedRun()).toMatchObject({
+        status: PayrollStatus.PARTIALLY_PAID,
+        total_gross: unpaidItem ? 1500 : 1450,
+        total_deductions: 40,
+        total_net_pay: unpaidItem ? 1460 : 1410,
+      });
+      expect(savedItems[savedItems.length - 1]).toMatchObject({
+        employee_id: 'employee-id',
+        gross_earnings: 1350,
+        net_pay: 1310,
+        posting_journal_entry_id: 'journal-1',
+      });
+      expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+      const postingInput = vi.mocked(
+        accountingService.postJournalEntry,
+      ).mock.calls[0]?.[0] as unknown as {
+        lines: { debit: number; credit: number }[];
+      };
+      expect(
+        postingInput.lines.reduce((total, line) => total + line.debit, 0),
+      ).toBe(
+        postingInput.lines.reduce((total, line) => total + line.credit, 0),
+      );
+
+      await service.calculatePayroll(12, 2026, 'user-id');
+
+      expect(savedItems).toHaveLength(unpaidItem ? 3 : 2);
+      expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('reports already paid and remaining salary balances accurately', async () => {
     const item = Object.assign(new PayrollItem(), {
       id: 'item-1',
@@ -919,7 +1057,11 @@ describe('PayrollService.calculatePayroll salary components', () => {
     });
     const { service, paymentRepository } = createHarness(run);
     paymentRepository.find.mockResolvedValue([
-      Object.assign(new SalaryPayment(), { amount: 400 }),
+      Object.assign(new SalaryPayment(), {
+        id: 'payment-1',
+        payroll_item_id: item.id,
+        amount: 400,
+      }),
     ]);
 
     const result = await (service as any).attachPaymentBalances(run);
@@ -928,6 +1070,225 @@ describe('PayrollService.calculatePayroll salary components', () => {
       already_paid_amount: 400,
       remaining_payable: 600,
     });
+  });
+
+  it('subtracts posted salary refunds from employee paid and remaining balances', async () => {
+    const item = Object.assign(new PayrollItem(), {
+      id: 'item-1',
+      payroll_run_id: 'run-id',
+      employee_id: 'employee-id',
+      net_pay: 1000,
+      payment_status: SalaryPaymentStatus.PAID,
+    });
+    const run = Object.assign(new PayrollRun(), {
+      id: 'run-id',
+      payroll_month: 11,
+      payroll_year: 2026,
+      status: PayrollStatus.PARTIALLY_PAID,
+      items: [item],
+    });
+    const { service, paymentRepository } = createHarness(run, [], {
+      accountTransactions: [
+        Object.assign(new AccountTransaction(), {
+          salary_payment_id: 'payment-1',
+          transaction_type: AccountTransactionType.RECEIPT,
+          amount: 125,
+          reference_type: 'JOURNAL',
+          reference_id: 'refund-journal',
+        }),
+      ],
+      paymentJournals: [
+        Object.assign(new JournalEntry(), {
+          id: 'refund-journal',
+          status: JournalStatus.POSTED,
+          reversed_by_id: null,
+        }),
+      ],
+    });
+    paymentRepository.find.mockResolvedValue([
+      Object.assign(new SalaryPayment(), {
+        id: 'payment-1',
+        payroll_item_id: item.id,
+        amount: 400,
+      }),
+    ]);
+
+    const result = await (service as any).attachPaymentBalances(run);
+
+    expect(result.items[0]).toMatchObject({
+      already_paid_amount: 275,
+      remaining_payable: 725,
+      payment_status: 'PARTIALLY_PAID',
+    });
+  });
+
+  it('shows payment history with posted partial refunds and reversed payment journals', async () => {
+    const employee = createEmployee();
+    const run = Object.assign(new PayrollRun(), {
+      id: 'history-run',
+      payroll_month: 12,
+      payroll_year: 2026,
+      status: PayrollStatus.PARTIALLY_PAID,
+      items: [],
+    });
+    const item = Object.assign(new PayrollItem(), {
+      id: 'history-item',
+      payroll_run_id: run.id,
+      employee_id: employee.id,
+      employee,
+      payroll_run: run,
+      net_pay: 1000,
+      active_days: 24,
+      paid_inactive_days: 0,
+      unpaid_inactive_days: 0,
+      payment_status: SalaryPaymentStatus.PAID,
+    });
+    run.items = [item];
+    const paymentJournal = (
+      id: string,
+      sourceId: string,
+      status = JournalStatus.POSTED,
+      reversedById: string | null = null,
+    ) =>
+      Object.assign(new JournalEntry(), {
+        id,
+        source_type: JournalSourceType.PAYROLL,
+        source_id: sourceId,
+        status,
+        reversed_by_id: reversedById,
+      });
+    const payment1 = Object.assign(new SalaryPayment(), {
+      id: 'payment-partially-refunded',
+      payroll_item_id: item.id,
+      amount: 400,
+      payment_date: new Date('2026-12-05T00:00:00.000Z'),
+      payment_mode: PaymentMode.BANK_TRANSFER,
+      reference_number: 'REF-1',
+      journal_entry: paymentJournal('payment-journal-1', 'payment-partially-refunded'),
+      account: Object.assign(new CashBankAccount(), {
+        account_name: 'Operating Bank',
+      }),
+    });
+    const payment2 = Object.assign(new SalaryPayment(), {
+      id: 'payment-reversed',
+      payroll_item_id: item.id,
+      amount: 300,
+      payment_date: new Date('2026-12-10T00:00:00.000Z'),
+      payment_mode: PaymentMode.BANK_TRANSFER,
+      journal_entry: paymentJournal(
+        'payment-journal-2',
+        'payment-reversed',
+        JournalStatus.REVERSED,
+        'payment-reversal',
+      ),
+    });
+    const payment3 = Object.assign(new SalaryPayment(), {
+      id: 'payment-refunded',
+      payroll_item_id: item.id,
+      amount: 200,
+      payment_date: new Date('2026-12-15T00:00:00.000Z'),
+      payment_mode: PaymentMode.CASH,
+      journal_entry: paymentJournal('payment-journal-3', 'payment-refunded'),
+    });
+    const refund1 = Object.assign(new AccountTransaction(), {
+      salary_payment_id: payment1.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 100,
+      reference_type: 'JOURNAL',
+      reference_id: 'refund-journal-1',
+    });
+    const refund2 = Object.assign(new AccountTransaction(), {
+      salary_payment_id: payment3.id,
+      transaction_type: AccountTransactionType.RECEIPT,
+      amount: 200,
+      reference_type: 'JOURNAL',
+      reference_id: 'refund-journal-2',
+    });
+    const { service } = createHarness(run, [], {
+      employees: [employee],
+      salaryPayments: [payment1, payment2, payment3],
+      accountTransactions: [refund1, refund2],
+      paymentJournals: [
+        paymentJournal('refund-journal-1', 'refund-1'),
+        paymentJournal('refund-journal-2', 'refund-2'),
+      ],
+    });
+
+    const history = await service.getPayrollItemSalaryPaymentHistory(
+      run.id,
+      item.id,
+    );
+
+    expect(history).toMatchObject({
+      employee_name: employee.name,
+      payroll_month: 12,
+      payroll_year: 2026,
+      net_payable_salary: 1000,
+      total_paid_amount: 300,
+      remaining_amount: 700,
+      payment_status: 'PARTIALLY_PAID',
+    });
+    expect(history.payments).toMatchObject([
+      {
+        payment_date: payment1.payment_date,
+        amount: 400,
+        payment_reference: 'REF-1',
+        refunded_amount: 100,
+        net_paid_amount: 300,
+        status: 'PARTIALLY_REFUNDED',
+      },
+      {
+        amount: 300,
+        net_paid_amount: 0,
+        status: 'REVERSED',
+      },
+      {
+        amount: 200,
+        refunded_amount: 200,
+        net_paid_amount: 0,
+        status: 'REFUNDED',
+      },
+    ]);
+
+    const employeeHistory =
+      await service.getEmployeeSalaryPaymentHistory(employee.id);
+    expect(employeeHistory).toMatchObject({
+      employee_name: employee.name,
+      total_paid_amount: 300,
+      payrolls: [
+        {
+          payroll_month: 12,
+          payroll_year: 2026,
+          total_paid_amount: 300,
+          remaining_amount: 700,
+        },
+      ],
+    });
+
+    const payslips = await service.getPayslips(run.id);
+    expect(payslips.payslips[0]).toMatchObject({
+      active_days: 24,
+      paid_inactive_days: 0,
+      unpaid_inactive_days: 0,
+    });
+    expect(payslips.payslips[0]?.salary_payment_history).toMatchObject({
+      payroll_month: 12,
+      payroll_year: 2026,
+      net_payable_salary: 1000,
+      total_paid_amount: 300,
+      remaining_amount: 700,
+      payment_status: 'PARTIALLY_PAID',
+    });
+    expect(payslips.payslips[0]?.salary_payment_history?.payments).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          payment_date: payment1.payment_date,
+          amount: 400,
+          refunded_amount: 100,
+          net_paid_amount: 300,
+        }),
+      ]),
+    );
   });
 
   it('includes employees according to the selected period and recorded inactive dates', async () => {
@@ -966,11 +1327,11 @@ describe('PayrollService.calculatePayroll salary components', () => {
     expect(
       savedItems.find((item) => item.employee_id === inactiveEmployee.id),
     ).toMatchObject({
-      basic: 290.32,
+      basic: 1000,
       active_days: 9,
       paid_inactive_days: 0,
       unpaid_inactive_days: 22,
-      unpaid_salary_deduction: 958.06,
+      unpaid_salary_deduction: 922.58,
     });
     expect(getSavedRun()).toMatchObject({
       payroll_month: 12,
@@ -1012,6 +1373,7 @@ describe('PayrollService.calculatePayroll salary components', () => {
       joining_date: new Date('2026-11-15T00:00:00.000Z'),
       created_at: new Date('2026-12-05T00:00:00.000Z'),
     });
+
     const decemberJoiner = createEmployee({
       id: 'december-joiner',
       employee_code: 'EMP-0011',
@@ -1028,6 +1390,25 @@ describe('PayrollService.calculatePayroll salary components', () => {
       employee_id: novemberJoiner.id,
       basic: 533.33,
       gross_earnings: 720,
+    });
+  });
+
+  it('counts the first joining day as eligible for the selected payroll month', async () => {
+    const employee = createEmployee({
+      joining_date: new Date('2026-12-01T00:00:00.000Z'),
+    });
+    const { service, savedItems } = createHarness(undefined, [], {
+      employees: [employee],
+    });
+
+    await service.calculatePayroll(12, 2026, 'user-id');
+
+    expect(savedItems[0]).toMatchObject({
+      basic: 1000,
+      active_days: 31,
+      unpaid_inactive_days: 0,
+      unpaid_salary_deduction: 0,
+      gross_earnings: 1350,
     });
   });
 
@@ -1081,10 +1462,10 @@ describe('PayrollService.calculatePayroll salary components', () => {
       active_days: 19,
       paid_inactive_days: 0,
       unpaid_inactive_days: 11,
-      unpaid_salary_deduction: 495,
-      gross_earnings: 855,
+      unpaid_salary_deduction: 476.67,
+      gross_earnings: 1331.67,
       other_deductions: 40,
-      total_deductions: 40,
+      total_deductions: 516.67,
       net_pay: 815,
     });
   });
@@ -1136,7 +1517,7 @@ describe('PayrollService.calculatePayroll salary components', () => {
       await service.calculatePayroll(month, year, 'user-id');
 
       const expectedUnpaidDeduction =
-        Math.round((1350 * 100) / calendarDays) / 100;
+        Math.round((1300 * 100) / calendarDays) / 100;
       expect(savedItems[0]).toMatchObject({
         active_days: calendarDays - 1,
         paid_inactive_days: 0,
@@ -1164,6 +1545,7 @@ describe('PayrollService.calculatePayroll salary components', () => {
     const preview = await service.getPayrollEligibility(11, 2026);
 
     expect(preview.eligible_employees[0]).toMatchObject({
+      employee_id: 'STAFF-001',
       employment_days: 30,
       active_days: 19,
       paid_inactive_days: 0,
@@ -1178,7 +1560,7 @@ describe('PayrollService.calculatePayroll salary components', () => {
     expect(preview.eligible_employees[0]).not.toHaveProperty('net_pay');
   });
 
-  it('prorates earnings by unpaid days and keeps configured monthly deductions whole', async () => {
+  it('stores LOP as a separate deduction and does not double-deduct it', async () => {
     const employee = createEmployee();
     const period = Object.assign(new EmployeeInactivePeriod(), {
       employee_id: employee.id,
@@ -1196,11 +1578,51 @@ describe('PayrollService.calculatePayroll salary components', () => {
     await service.calculatePayroll(12, 2026, 'user-id');
 
     expect(savedItems[0]).toMatchObject({
-      basic: 677.42,
-      gross_earnings: 914.51,
+      basic: 1000,
+      gross_earnings: 1333.87,
+      unpaid_salary_deduction: 419.35,
       other_deductions: 40,
-      total_deductions: 40,
-      net_pay: 874.51,
+      total_deductions: 459.35,
+      net_pay: 874.52,
+    });
+  });
+
+  it('prorates a mid-month joiner and counts only post-joining unpaid days', async () => {
+    const employee = createEmployee({
+      joining_date: new Date('2026-12-10T00:00:00.000Z'),
+    });
+    const unpaidPeriod = Object.assign(new EmployeeInactivePeriod(), {
+      employee_id: employee.id,
+      inactive_from: new Date('2026-12-15T00:00:00.000Z'),
+      inactive_to: new Date('2026-12-16T00:00:00.000Z'),
+      reactivation_date: new Date('2026-12-17T00:00:00.000Z'),
+      inactive_type: InactivePeriodType.UNPAID,
+      reason: 'Unpaid leave',
+    });
+    const periodBeforeJoining = Object.assign(new EmployeeInactivePeriod(), {
+      employee_id: employee.id,
+      inactive_from: new Date('2026-12-05T00:00:00.000Z'),
+      inactive_to: new Date('2026-12-06T00:00:00.000Z'),
+      reactivation_date: new Date('2026-12-07T00:00:00.000Z'),
+      inactive_type: InactivePeriodType.UNPAID,
+      reason: 'Pre-joining history',
+    });
+    const { service, savedItems } = createHarness(undefined, [], {
+      employees: [employee],
+      inactivePeriods: [periodBeforeJoining, unpaidPeriod],
+    });
+
+    await service.calculatePayroll(12, 2026, 'user-id');
+
+    expect(savedItems[0]).toMatchObject({
+      active_days: 20,
+      unpaid_inactive_days: 2,
+      basic: 709.68,
+      incentives: 32.26,
+      gross_earnings: 954.85,
+      unpaid_salary_deduction: 83.87,
+      total_deductions: 123.87,
+      net_pay: 830.98,
     });
   });
 
@@ -2204,15 +2626,28 @@ describe('PayrollService.calculatePayroll salary components', () => {
     PayrollStatus.POSTED,
     PayrollStatus.PARTIALLY_PAID,
     PayrollStatus.PAID,
-    PayrollStatus.REVERSED,
-  ])('rejects recalculation when the existing run is %s', async (status) => {
+  ])('rejects extending %s payroll without a posting journal', async (status) => {
     const { service, dataSource, employeeRepository } = createHarness({
       id: 'run-id',
       status,
     });
 
     await expect(service.calculatePayroll(12, 2026, 'user-id')).rejects.toThrow(
-      `Payroll for 12/2026 is ${status} and cannot be recalculated.`,
+      'has no posting journal',
+    );
+
+    expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    expect(employeeRepository.find).toHaveBeenCalled();
+  });
+
+  it('rejects calculation when the existing run is REVERSED', async () => {
+    const { service, dataSource, employeeRepository } = createHarness({
+      id: 'run-id',
+      status: PayrollStatus.REVERSED,
+    });
+
+    await expect(service.calculatePayroll(12, 2026, 'user-id')).rejects.toThrow(
+      'Payroll for 12/2026 is REVERSED and cannot be recalculated or extended.',
     );
 
     expect(dataSource.transaction).not.toHaveBeenCalled();
@@ -2712,6 +3147,20 @@ describe('PayrollService.calculatePayroll salary components', () => {
       expect(accountingService.reverseJournalEntry).toHaveBeenCalledTimes(1);
     });
 
+    it('allows a POSTED run with salary history after all payments have been refunded', async () => {
+      const { service, run, accountingService } =
+        createPayrollReversalHarness({
+          status: PayrollStatus.POSTED,
+          paymentAmounts: [100],
+          refundAmounts: [{ paymentIndex: 0, amount: 100 }],
+        });
+
+      await service.reversePayroll(run.id, 'Payroll correction', 'user-id');
+
+      expect(run.status).toBe(PayrollStatus.REVERSED);
+      expect(accountingService.reverseJournalEntry).toHaveBeenCalledTimes(1);
+    });
+
     it('rejects reversal when any salary payment is not fully refunded', async () => {
       const { service, run, accountingService } =
         createPayrollReversalHarness({
@@ -2725,7 +3174,7 @@ describe('PayrollService.calculatePayroll salary components', () => {
 
       await expect(
         service.reversePayroll(run.id, 'Payroll correction', 'user-id'),
-      ).rejects.toThrow('must be fully refunded');
+      ).rejects.toThrow('Test Employee (payment-1)');
       expect(run.status).toBe(PayrollStatus.PARTIALLY_PAID);
       expect(accountingService.reverseJournalEntry).not.toHaveBeenCalled();
     });
@@ -2758,7 +3207,224 @@ describe('PayrollService.calculatePayroll salary components', () => {
     });
   });
 
+  describe('PayrollService.reversePayrollItem', () => {
+    it('does not alter another employee payroll item when reversing one item', async () => {
+      const otherPaidItem = Object.assign(new PayrollItem(), {
+        id: 'other-paid-item',
+        payroll_run_id: 'run-id',
+        employee_id: 'other-paid-employee',
+        gross_earnings: 80,
+        total_deductions: 0,
+        net_pay: 80,
+        payment_status: SalaryPaymentStatus.PAID,
+      });
+      const otherUnpaidItem = Object.assign(new PayrollItem(), {
+        id: 'other-unpaid-item',
+        payroll_run_id: 'run-id',
+        employee_id: 'other-unpaid-employee',
+        gross_earnings: 50,
+        total_deductions: 0,
+        net_pay: 50,
+        payment_status: SalaryPaymentStatus.PENDING,
+      });
+      const { service, run, item } = createPayrollReversalHarness({
+        otherItems: [otherPaidItem, otherUnpaidItem],
+      });
+
+      await service.reversePayrollItem(
+        run.id,
+        item.id,
+        'Incorrect employee payroll',
+        'user-id',
+      );
+
+      expect(otherPaidItem).toMatchObject({
+        gross_earnings: 80,
+        net_pay: 80,
+        payment_status: SalaryPaymentStatus.PAID,
+        reversed_at: undefined,
+      });
+      expect(otherUnpaidItem).toMatchObject({
+        gross_earnings: 50,
+        net_pay: 50,
+        payment_status: SalaryPaymentStatus.PENDING,
+        reversed_at: undefined,
+      });
+      expect(run.total_gross).toBe(130);
+      expect(run.total_net_pay).toBe(130);
+    });
+
+    it('reverses only an unpaid employee component and preserves full-run reversal', async () => {
+      const {
+        service,
+        run,
+        item,
+        accountingService,
+        auditService,
+        adjustmentJournal,
+      } = createPayrollReversalHarness();
+
+      const result = await service.reversePayrollItem(
+        run.id,
+        item.id,
+        'Incorrect employee payroll',
+        'user-id',
+      );
+
+      expect(item.reversed_at).toBeInstanceOf(Date);
+      expect(item.reversal_journal_entry_id).toBe(adjustmentJournal.id);
+      expect(run.status).toBe(PayrollStatus.POSTED);
+      expect(run.total_gross).toBe(0);
+      expect(run.total_deductions).toBe(0);
+      expect(run.total_net_pay).toBe(0);
+      expect(result.items[0]?.payment_status).toBe('REVERSED');
+      expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+      const adjustmentInput = vi.mocked(
+        accountingService.postJournalEntry,
+      ).mock.calls[0]?.[0] as unknown as {
+        lines: { debit: number; credit: number }[];
+        idempotency_key: string;
+      };
+      expect(adjustmentInput.idempotency_key).toBe(
+        `payroll-item:${item.id}:reverse`,
+      );
+      expect(
+        adjustmentInput.lines.reduce((total, line) => total + line.debit, 0),
+      ).toBe(
+        adjustmentInput.lines.reduce((total, line) => total + line.credit, 0),
+      );
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+
+      await service.reversePayroll(run.id, 'Full correction', 'user-id');
+
+      expect(run.status).toBe(PayrollStatus.REVERSED);
+      expect(accountingService.reverseJournalEntry).toHaveBeenCalledTimes(2);
+      expect(accountingService.reverseJournalEntry).toHaveBeenNthCalledWith(
+        1,
+        adjustmentJournal.id,
+        'user-id',
+        'Full payroll reversal: Full correction',
+        undefined,
+        expect.anything(),
+        undefined,
+        true,
+      );
+    });
+
+    it('reverses an incremental employee posting directly', async () => {
+      const { service, run, item, accountingService } =
+        createPayrollReversalHarness({
+          postingJournalEntryId: 'incremental-employee-journal',
+        });
+
+      await service.reversePayrollItem(
+        run.id,
+        item.id,
+        'Incorrect incremental item',
+        'user-id',
+      );
+
+      expect(accountingService.reverseJournalEntry).toHaveBeenCalledWith(
+        'incremental-employee-journal',
+        'user-id',
+        'Incorrect incremental item',
+        undefined,
+        expect.anything(),
+        undefined,
+        true,
+      );
+      expect(accountingService.postJournalEntry).not.toHaveBeenCalled();
+    });
+
+    it('requires the selected employee payment to be fully refunded', async () => {
+      const { service, run, item, accountingService } =
+        createPayrollReversalHarness({
+          status: PayrollStatus.PAID,
+          paymentAmounts: [100],
+        });
+
+      await expect(
+        service.reversePayrollItem(
+          run.id,
+          item.id,
+          'Incorrect paid item',
+          'user-id',
+        ),
+      ).rejects.toThrow('Test Employee (payment-1)');
+      expect(item.reversed_at).toBeUndefined();
+      expect(accountingService.postJournalEntry).not.toHaveBeenCalled();
+      expect(accountingService.reverseJournalEntry).not.toHaveBeenCalled();
+    });
+
+    it('allows a paid item reversal after its full salary payment is refunded', async () => {
+      const { service, run, item, accountingService } =
+        createPayrollReversalHarness({
+          status: PayrollStatus.PAID,
+          paymentAmounts: [100],
+          refundAmounts: [{ paymentIndex: 0, amount: 100 }],
+        });
+
+      await service.reversePayrollItem(
+        run.id,
+        item.id,
+        'Correct refunded item',
+        'user-id',
+      );
+
+      expect(item.reversed_at).toBeInstanceOf(Date);
+      expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+    });
+
+    it('requires a reason and prevents duplicate employee reversals', async () => {
+      const { service, run, item, accountingService } =
+        createPayrollReversalHarness();
+
+      await expect(
+        service.reversePayrollItem(run.id, item.id, ' ', 'user-id'),
+      ).rejects.toThrow('reason is required');
+      await service.reversePayrollItem(
+        run.id,
+        item.id,
+        'Incorrect employee payroll',
+        'user-id',
+      );
+      await expect(
+        service.reversePayrollItem(
+          run.id,
+          item.id,
+          'Incorrect employee payroll',
+          'user-id',
+        ),
+      ).rejects.toThrow('already reversed');
+
+      expect(accountingService.postJournalEntry).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('PayrollController calculate authorization', () => {
+    it('exposes payment history through the existing payroll access guards', () => {
+      expect(
+        Reflect.getMetadata(
+          PATH_METADATA,
+          PayrollController.prototype.getEmployeeSalaryPaymentHistory,
+        ),
+      ).toBe('employee/:employeeId/payment-history');
+      expect(
+        Reflect.getMetadata(
+          PATH_METADATA,
+          PayrollController.prototype.getPayrollItemSalaryPaymentHistory,
+        ),
+      ).toBe(':id/items/:itemId/payments');
+      expect(Reflect.getMetadata(GUARDS_METADATA, PayrollController)).toEqual([
+        JwtAuthGuard,
+        RolesGuard,
+      ]);
+      expect(Reflect.getMetadata(ROLES_KEY, PayrollController)).toEqual([
+        Role.CEO,
+        Role.ACCOUNTANT,
+      ]);
+    });
+
     it('protects the payroll calculation endpoint for CEO and accountant roles', () => {
       expect(Reflect.getMetadata(PATH_METADATA, PayrollController)).toBe(
         'payroll',
@@ -2822,6 +3488,33 @@ describe('PayrollService.calculatePayroll salary components', () => {
         Reflect.getMetadata(
           REVERSAL_PAGE_KEY,
           PayrollController.prototype.reversePayroll,
+        ),
+      ).toBe(ReversalPage.EMPLOYEE_PAYROLL);
+    });
+
+    it('requires the Employee Payroll reversal permission on employee item reversal', () => {
+      expect(
+        Reflect.getMetadata(
+          PATH_METADATA,
+          PayrollController.prototype.reversePayrollItem,
+        ),
+      ).toBe(':id/items/:itemId/reverse');
+      expect(
+        Reflect.getMetadata(
+          METHOD_METADATA,
+          PayrollController.prototype.reversePayrollItem,
+        ),
+      ).toBe(RequestMethod.POST);
+      expect(
+        Reflect.getMetadata(
+          GUARDS_METADATA,
+          PayrollController.prototype.reversePayrollItem,
+        ),
+      ).toContain(ReversalPermissionGuard);
+      expect(
+        Reflect.getMetadata(
+          REVERSAL_PAGE_KEY,
+          PayrollController.prototype.reversePayrollItem,
         ),
       ).toBe(ReversalPage.EMPLOYEE_PAYROLL);
     });

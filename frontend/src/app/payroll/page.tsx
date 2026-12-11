@@ -6,10 +6,13 @@ import Header from "../../components/Header";
 import EmployeeSensitiveFields, {
   type SensitiveEmployeeFields,
 } from "../../components/employees/EmployeeSensitiveFields";
-import { formatINR, formatDate } from "../../lib/format";
+import { formatINR, formatDate, numberToIndianWords } from "../../lib/format";
 import type { jsPDF as JsPdfType } from "jspdf";
-import type { UserOptions as AutoTableUserOptions } from "jspdf-autotable";
 import api, { getApiErrorMessage } from "../../lib/api";
+import {
+  getCompanyPdfBranding,
+  type CompanyPdfBranding,
+} from "../../lib/company-pdf-header";
 import { useAuthStore } from "../../store/auth.store";
 import {
   Users,
@@ -37,6 +40,8 @@ const emptySensitiveEmployeeFields = (): SensitiveEmployeeFields => ({
 
 type EmployeeEditRecord = {
   id: string;
+  employee_code?: string | null;
+  employee_id: string | null;
   name: string;
   department: string;
   designation: string;
@@ -50,6 +55,8 @@ type EmployeeEditRecord = {
 };
 
 type EmployeeStatusRecord = Pick<EmployeeEditRecord, "id" | "name"> & {
+  employee_code?: string | null;
+  employee_id: string | null;
   status: "ACTIVE" | "INACTIVE" | "TERMINATED";
 };
 type EmployeeEmploymentStatus = EmployeeStatusRecord["status"];
@@ -66,7 +73,9 @@ const PAYROLL_STATUS_LABELS: Record<string, string> = {
   APPROVED: "Approved",
   POSTED: "Posted",
   PARTIALLY_PAID: "Partially Paid",
+  PARTIALLY_REFUNDED: "Partially Refunded",
   PAID: "Paid",
+  REFUNDED: "Refunded",
   REVERSED: "Reversed",
   PENDING: "Pending",
   NOT_STARTED: "Not started",
@@ -78,7 +87,9 @@ const PAYROLL_STATUS_CLASSES: Record<string, string> = {
   APPROVED: "bg-[#f1ebff] text-[#7450a5] border border-[#b69ae0]/40",
   POSTED: "bg-[#e6f4f7] text-[#137c8b] border border-[#80c3ce]/40",
   PARTIALLY_PAID: "bg-[#fff4df] text-[#a66e10] border border-[#d49422]/40",
+  PARTIALLY_REFUNDED: "bg-[#fff4df] text-[#a66e10] border border-[#d49422]/40",
   PAID: "bg-[#edf6f4] text-[#16815f] border border-[#1b9e76]/30",
+  REFUNDED: "bg-[#fff0f1] text-[#b84855] border border-[#d75a67]/30",
   REVERSED: "bg-[#fff0f1] text-[#b84855] border border-[#d75a67]/30",
   PENDING: "bg-[#f1f3f6] text-[#657184] border border-[#cbd2dc]",
   NOT_STARTED: "bg-[#f1f3f6] text-[#657184] border border-[#cbd2dc]",
@@ -98,8 +109,52 @@ function payrollRunPaymentStatus(status: string): string {
   return status === "POSTED" ? "PENDING" : "NOT_STARTED";
 }
 
+function formatSalaryPaymentDate(
+  date: string | Date | null | undefined,
+): string {
+  if (!date) return "-";
+  const parsedDate = new Date(date);
+  if (Number.isNaN(parsedDate.getTime())) return "-";
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    month: "long",
+    year: "numeric",
+    timeZone: "Asia/Kolkata",
+  }).format(parsedDate);
+}
+
+type SalaryPaymentHistoryTransaction = {
+  salary_payment_id?: string;
+  payment_date: string | Date;
+  amount: number | string;
+  payment_mode: string;
+  payment_reference: string | null;
+  account_name: string | null;
+  refunded_amount: number | string;
+  net_paid_amount: number | string;
+  status: string;
+};
+
+type PayrollPaymentHistory = {
+  employee_name: string;
+  payroll_month: number | null;
+  payroll_year: number | null;
+  net_payable_salary: number | string;
+  payments: SalaryPaymentHistoryTransaction[];
+  total_paid_amount: number | string;
+  remaining_amount: number | string;
+  payment_status: string;
+};
+
+type EmployeeSalaryPaymentHistory = {
+  employee_name: string;
+  payrolls: PayrollPaymentHistory[];
+  total_paid_amount: number | string;
+};
+
 type EmployeeDetailsRecord = {
   employee_code: string | null;
+  employee_id: string | null;
   name: string;
   department: string;
   designation: string;
@@ -133,6 +188,7 @@ type EmployeeEmploymentHistory = {
 type PayrollEligibilityEmployee = {
   id: string;
   employee_code: string;
+  employee_id: string | null;
   name: string;
   status: EmployeeEmploymentStatus;
   joining_date: string;
@@ -156,6 +212,7 @@ type PayrollEligibility = {
   blocked_employees: {
     id: string;
     employee_code: string;
+    employee_id: string | null;
     name: string;
     reason: string;
   }[];
@@ -582,10 +639,13 @@ function salaryAdvanceErrorMessage(error: unknown, fallback: string): string {
 }
 
 type PayslipEmployee = {
+  id?: string | null;
   employee_code?: string | null;
+  employee_id?: string | null;
   name?: string | null;
   department?: string | null;
   designation?: string | null;
+  joining_date?: string | Date | null;
 };
 
 type PayslipItem = {
@@ -597,6 +657,12 @@ type PayslipItem = {
   allowances?: number | string | null;
   incentives?: number | string | null;
   gross?: number | string | null;
+  payment_date?: string | Date | null;
+  active_days?: number | string | null;
+  paid_inactive_days?: number | string | null;
+  unpaid_inactive_days?: number | string | null;
+  deductions?: number | string | null;
+  lop_deduction?: number | string | null;
   employee_deductions?: number | string | null;
   pf?: number | string | null;
   esi?: number | string | null;
@@ -605,6 +671,15 @@ type PayslipItem = {
   total_deductions?: number | string | null;
   net_pay?: number | string | null;
   status?: string | null;
+  salary_payment_history?: PayrollPaymentHistory;
+};
+
+type PayslipRunItemDayBreakdown = Pick<
+  PayslipItem,
+  "active_days" | "paid_inactive_days" | "unpaid_inactive_days"
+> & {
+  employee_id?: string | null;
+  employee?: Pick<PayslipEmployee, "id"> | null;
 };
 
 type PayslipsResponse = {
@@ -616,10 +691,48 @@ type PayslipsResponse = {
     total_gross?: number | string | null;
     total_deductions?: number | string | null;
     total_net_pay?: number | string | null;
+    items?: PayslipRunItemDayBreakdown[];
   } | null;
   company?: Record<string, unknown> | null;
   payslips?: PayslipItem[];
 };
+
+function getPayslipDayCounts(item: PayslipItem): {
+  paidDays: number | null;
+  lopDays: number | null;
+} {
+  const hasPaidDayCounts =
+    item.active_days != null || item.paid_inactive_days != null;
+
+  return {
+    paidDays: hasPaidDayCounts
+      ? Number(item.active_days ?? 0) + Number(item.paid_inactive_days ?? 0)
+      : null,
+    lopDays:
+      item.unpaid_inactive_days == null
+        ? null
+        : Number(item.unpaid_inactive_days),
+  };
+}
+
+function getPayslipPayDate(item: PayslipItem): string {
+  const latestPaymentDate = (
+    item.salary_payment_history?.payments ?? []
+  ).reduce<string | Date | null>((latest, payment) => {
+    const candidateTime = new Date(payment.payment_date).getTime();
+    const latestTime = latest ? new Date(latest).getTime() : Number.NaN;
+    if (
+      !latest ||
+      (Number.isFinite(candidateTime) &&
+        (!Number.isFinite(latestTime) || candidateTime > latestTime))
+    ) {
+      return payment.payment_date;
+    }
+    return latest;
+  }, item.payment_date ?? null);
+
+  return formatSalaryPaymentDate(latestPaymentDate);
+}
 
 const isPayslipsResponse = (value: unknown): value is PayslipsResponse => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -629,6 +742,37 @@ const isPayslipsResponse = (value: unknown): value is PayslipsResponse => {
   return Array.isArray(record.payslips);
 };
 
+export function attachPayrollRunDayBreakdown(
+  response: PayslipsResponse,
+): PayslipsResponse {
+  const breakdownByEmployeeId = new Map<string, PayslipRunItemDayBreakdown>();
+
+  for (const runItem of response.run?.items ?? []) {
+    const employeeId = runItem.employee_id ?? runItem.employee?.id;
+    if (employeeId) breakdownByEmployeeId.set(employeeId, runItem);
+  }
+
+  return {
+    ...response,
+    payslips: response.payslips?.map((item) => {
+      const employeeId = item.employee?.id;
+      const runItem = employeeId
+        ? breakdownByEmployeeId.get(employeeId)
+        : undefined;
+      if (!runItem) return item;
+
+      return {
+        ...item,
+        active_days: item.active_days ?? runItem.active_days,
+        paid_inactive_days:
+          item.paid_inactive_days ?? runItem.paid_inactive_days,
+        unpaid_inactive_days:
+          item.unpaid_inactive_days ?? runItem.unpaid_inactive_days,
+      };
+    }),
+  };
+}
+
 const escapeHtml = (value: unknown) =>
   String(value ?? "")
     .replace(/&/g, "&amp;")
@@ -636,6 +780,313 @@ const escapeHtml = (value: unknown) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+
+export function formatPayrollPeriod(
+  month: number | string | null | undefined,
+  year: number | string | null | undefined,
+): string {
+  const monthNumber = Number(month);
+  if (
+    String(month ?? "").trim() &&
+    Number.isInteger(monthNumber) &&
+    monthNumber >= 1 &&
+    monthNumber <= 12
+  ) {
+    const monthName = new Intl.DateTimeFormat("en", {
+      month: "long",
+    }).format(new Date(2000, monthNumber - 1, 1));
+    return `${monthName} ${year ?? "-"}`;
+  }
+
+  return `${month ?? "-"} / ${year ?? "-"}`;
+}
+
+function getIndianNumberWords(value: number): string {
+  return numberToIndianWords(value)
+    .replace(/^INR\s+/, "")
+    .replace(/\s+Rupees\s+Only$/, "");
+}
+
+export function formatPayslipAmountInWords(
+  amount: number | string | null | undefined,
+): string {
+  const parsedAmount = Number(amount);
+  const cents = Number.isFinite(parsedAmount)
+    ? Math.round(Math.abs(parsedAmount) * 100)
+    : 0;
+  const rupees = Math.floor(cents / 100);
+  const paise = cents % 100;
+  const currency = rupees === 1 ? "Indian Rupee" : "Indian Rupees";
+  const rupeeWords = getIndianNumberWords(rupees);
+
+  if (paise === 0) return `${currency} ${rupeeWords} Only`;
+  return `${currency} ${rupeeWords} and ${getIndianNumberWords(paise)} Paise Only`;
+}
+
+export function buildPayslipContentHtml(
+  item: PayslipItem,
+  period: string,
+): string {
+  const employee = item.employee ?? {};
+  const { paidDays, lopDays } = getPayslipDayCounts(item);
+  const employeeSummary = [
+    ["Employee Name", employee.name ?? "Employee"],
+    ["Designation", employee.designation ?? "-"],
+    ["Employee ID", employee.employee_id ?? "Not provided"],
+    ["Employee Code", employee.employee_code ?? "-"],
+    [
+      "Date of Joining",
+      employee.joining_date
+        ? formatSalaryPaymentDate(employee.joining_date)
+        : "-",
+    ],
+    ["Department", employee.department ?? "-"],
+    ["Pay Period", period],
+    ["Pay Date", getPayslipPayDate(item)],
+  ] as const;
+  const earnings = [
+    ["Basic", item.basic],
+    ["HRA", item.hra],
+    ["Allowances", item.allowances],
+    ["Incentives", item.incentives],
+    ["Gross Earnings", item.gross],
+  ] as const;
+  const deductions = [
+    ["Deductions", item.deductions],
+    ["LOP Deduction", item.lop_deduction],
+    ["Advance Recovery", item.advance_recovery],
+    ["Total Deductions", item.total_deductions],
+  ] as const;
+
+  const renderRows = (
+    rows: ReadonlyArray<readonly [string, number | string | null | undefined]>,
+    totalLabel: string,
+  ) =>
+    rows
+      .map(
+        ([label, value]) => `
+          <tr class="${label === totalLabel ? "amount-total" : ""}">
+            <td>${escapeHtml(label)}</td>
+            <td class="amount">${escapeHtml(formatINR(value))}</td>
+          </tr>`,
+      )
+      .join("");
+
+  return `
+    <div class="employee-summary">
+      <section class="employee-details">
+        <h2>Employee Summary</h2>
+        <div class="employee-meta">
+          ${employeeSummary
+            .map(
+              ([label, value]) => `
+                <p><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></p>`,
+            )
+            .join("")}
+        </div>
+      </section>
+      <aside class="net-summary">
+        <span>Total Net Pay</span>
+        <strong>${escapeHtml(formatINR(item.net_pay))}</strong>
+        <div class="day-summary">
+          <p><span>Paid Days</span><strong>${escapeHtml(paidDays ?? "-")}</strong></p>
+          <p><span>LOP Days</span><strong>${escapeHtml(lopDays ?? "-")}</strong></p>
+        </div>
+      </aside>
+    </div>
+
+    <section class="earnings-deductions">
+      <div class="money-column">
+        <div class="section-heading"><h2>Earnings</h2><span>Amount</span></div>
+        <table><tbody>${renderRows(earnings, "Gross Earnings")}</tbody></table>
+      </div>
+      <div class="money-column deductions-column">
+        <div class="section-heading"><h2>Deductions</h2><span>Amount</span></div>
+        <table><tbody>${renderRows(deductions, "Total Deductions")}</tbody></table>
+      </div>
+    </section>
+
+    <section class="net-payable">
+      <div><span>Total Net Payable</span><p>Amount payable after deductions</p></div>
+      <strong>${escapeHtml(formatINR(item.net_pay))}</strong>
+    </section>
+
+    <section class="amount-words">
+      <span>Amount In Words :</span>
+      <strong>${escapeHtml(formatPayslipAmountInWords(item.net_pay))}</strong>
+    </section>
+  `;
+}
+
+const payslipDocumentStyles = `
+  @page { size: A4 portrait; margin: 10mm; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; color: #17223a; font-family: Arial, sans-serif; }
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .employee-payslip {
+    width: 190mm; min-height: 276mm; margin: 0 auto;
+    display: flex; flex-direction: column; break-inside: avoid;
+    page-break-inside: avoid; font-size: 10pt;
+  }
+  .employee-payslip.page-break { break-after: page; page-break-after: always; }
+  .company-pdf-header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10mm; padding: 2mm 0 5mm; margin-bottom: 6mm;
+    border-bottom: 0.4mm solid #dce5e5;
+  }
+  .company-brand { display: flex; align-items: center; gap: 4mm; min-width: 0; }
+  .company-brand img { max-width: 22mm; max-height: 18mm; width: auto; height: auto; object-fit: contain; object-position: left center; }
+  .company-brand strong { display: block; color: #173e48; font-size: 13pt; }
+  .company-details p { margin: 1mm 0 0; color: #758195; font-size: 8pt; }
+  .period-block { min-width: 44mm; text-align: right; }
+  .period-block span, .period-block strong { display: block; }
+  .period-block span { margin-bottom: 1.5mm; color: #758195; font-size: 8pt; }
+  .period-block strong { color: #173e48; font-size: 13pt; }
+  .employee-summary {
+    display: grid; grid-template-columns: 1fr 58mm; gap: 7mm;
+    align-items: stretch; margin-bottom: 6mm;
+  }
+  .employee-details h2 { margin: 0 0 3mm; color: #758195; font-size: 8pt; letter-spacing: 0.3mm; text-transform: uppercase; }
+  .employee-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2mm 5mm; }
+  .employee-meta p, .day-summary p { margin: 0; }
+  .employee-meta p { display: grid; grid-template-columns: 29mm minmax(0, 1fr); gap: 1mm; align-items: baseline; }
+  .employee-meta span, .employee-meta strong { display: block; }
+  .employee-meta span, .day-summary span { margin-bottom: 1mm; color: #758195; font-size: 8pt; }
+  .employee-meta strong, .day-summary strong { color: #17223a; font-size: 8.5pt; font-weight: 600; }
+  .net-summary {
+    padding: 5mm; border: 0.3mm solid #cce4dc; border-radius: 4mm;
+    background: #edf6f4; color: #173e48;
+  }
+  .net-summary > span { display: block; color: #56746f; font-size: 8pt; }
+  .net-summary > strong { display: block; margin-top: 2mm; font-size: 19pt; }
+  .day-summary { display: flex; flex-direction: column; gap: 1.5mm; margin-top: 3mm; padding-top: 2.5mm; border-top: 0.25mm solid #cce4dc; }
+  .day-summary p { display: flex; align-items: center; justify-content: space-between; gap: 5mm; }
+  .day-summary span, .day-summary strong { display: block; }
+  .day-summary span { margin: 0; color: #56746f; font-size: 8pt; }
+  .day-summary strong { min-width: 6mm; text-align: right; }
+  .earnings-deductions {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 0;
+    margin-bottom: 5mm; padding: 5mm;
+    border: 0.3mm solid #e3e9ee; border-radius: 4mm;
+  }
+  .money-column { min-width: 0; padding-right: 5mm; }
+  .deductions-column { padding: 0 0 0 5mm; border-left: 0.3mm solid #e3e9ee; }
+  .section-heading { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 2mm; }
+  .section-heading h2 { margin: 0; color: #173e48; font-size: 11pt; }
+  .section-heading span { color: #8993a5; font-size: 8pt; }
+  table { width: 100%; border-collapse: collapse; font-size: 9pt; }
+  td, th { padding: 2.4mm 1mm; text-align: left; vertical-align: top; }
+  .money-column td { border-bottom: 0.2mm solid #edf0f3; }
+  .money-column tr:last-child td { border-bottom: 0; }
+  .amount { text-align: right; white-space: nowrap; }
+  .amount-total td { color: #173e48; font-weight: 700; }
+  .net-payable {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8mm; margin-bottom: 4mm; padding: 1.5mm 2mm;
+    border: 0.3mm solid #173e48; border-radius: 2mm; background: #fff;
+  }
+  .net-payable span { display: block; color: #245c45; font-size: 10pt; font-weight: 700; }
+  .net-payable p { margin: 1.5mm 0 0; color: #668274; font-size: 8pt; }
+  .net-payable > strong { padding: 3mm 6mm; border-radius: 2mm; background: #9ee48e; color: #245c45; font-size: 16pt; white-space: nowrap; }
+  .amount-words { display: flex; flex-wrap: nowrap; justify-content: flex-end; gap: 1mm 5mm; align-items: baseline; margin-bottom: 5mm; }
+  .amount-words span { flex: 0 0 auto; color: #758195; font-size: 8pt; white-space: nowrap; }
+  .amount-words strong { flex: 0 1 auto; min-width: 0; color: #17223a; font-size: 9pt; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+  .company-pdf-footer {
+    display: flex; align-items: center; justify-content: center;
+    margin-top: 6mm; padding-top: 4mm; border-top: 0.3mm solid #dce5e5;
+    color: #758195; font-size: 8pt; text-align: center;
+    break-inside: avoid; page-break-inside: avoid;
+  }
+  @media print { .employee-payslip { margin: 0; } }
+`;
+
+export function buildPayslipPrintDocumentHtml(
+  title: string,
+  bodyHtml: string,
+  period: string,
+  branding: CompanyPdfBranding,
+): string {
+  const companyHeaderHtml = `
+    <header class="company-pdf-header">
+      <div class="company-brand">
+        ${branding.logoDataUrl ? `<img src="${branding.logoDataUrl}" alt="Company logo" />` : ""}
+        <div>
+          <strong>${escapeHtml(branding.companyName)}</strong>
+          <div class="company-details">
+            ${branding.details.map((detail) => `<p>${escapeHtml(detail)}</p>`).join("")}
+          </div>
+        </div>
+      </div>
+      <div class="period-block">
+        <span>Payslip for the Month</span>
+        <strong>${escapeHtml(period)}</strong>
+      </div>
+    </header>`;
+  const bodyWithHeaders = bodyHtml.includes("<!--COMPANY_PDF_HEADER-->")
+    ? bodyHtml.replaceAll("<!--COMPANY_PDF_HEADER-->", companyHeaderHtml)
+    : `${companyHeaderHtml}${bodyHtml}`;
+  const footerHtml = branding.pdfFooterText
+    ? `<footer class="company-pdf-footer">${escapeHtml(branding.pdfFooterText)}</footer>`
+    : "";
+  const body = bodyWithHeaders.replaceAll("<!--COMPANY_PDF_FOOTER-->", footerHtml);
+
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>${escapeHtml(title)}</title>
+    <style>${payslipDocumentStyles}</style>
+  </head>
+  <body>${body}</body>
+</html>`;
+}
+
+async function renderPayslipHtmlToCanvas(
+  title: string,
+  bodyHtml: string,
+  period: string,
+  branding: CompanyPdfBranding,
+): Promise<HTMLCanvasElement> {
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.cssText =
+    "position:fixed;left:-10000px;top:0;width:210mm;height:297mm;border:0;";
+
+  try {
+    const frameLoaded = new Promise<void>((resolve, reject) => {
+      iframe.onload = () => resolve();
+      iframe.onerror = () => reject(new Error("Payslip PDF layout could not be loaded."));
+      iframe.srcdoc = buildPayslipPrintDocumentHtml(
+        title,
+        bodyHtml,
+        period,
+        branding,
+      );
+    });
+    document.body.append(iframe);
+    await frameLoaded;
+
+    const frameDocument = iframe.contentDocument;
+    const page = frameDocument?.querySelector<HTMLElement>(".employee-payslip");
+    if (!frameDocument || !page) {
+      throw new Error("Payslip PDF layout is missing.");
+    }
+
+    await frameDocument.fonts.ready;
+    await Promise.all(
+      Array.from(frameDocument.images, (image) => image.decode()),
+    );
+    const { default: html2canvas } = await import("html2canvas");
+    return await html2canvas(page, {
+      backgroundColor: "#ffffff",
+      scale: 3,
+      useCORS: true,
+      logging: false,
+    });
+  } finally {
+    iframe.remove();
+  }
+}
 
 function getOptionalSalaryFields(
   fields: Record<string, string>,
@@ -683,6 +1134,7 @@ const isEmployeeDetailsRecord = (
   return (
     (typeof record.employee_code === "string" ||
       record.employee_code === null) &&
+    (typeof record.employee_id === "string" || record.employee_id === null) &&
     typeof record.name === "string" &&
     typeof record.department === "string" &&
     typeof record.designation === "string" &&
@@ -700,16 +1152,12 @@ const isEmployeeDetailsRecord = (
   );
 };
 
-type PdfDocument = JsPdfType & {
-  lastAutoTable?: { finalY: number };
-};
+type PdfDocument = JsPdfType;
 type JsPdfConstructor = new (options?: {
   orientation?: "portrait" | "landscape" | "p" | "l";
   unit?: "pt" | "px" | "in" | "mm" | "cm" | "ex" | "em" | "pc";
   format?: string | number[];
 }) => PdfDocument;
-type AutoTableFn = (doc: PdfDocument, options: AutoTableUserOptions) => void;
-
 function getLocalDateInputValue(): string {
   const date = new Date();
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -724,6 +1172,7 @@ interface PayrollRunItem {
   incentives?: number | string;
   gross_earnings: number | string;
   pf_deduction: number | string;
+  deductions?: number | string;
   total_deductions?: number | string;
   already_paid_amount?: number | string;
   remaining_payable?: number | string;
@@ -734,10 +1183,16 @@ interface PayrollRunItem {
   advance_recovery?: number | string;
   net_pay: number | string;
   payment_status: string;
+  posting_journal_entry_id?: string | null;
+  reversal_journal_entry_id?: string | null;
+  reversed_at?: string | null;
   employee?: {
     id?: string;
     name?: string;
     employee_code?: string;
+    employee_id?: string | null;
+    department?: string;
+    designation?: string;
     bank_name?: string | null;
     bank_account_number?: string | null;
   } | null;
@@ -757,6 +1212,7 @@ interface PayrollRunRecord {
 interface PayrollEmployeeRecord {
   id: string;
   employee_code?: string;
+  employee_id: string | null;
   name: string;
   department: string;
   designation: string;
@@ -773,7 +1229,195 @@ interface PayrollBankAccount {
   id: string;
   account_name: string;
   account_type?: string;
+  is_active?: boolean;
   current_balance?: number | string;
+}
+
+type SalaryPaymentRefundSelection = {
+  run: PayrollRunRecord;
+  item: PayrollRunItem;
+  history: PayrollPaymentHistory;
+  payment: SalaryPaymentHistoryTransaction;
+};
+
+type SalaryPayableAccount = {
+  id: string;
+  code: string;
+  is_active?: boolean;
+};
+
+type EmployeePageSize = 10 | 20 | 50 | 100;
+
+export function paginateEmployeeRecords<T>(
+  records: T[],
+  page: number,
+  pageSize: EmployeePageSize,
+  search: string,
+  getSearchableValues: (record: T) => Array<string | null | undefined>,
+) {
+  const query = search.trim().toLowerCase();
+  const filteredEntries = records
+    .map((record, index) => ({ record, index }))
+    .filter(
+      ({ record }) =>
+        !query ||
+        getSearchableValues(record).some((value) =>
+          value?.toLowerCase().includes(query),
+        ),
+    );
+  const total = filteredEntries.length;
+  const totalPages = Math.ceil(total / pageSize);
+  const currentPage =
+    totalPages > 0 ? Math.min(Math.max(page, 1), totalPages) : 1;
+  const startIndex = (currentPage - 1) * pageSize;
+  const pageEntries = filteredEntries.slice(startIndex, startIndex + pageSize);
+
+  return {
+    pageRecords: pageEntries.map(({ record }) => record),
+    pageRecordIndices: pageEntries.map(({ index }) => index),
+    total,
+    totalPages,
+    currentPage,
+    start: total > 0 ? startIndex + 1 : 0,
+    end: Math.min(startIndex + pageSize, total),
+  };
+}
+
+export function EmployeeRowsPerPageSelect({
+  label,
+  pageSize,
+  onPageSizeChange,
+}: {
+  label: string;
+  pageSize: EmployeePageSize;
+  onPageSizeChange: (pageSize: EmployeePageSize) => void;
+}) {
+  return (
+    <label className="flex shrink-0 items-center gap-2 text-xs font-semibold text-[#758195]">
+      Rows Per Page
+      <select
+        aria-label={`${label} rows per page`}
+        value={pageSize}
+        onChange={(event) => {
+          const nextPageSize = Number(event.target.value);
+          if (
+            nextPageSize === 10 ||
+            nextPageSize === 20 ||
+            nextPageSize === 50 ||
+            nextPageSize === 100
+          ) {
+            onPageSizeChange(nextPageSize);
+          }
+        }}
+        className="rounded-lg border border-[#e8edf3] bg-white px-2 py-1.5 text-xs font-semibold text-[#17223a]"
+      >
+        {[10, 20, 50, 100].map((size) => (
+          <option key={size} value={size}>
+            {size}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function EmployeeListPagination({
+  label,
+  page,
+  total,
+  totalPages,
+  start,
+  end,
+  onPageChange,
+}: {
+  label: string;
+  page: number;
+  total: number;
+  totalPages: number;
+  start: number;
+  end: number;
+  onPageChange: (page: number) => void;
+}) {
+  const visiblePages: Array<number | null> = [];
+  if (totalPages <= 7) {
+    for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      visiblePages.push(pageNumber);
+    }
+  } else {
+    visiblePages.push(1);
+    const firstWindowPage = Math.max(2, page - 1);
+    const lastWindowPage = Math.min(totalPages - 1, page + 1);
+    if (firstWindowPage > 2) visiblePages.push(null);
+    for (
+      let pageNumber = firstWindowPage;
+      pageNumber <= lastWindowPage;
+      pageNumber += 1
+    ) {
+      visiblePages.push(pageNumber);
+    }
+    if (lastWindowPage < totalPages - 1) visiblePages.push(null);
+    visiblePages.push(totalPages);
+  }
+
+  return (
+    <div className="flex flex-col gap-3 border-t border-[#e8edf3] px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-wrap items-center gap-3 text-xs text-[#758195]">
+        <span>
+          Showing {start}–{end} of {total} employees
+        </span>
+      </div>
+      <nav
+        aria-label={`${label} pagination`}
+        className="flex flex-wrap items-center gap-1"
+      >
+        <button
+          type="button"
+          onClick={() => onPageChange(page - 1)}
+          disabled={totalPages === 0 || page <= 1}
+          className="rounded-md border border-[#e8edf3] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#17223a] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Previous
+        </button>
+        {visiblePages.map((pageNumber, index) =>
+          pageNumber === null ? (
+            <span
+              key={`ellipsis-${index}`}
+              aria-hidden="true"
+              className="px-1 text-xs text-[#758195]"
+            >
+              …
+            </span>
+          ) : (
+            <button
+              key={pageNumber}
+              type="button"
+              onClick={() => onPageChange(pageNumber)}
+              aria-label={`${label} page ${pageNumber}`}
+              aria-current={pageNumber === page ? "page" : undefined}
+              className={`min-w-8 rounded-md border px-2 py-1.5 text-xs font-semibold ${
+                pageNumber === page
+                  ? "border-[#173e48] bg-[#173e48] text-white"
+                  : "border-[#e8edf3] bg-white text-[#17223a] hover:bg-[#f6f8fb]"
+              }`}
+            >
+              {pageNumber}
+            </button>
+          ),
+        )}
+        <button
+          type="button"
+          onClick={() => onPageChange(page + 1)}
+          disabled={totalPages === 0 || page >= totalPages}
+          className="rounded-md border border-[#e8edf3] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#17223a] hover:bg-[#f6f8fb] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Next
+        </button>
+        <span className="ml-1 whitespace-nowrap text-xs text-[#758195]">
+          Page {totalPages === 0 ? 0 : page} of {totalPages}
+        </span>
+      </nav>
+    </div>
+  );
 }
 
 export default function PayrollPage() {
@@ -788,6 +1432,13 @@ export default function PayrollPage() {
     useState<PayrollRunRecord | null>(null);
   const [payrollReversalReason, setPayrollReversalReason] = useState("");
   const [isReversingPayroll, setIsReversingPayroll] = useState(false);
+  const [payrollItemToReverse, setPayrollItemToReverse] = useState<{
+    run: PayrollRunRecord;
+    item: PayrollRunItem;
+  } | null>(null);
+  const [payrollItemReversalReason, setPayrollItemReversalReason] =
+    useState("");
+  const [isReversingPayrollItem, setIsReversingPayrollItem] = useState(false);
   const [payrollActionRunId, setPayrollActionRunId] = useState<string | null>(
     null,
   );
@@ -867,6 +1518,8 @@ export default function PayrollPage() {
   const sensitiveEmployeeDetailsRequestId = useRef(0);
   const salaryAdvanceHistoryRequestId = useRef(0);
   const employmentHistoryRequestId = useRef(0);
+  const employeePaymentHistoryRequestId = useRef(0);
+  const payrollPaymentHistoryRequestId = useRef(0);
   const [employeeSalaryAdvances, setEmployeeSalaryAdvances] = useState<
     EmployeeSalaryAdvance[]
   >([]);
@@ -909,6 +1562,7 @@ export default function PayrollPage() {
   const [isUpdatingEmployee, setIsUpdatingEmployee] = useState(false);
   const [isCreatingEmployee, setIsCreatingEmployee] = useState(false);
   const [editEmployeeForm, setEditEmployeeForm] = useState({
+    employee_id: "",
     name: "",
     department: "",
     designation: "",
@@ -922,6 +1576,7 @@ export default function PayrollPage() {
 
   // New employee modal
   const [showEmpModal, setShowEmpModal] = useState(false);
+  const [empEmployeeId, setEmpEmployeeId] = useState("");
   const [empName, setEmpName] = useState("");
   const [empDept, setEmpDept] = useState("");
   const [empDesignation, setEmpDesignation] = useState("");
@@ -944,6 +1599,46 @@ export default function PayrollPage() {
   const [payingItem, setPayingItem] = useState<PayrollRunItem | null>(null);
   const [disburseAccountId, setDisburseAccountId] = useState("");
   const [disburseAmount, setDisburseAmount] = useState("");
+  const [selectedPaymentHistory, setSelectedPaymentHistory] =
+    useState<PayrollPaymentHistory | null>(null);
+  const [paymentHistoryLoading, setPaymentHistoryLoading] = useState(false);
+  const [paymentHistoryError, setPaymentHistoryError] = useState<string | null>(
+    null,
+  );
+  const [employeePaymentHistory, setEmployeePaymentHistory] =
+    useState<EmployeeSalaryPaymentHistory | null>(null);
+  const [employeePaymentHistoryLoading, setEmployeePaymentHistoryLoading] =
+    useState(false);
+  const [employeePaymentHistoryError, setEmployeePaymentHistoryError] =
+    useState<string | null>(null);
+  const [salaryPaymentHistoryContext, setSalaryPaymentHistoryContext] =
+    useState<{ run: PayrollRunRecord; item: PayrollRunItem } | null>(null);
+  const [salaryPaymentRefund, setSalaryPaymentRefund] =
+    useState<SalaryPaymentRefundSelection | null>(null);
+  const [salaryPayableAccountId, setSalaryPayableAccountId] = useState("");
+  const [salaryRefundAccountId, setSalaryRefundAccountId] = useState("");
+  const [salaryRefundAmount, setSalaryRefundAmount] = useState("");
+  const [salaryRefundDate, setSalaryRefundDate] = useState(
+    getLocalDateInputValue,
+  );
+  const [salaryRefundReason, setSalaryRefundReason] = useState("");
+  const [salaryRefundError, setSalaryRefundError] = useState<string | null>(
+    null,
+  );
+  const [isSubmittingSalaryRefund, setIsSubmittingSalaryRefund] =
+    useState(false);
+  const salaryRefundRequest = useRef<{
+    fingerprint: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const [payrollSheetPage, setPayrollSheetPage] = useState(1);
+  const [payrollSheetPageSize, setPayrollSheetPageSize] =
+    useState<EmployeePageSize>(10);
+  const [payrollSheetSearch, setPayrollSheetSearch] = useState("");
+  const [payslipsPage, setPayslipsPage] = useState(1);
+  const [payslipsPageSize, setPayslipsPageSize] =
+    useState<EmployeePageSize>(10);
+  const [payslipsSearch, setPayslipsSearch] = useState("");
 
   const eligibleEmployees = payrollEligibility?.eligible_employees ?? [];
   const blockedEmployees = payrollEligibility?.blocked_employees ?? [];
@@ -967,7 +1662,11 @@ export default function PayrollPage() {
       const runs = runRes.data?.data;
       const employeeRecords = empRes.data?.data;
       const banks = bankRes.data?.data;
-      if (!Array.isArray(runs) || !Array.isArray(employeeRecords) || !Array.isArray(banks)) {
+      if (
+        !Array.isArray(runs) ||
+        !Array.isArray(employeeRecords) ||
+        !Array.isArray(banks)
+      ) {
         throw new Error("Payroll response has an invalid structure.");
       }
       setPayrollRuns(runs);
@@ -1171,18 +1870,31 @@ export default function PayrollPage() {
         Number(run.payroll_year) === payrollYear,
     );
     const recalculableStatuses = ["DRAFT", "CALCULATED", "APPROVED"];
+    const incrementallyExtendableStatuses = [
+      "POSTED",
+      "PARTIALLY_PAID",
+      "PAID",
+    ];
 
-    if (existingRun && !recalculableStatuses.includes(existingRun.status)) {
+    if (
+      existingRun &&
+      ![...recalculableStatuses, ...incrementallyExtendableStatuses].includes(
+        existingRun.status,
+      )
+    ) {
       alert(
-        `Cannot recalculate ${periodLabel} payroll because its status is ${existingRun.status}. Posted, paid, partially paid, or reversed payroll cannot be changed.`,
+        `Cannot calculate ${periodLabel} payroll because its status is ${existingRun.status}. Reversed payroll cannot be changed.`,
       );
       return;
     }
 
     const confirmationMessage =
-      existingRun?.status === "APPROVED"
-        ? `This payroll is already approved. Recalculating will replace its unposted employee details and require approval again. Continue?\n\nPeriod: ${periodLabel}`
-        : `Calculate payroll for ${periodLabel}?`;
+      existingRun &&
+      incrementallyExtendableStatuses.includes(existingRun.status)
+        ? `Calculate payroll for ${periodLabel} again? Only newly eligible employees will be added; existing salaries and payment records will remain unchanged.`
+        : existingRun?.status === "APPROVED"
+          ? `This payroll is already approved. Recalculating will replace its unposted employee details and require approval again. Continue?\n\nPeriod: ${periodLabel}`
+          : `Calculate payroll for ${periodLabel}?`;
     if (!confirm(confirmationMessage)) return;
 
     try {
@@ -1199,9 +1911,12 @@ export default function PayrollPage() {
         setSelectedRun(recalculatedRun);
       }
       const actionLabel =
-        existingRun && existingRun.status !== "DRAFT"
-          ? "recalculated"
-          : "calculated";
+        existingRun &&
+        incrementallyExtendableStatuses.includes(existingRun.status)
+          ? "updated with newly eligible employees"
+          : existingRun && existingRun.status !== "DRAFT"
+            ? "recalculated"
+            : "calculated";
       alert(
         `Payroll for ${periodLabel} ${actionLabel} successfully with ${employeeCount} eligible employees.`,
       );
@@ -1274,6 +1989,231 @@ export default function PayrollPage() {
     } finally {
       setIsReversingPayroll(false);
       setPayrollActionRunId(null);
+    }
+  };
+
+  const handleReversePayrollItem = async () => {
+    const target = payrollItemToReverse;
+    const reason = payrollItemReversalReason.trim();
+    if (!target || !reason || payrollActionRunId) return;
+
+    setIsReversingPayrollItem(true);
+    setPayrollActionRunId(target.run.id);
+    try {
+      await api.post(
+        `/payroll/${target.run.id}/items/${target.item.id}/reverse`,
+        { reason },
+      );
+      setPayrollItemToReverse(null);
+      setPayrollItemReversalReason("");
+      await loadData();
+      if (selectedRun?.id === target.run.id) {
+        const updated = await api.get(`/payroll/${target.run.id}`);
+        setSelectedRun(updated.data?.data || null);
+      }
+    } catch (err: unknown) {
+      alert(getApiErrorMessage(err, "Failed to reverse employee payroll"));
+    } finally {
+      setIsReversingPayrollItem(false);
+      setPayrollActionRunId(null);
+    }
+  };
+
+  const handleViewSalaryPaymentDetails = async (
+    run: PayrollRunRecord,
+    item: PayrollRunItem,
+  ) => {
+    const requestId = ++payrollPaymentHistoryRequestId.current;
+    setSelectedPaymentHistory(null);
+    setSalaryPaymentHistoryContext(null);
+    setPaymentHistoryError(null);
+    setPaymentHistoryLoading(true);
+    try {
+      const response = await api.get(
+        `/payroll/${encodeURIComponent(run.id)}/items/${encodeURIComponent(item.id)}/payments`,
+      );
+      const history: unknown = response.data?.data;
+      if (
+        typeof history !== "object" ||
+        history === null ||
+        !("payments" in history) ||
+        !Array.isArray(history.payments)
+      ) {
+        throw new Error("Salary payment details response was invalid.");
+      }
+      if (requestId === payrollPaymentHistoryRequestId.current) {
+        setSelectedPaymentHistory(history as PayrollPaymentHistory);
+        setSalaryPaymentHistoryContext({ run, item });
+      }
+    } catch (error: unknown) {
+      console.error(error);
+      if (requestId === payrollPaymentHistoryRequestId.current) {
+        setPaymentHistoryError(
+          "Salary payment details could not be loaded. Please try again.",
+        );
+      }
+    } finally {
+      if (requestId === payrollPaymentHistoryRequestId.current) {
+        setPaymentHistoryLoading(false);
+      }
+    }
+  };
+
+  const handleOpenSalaryPaymentRefund = async (
+    history: PayrollPaymentHistory,
+    payment: SalaryPaymentHistoryTransaction,
+  ) => {
+    const context = salaryPaymentHistoryContext;
+    const refundableCents =
+      Math.round(Number(payment.amount) * 100) -
+      Math.round(Number(payment.refunded_amount) * 100);
+    if (!context || !payment.salary_payment_id || refundableCents <= 0) {
+      alert("This salary payment is not available for a refund.");
+      return;
+    }
+
+    try {
+      const accountResponse = await api.get("/accounts");
+      const accounts: unknown = accountResponse.data?.data;
+      if (!Array.isArray(accounts)) {
+        throw new Error("Chart of Accounts response was invalid.");
+      }
+      const salaryPayableAccount = (accounts as SalaryPayableAccount[]).find(
+        (account) => account.code === "2200" && account.is_active !== false,
+      );
+      if (!salaryPayableAccount) {
+        throw new Error("Net Salary Payable account (2200) is unavailable.");
+      }
+      const activeCashBankAccounts = bankAccounts.filter(
+        (account) => account.is_active !== false,
+      );
+      if (activeCashBankAccounts.length === 0) {
+        throw new Error(
+          "No active Cash/Bank account is available for refunds.",
+        );
+      }
+
+      setSalaryPayableAccountId(salaryPayableAccount.id);
+      setSalaryRefundAccountId(activeCashBankAccounts[0].id);
+      setSalaryRefundAmount((refundableCents / 100).toFixed(2));
+      setSalaryRefundDate(getLocalDateInputValue());
+      setSalaryRefundReason("");
+      setSalaryRefundError(null);
+      salaryRefundRequest.current = null;
+      setSalaryPaymentRefund({
+        ...context,
+        history,
+        payment,
+      });
+    } catch (error: unknown) {
+      alert(
+        getApiErrorMessage(
+          error,
+          "Salary refund details could not be prepared.",
+        ),
+      );
+    }
+  };
+
+  const handleSubmitSalaryPaymentRefund = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!salaryPaymentRefund || isSubmittingSalaryRefund) return;
+
+    const amount = Number(salaryRefundAmount);
+    const amountCents = Math.round(amount * 100);
+    const refundableCents =
+      Math.round(Number(salaryPaymentRefund.payment.amount) * 100) -
+      Math.round(Number(salaryPaymentRefund.payment.refunded_amount) * 100);
+    const reason = salaryRefundReason.trim();
+    const descriptionPrefix = `Salary refund - ${salaryPaymentRefund.history.employee_name} - payroll ${salaryPaymentRefund.history.payroll_month}/${salaryPaymentRefund.history.payroll_year} - `;
+    if (
+      !salaryRefundAccountId ||
+      !salaryPayableAccountId ||
+      !salaryRefundDate ||
+      !Number.isFinite(amount) ||
+      amountCents <= 0 ||
+      amountCents > refundableCents ||
+      !reason
+    ) {
+      setSalaryRefundError(
+        "Select a Cash/Bank account, enter a valid refund amount and date, and provide a reason.",
+      );
+      return;
+    }
+
+    if (descriptionPrefix.length + reason.length > 500) {
+      setSalaryRefundError(
+        "Reason is too long to fit the Cash/Bank transaction description.",
+      );
+      return;
+    }
+
+    const description = `${descriptionPrefix}${reason}`;
+    const fingerprint = JSON.stringify({
+      accountId: salaryRefundAccountId,
+      contraAccountId: salaryPayableAccountId,
+      amount: Number((amountCents / 100).toFixed(2)),
+      date: salaryRefundDate,
+      description,
+      salaryPaymentId: salaryPaymentRefund.payment.salary_payment_id,
+    });
+    const request =
+      salaryRefundRequest.current?.fingerprint === fingerprint
+        ? salaryRefundRequest.current
+        : {
+            fingerprint,
+            idempotencyKey: globalThis.crypto.randomUUID(),
+          };
+    salaryRefundRequest.current = request;
+    setIsSubmittingSalaryRefund(true);
+    setSalaryRefundError(null);
+
+    try {
+      await api.post(
+        `/cash-bank/accounts/${encodeURIComponent(salaryRefundAccountId)}/transactions`,
+        {
+          type: "RECEIPT",
+          contra_account_id: salaryPayableAccountId,
+          amount: Number((amountCents / 100).toFixed(2)),
+          date: salaryRefundDate,
+          description,
+          idempotency_key: request.idempotencyKey,
+          salary_payment_id: salaryPaymentRefund.payment.salary_payment_id,
+        },
+      );
+      salaryRefundRequest.current = null;
+      setSalaryPaymentRefund(null);
+      alert("Salary payment refund recorded successfully.");
+      await loadData();
+      try {
+        const runResponse = await api.get(
+          `/payroll/${encodeURIComponent(salaryPaymentRefund.run.id)}`,
+        );
+        const refreshedRun = runResponse.data?.data as
+          PayrollRunRecord | undefined;
+        if (refreshedRun) {
+          setSelectedRun(refreshedRun);
+          const refreshedItem =
+            refreshedRun.items?.find(
+              (item) => item.id === salaryPaymentRefund.item.id,
+            ) ?? salaryPaymentRefund.item;
+          await handleViewSalaryPaymentDetails(refreshedRun, refreshedItem);
+        }
+      } catch (error: unknown) {
+        console.error(error);
+        setPaymentHistoryError(
+          "Refund was recorded, but updated payroll details could not be loaded.",
+        );
+      }
+    } catch (error: unknown) {
+      setSalaryRefundError(
+        getApiErrorMessage(
+          error,
+          "Salary payment refund could not be recorded.",
+        ),
+      );
+    } finally {
+      setIsSubmittingSalaryRefund(false);
     }
   };
 
@@ -1357,12 +2297,13 @@ export default function PayrollPage() {
   const handleCreateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isCreatingEmployee) return;
+    const employeeId = empEmployeeId.trim();
     const name = empName.trim();
     const department = empDept.trim();
     const designation = empDesignation.trim();
-    if (!name || !department || !designation) {
+    if (!employeeId || !name || !department || !designation) {
       alert(
-        "Name, department, and designation must not be blank or whitespace only.",
+        "Employee ID, name, department, and designation must not be blank or whitespace only.",
       );
       return;
     }
@@ -1375,6 +2316,7 @@ export default function PayrollPage() {
 
     try {
       await api.post("/employees", {
+        employee_id: employeeId,
         name,
         department,
         designation,
@@ -1387,6 +2329,7 @@ export default function PayrollPage() {
       });
       alert("Employee created successfully!");
       setShowEmpModal(false);
+      setEmpEmployeeId("");
       setEmpName("");
       setEmpDept("");
       setEmpDesignation("");
@@ -1412,6 +2355,7 @@ export default function PayrollPage() {
   const closeCreateEmployeeModal = () => {
     if (isCreatingEmployee) return;
     setShowEmpModal(false);
+    setEmpEmployeeId("");
     setEmpName("");
     setEmpDept("");
     setEmpDesignation("");
@@ -1425,6 +2369,7 @@ export default function PayrollPage() {
     clearSensitiveEmployeeDetails();
     setEditEmployeeSensitive(emptySensitiveEmployeeFields());
     setEditEmployeeForm({
+      employee_id: employee.employee_id ?? "",
       name: employee.name ?? "",
       department: employee.department ?? "",
       designation: employee.designation ?? "",
@@ -1445,6 +2390,41 @@ export default function PayrollPage() {
     clearSensitiveEmployeeDetails();
     setSelectedEmployee(null);
     setEditEmployeeSensitive(emptySensitiveEmployeeFields());
+  };
+
+  const loadEmployeeSalaryPaymentHistory = async (employeeId: string) => {
+    const requestId = ++employeePaymentHistoryRequestId.current;
+    setEmployeePaymentHistory(null);
+    setEmployeePaymentHistoryLoading(true);
+    setEmployeePaymentHistoryError(null);
+    try {
+      const response = await api.get(
+        `/payroll/employee/${encodeURIComponent(employeeId)}/payment-history`,
+      );
+      const history: unknown = response.data?.data;
+      if (
+        typeof history !== "object" ||
+        history === null ||
+        !("payrolls" in history) ||
+        !Array.isArray(history.payrolls)
+      ) {
+        throw new Error("Salary payment history response was invalid.");
+      }
+      if (requestId === employeePaymentHistoryRequestId.current) {
+        setEmployeePaymentHistory(history as EmployeeSalaryPaymentHistory);
+      }
+    } catch (error: unknown) {
+      console.error(error);
+      if (requestId === employeePaymentHistoryRequestId.current) {
+        setEmployeePaymentHistoryError(
+          "Salary payment history could not be loaded. Please try again.",
+        );
+      }
+    } finally {
+      if (requestId === employeePaymentHistoryRequestId.current) {
+        setEmployeePaymentHistoryLoading(false);
+      }
+    }
   };
 
   const loadEmployeeSalaryAdvances = async (employeeId: string) => {
@@ -1523,6 +2503,8 @@ export default function PayrollPage() {
     setEmployeeDetailsEmployeeId(employeeId);
     setEmployeeDetails(null);
     setEmployeeDetailsError(null);
+    setEmployeePaymentHistory(null);
+    setEmployeePaymentHistoryError(null);
     setEmployeeEmploymentHistory(null);
     setEmployeeEmploymentHistoryError(null);
     setLegacyInactivePeriods([]);
@@ -1535,6 +2517,7 @@ export default function PayrollPage() {
     setShowSalaryAdvanceForm(false);
     setSalaryAdvanceForm(emptySalaryAdvanceForm());
     void loadEmployeeSalaryAdvances(employeeId);
+    void loadEmployeeSalaryPaymentHistory(employeeId);
     void loadEmployeeEmploymentHistory(employeeId);
 
     try {
@@ -1722,9 +2705,13 @@ export default function PayrollPage() {
   const handleCloseEmployeeDetails = () => {
     salaryAdvanceHistoryRequestId.current += 1;
     employmentHistoryRequestId.current += 1;
+    employeePaymentHistoryRequestId.current += 1;
     clearSensitiveEmployeeDetails();
     setIsEmployeeDetailsModalOpen(false);
     setEmployeeDetailsEmployeeId(null);
+    setEmployeePaymentHistory(null);
+    setEmployeePaymentHistoryError(null);
+    setEmployeePaymentHistoryLoading(false);
     setEmployeeEmploymentHistory(null);
     setEmployeeEmploymentHistoryError(null);
     setEmployeeEmploymentHistoryLoading(false);
@@ -1882,10 +2869,16 @@ export default function PayrollPage() {
       );
       return;
     }
+    const employeeId = editEmployeeForm.employee_id.trim();
+    if (selectedEmployee.employee_id && !employeeId) {
+      alert("Employee ID must not be blank.");
+      return;
+    }
 
     setIsUpdatingEmployee(true);
     try {
       await api.put(`/employees/${selectedEmployee.id}`, {
+        ...(employeeId ? { employee_id: employeeId } : {}),
         name,
         department,
         designation,
@@ -1916,44 +2909,13 @@ export default function PayrollPage() {
     }
   };
 
-  const getCompanyName = (
-    company: Record<string, unknown> | null | undefined,
-  ) =>
-    String(
-      company?.legal_name ?? company?.name ?? company?.company_name ?? "",
-    ).trim();
-
-  const getCompanyAddress = (
-    company: Record<string, unknown> | null | undefined,
-  ) =>
-    [company?.address, company?.city, company?.state, company?.pincode]
-      .filter(
-        (value) =>
-          value !== null && value !== undefined && String(value).trim() !== "",
-      )
-      .map((value) => String(value))
-      .join(", ");
-
   const getPayslipPeriod = (
     run: PayslipsResponse["run"],
     item?: PayslipItem | null,
   ) => {
     const month = item?.month ?? run?.payroll_month ?? "-";
     const year = item?.year ?? run?.payroll_year ?? "-";
-    return `${month} / ${year}`;
-  };
-
-  const toAmount = (value: unknown) => {
-    const num = Number(value ?? 0);
-    return Number.isFinite(num) ? num : 0;
-  };
-
-  const formatPdfAmount = (value: unknown) => {
-    const num = toAmount(value);
-    return `Rs. ${num.toLocaleString("en-IN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`;
+    return formatPayrollPeriod(month, year);
   };
 
   const getPayslipKey = (item: PayslipItem, index: number) => {
@@ -1965,7 +2927,9 @@ export default function PayrollPage() {
   const handleViewPayslips = async (run: PayrollRunRecord) => {
     if (!run?.id || payslipsLoadingRunId) return;
 
-    const label = `Month ${run.payroll_month ?? "-"} / ${run.payroll_year ?? "-"}`;
+    setPayslipsPage(1);
+    setPayslipsSearch("");
+    const label = formatPayrollPeriod(run.payroll_month, run.payroll_year);
     setPayslipsRunLabel(label);
     setIsPayslipsModalOpen(true);
     setPayslipsData(null);
@@ -1981,7 +2945,7 @@ export default function PayrollPage() {
           "Payslip information is incomplete or unavailable for a safe display.",
         );
       }
-      setPayslipsData(data);
+      setPayslipsData(attachPayrollRunDayBreakdown(data));
     } catch (err: unknown) {
       console.error(err);
       const message = (err as EmployeeUpdateError).response?.data?.error
@@ -1998,37 +2962,11 @@ export default function PayrollPage() {
     }
   };
 
-  const openPrintWindow = (title: string, bodyHtml: string) => {
-    const html = `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>${escapeHtml(title)}</title>
-    <style>
-      @page { size: A4 portrait; margin: 12mm; }
-      .employee-payslip { break-inside: avoid; page-break-inside: avoid; }
-      .employee-payslip.page-break { break-after: page; page-break-after: always; }
-      body { font-family: Arial, sans-serif; color: #17223a; margin: 0; }
-      h1 { font-size: 20px; margin: 0 0 4px; }
-      h2 { font-size: 14px; margin: 0 0 8px; }
-      p { margin: 2px 0; font-size: 12px; color: #4b5563; }
-      .meta { margin: 10px 0 14px; font-size: 12px; color: #17223a; }
-      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; margin: 10px 0 14px; }
-      .box { border: 1px solid #d8dee8; border-radius: 8px; padding: 10px; break-inside: avoid; }
-      table { width: 100%; border-collapse: collapse; font-size: 11px; }
-      th, td { border: 1px solid #d8dee8; padding: 6px 8px; text-align: left; vertical-align: top; }
-      th { background: #f6f8fb; }
-      .num { text-align: right; }
-      .section { margin-top: 14px; break-inside: avoid; }
-      .total-row td { font-weight: 700; background: #f6f8fb; }
-      .page-break { page-break-after: always; break-after: page; }
-      .muted { color: #6b7280; font-size: 11px; margin-top: 10px; }
-      thead { display: table-header-group; }
-      tr { break-inside: avoid; page-break-inside: avoid; }
-    </style>
-  </head>
-  <body>${bodyHtml}</body>
-</html>`;
+  const openPrintWindow = async (
+    title: string,
+    bodyHtml: string,
+    period: string,
+  ) => {
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
       alert(
@@ -2036,79 +2974,48 @@ export default function PayrollPage() {
       );
       return;
     }
+
+    let branding: Awaited<ReturnType<typeof getCompanyPdfBranding>>;
+    try {
+      branding = await getCompanyPdfBranding();
+    } catch (error: unknown) {
+      printWindow.close();
+      alert(
+        error instanceof Error
+          ? error.message
+          : "Company PDF footer could not be loaded.",
+      );
+      return;
+    }
+    const body = bodyHtml.includes("<!--COMPANY_PDF_HEADER-->")
+      ? bodyHtml
+      : `<!--COMPANY_PDF_HEADER-->${bodyHtml}`;
+    const html = buildPayslipPrintDocumentHtml(title, body, period, branding);
     printWindow.document.open();
     printWindow.document.write(html);
     printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
+    try {
+      await printWindow.document.fonts.ready;
+      await Promise.all(
+        Array.from(printWindow.document.images, (image) => image.decode()),
+      );
+      printWindow.focus();
       printWindow.print();
-    }, 250);
+    } catch (error: unknown) {
+      console.error("Payslip print layout could not be prepared:", error);
+      printWindow.close();
+      alert("Payslip print layout could not be loaded. Please try again.");
+    }
   };
 
-  const buildIndividualPayslipHtml = (item: PayslipItem) => {
-    const run = payslipsData?.run ?? {};
-    const company = (payslipsData?.company ?? {}) as Record<string, unknown>;
-    const employee = item.employee ?? {};
-    const companyName = getCompanyName(company);
-    const companyAddress = getCompanyAddress(company);
-    const period = getPayslipPeriod(run, item);
-    const earnings = [
-      ["Basic", item.basic],
-      ["HRA", item.hra],
-      ["Allowances", item.allowances],
-      ["Incentives", item.incentives],
-      ["Gross Earnings", item.gross],
-    ];
-    const deductions = [
-      ["Other Deductions", item.employee_deductions],
-      ["PF", item.pf],
-      ["TDS", item.tds],
-      ["ESI", item.esi],
-      ["Advance Recovery", item.advance_recovery],
-      ["Total Deductions", item.total_deductions],
-    ];
-    return `
-      <h1>Payslip</h1>
-      <p><strong>${escapeHtml(companyName)}</strong></p>
-      ${companyAddress ? `<p>${escapeHtml(companyAddress)}</p>` : ""}
-      <div class="meta">
-        <div><strong>Payroll Period:</strong> ${escapeHtml(period)}</div>
-        <div><strong>Run Status:</strong> ${escapeHtml(run.status ?? "-")}</div>
-      </div>
-      <div class="grid">
-        <div class="box">
-          <h2>Employee Details</h2>
-          <p><strong>Employee Code:</strong> ${escapeHtml(employee.employee_code ?? "-")}</p>
-          <p><strong>Name:</strong> ${escapeHtml(employee.name ?? "-")}</p>
-          <p><strong>Department:</strong> ${escapeHtml(employee.department ?? "-")}</p>
-          <p><strong>Designation:</strong> ${escapeHtml(employee.designation ?? "-")}</p>
-        </div>
-        <div class="box">
-          <h2>Payment Summary</h2>
-          <p><strong>Payment Status:</strong> ${escapeHtml(item.status ?? "-")}</p>
-          <p><strong>Net Pay:</strong> ${escapeHtml(formatINR(item.net_pay ?? 0))}</p>
-        </div>
-      </div>
-      <div class="section">
-        <h2>Earnings</h2>
-        <table>
-          <thead><tr><th>Component</th><th class="num">Amount</th></tr></thead>
-          <tbody>${earnings.map(([label, value], i) => `<tr class="${i === earnings.length - 1 ? "total-row" : ""}"><td>${escapeHtml(label as string)}</td><td class="num">${escapeHtml(formatINR(value ?? 0))}</td></tr>`).join("")}</tbody>
-        </table>
-      </div>
-      <div class="section">
-        <h2>Deductions</h2>
-        <table>
-          <thead><tr><th>Component</th><th class="num">Amount</th></tr></thead>
-          <tbody>${deductions.map(([label, value], i) => `<tr class="${i === deductions.length - 1 ? "total-row" : ""}"><td>${escapeHtml(label as string)}</td><td class="num">${escapeHtml(formatINR(value ?? 0))}</td></tr>`).join("")}</tbody>
-        </table>
-      </div>
-      <div class="section">
-        <table>
-          <tbody><tr class="total-row"><td>Net Pay</td><td class="num">${escapeHtml(formatINR(item.net_pay ?? 0))}</td></tr></tbody>
-        </table>
-      </div>
-      <p class="muted">This payslip excludes sensitive employee identity and bank details.</p>`;
+  const buildIndividualPayslipHtml = (
+    item: PayslipItem,
+    includeCompanyFooter = true,
+  ) => {
+    const period = getPayslipPeriod(payslipsData?.run, item);
+    return `<!--COMPANY_PDF_HEADER-->${buildPayslipContentHtml(item, period)}${
+      includeCompanyFooter ? "<!--COMPANY_PDF_FOOTER-->" : ""
+    }`;
   };
 
   const handlePrintIndividualPayslip = (item: PayslipItem) => {
@@ -2117,7 +3024,8 @@ export default function PayrollPage() {
     const period = getPayslipPeriod(payslipsData.run, item);
     openPrintWindow(
       `Payslip - ${employee.employee_code || employee.name || "Employee"} - ${period}`,
-      buildIndividualPayslipHtml(item),
+      `<section class="employee-payslip">${buildIndividualPayslipHtml(item)}</section>`,
+      period,
     );
   };
 
@@ -2132,6 +3040,7 @@ export default function PayrollPage() {
       openPrintWindow(
         `Payslips - ${period}`,
         "<h1>Payslips</h1><p>No payslips are available for this payroll run.</p>",
+        period,
       );
       return;
     }
@@ -2144,11 +3053,14 @@ export default function PayrollPage() {
           index < payslips.length - 1
             ? "employee-payslip page-break"
             : "employee-payslip";
-        return `<section class="${pageBreakClass}">${buildIndividualPayslipHtml(item)}</section>`;
+        return `<section class="${pageBreakClass}">${buildIndividualPayslipHtml(
+          item,
+          index === payslips.length - 1,
+        )}</section>`;
       })
       .join("");
 
-    openPrintWindow(`Payslips - ${period}`, bodyHtml);
+    openPrintWindow(`Payslips - ${period}`, bodyHtml, period);
   };
 
   const loadPdfLibs = async () => {
@@ -2157,49 +3069,10 @@ export default function PayrollPage() {
       default?: JsPdfConstructor;
     };
     const JsPdfCtor = jsPdfModule.jsPDF ?? jsPdfModule.default;
-    const autoTableModule = (await import("jspdf-autotable")) as {
-      default?: AutoTableFn;
-      autoTable?: AutoTableFn;
-    };
-    const autoTableFn = autoTableModule.default ?? autoTableModule.autoTable;
-    if (!JsPdfCtor || !autoTableFn) {
+    if (!JsPdfCtor) {
       throw new Error("PDF libraries could not be loaded.");
     }
-    return { JsPdfCtor, autoTableFn };
-  };
-
-  const addPdfHeader = (
-    doc: PdfDocument,
-    companyName: string,
-    companyAddress: string,
-    title: string,
-    metaLines: string[],
-  ) => {
-    const pageWidth = doc.internal.pageSize.getWidth();
-    let y = 14;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(15);
-    doc.text(companyName || "Payslip", 14, y);
-    y += 6;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
-    if (companyAddress) {
-      const addr = doc.splitTextToSize(companyAddress, pageWidth - 28);
-      doc.text(addr, 14, y);
-      y += addr.length * 4.5;
-    }
-    y += 1;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.text(title, 14, y);
-    y += 6;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(9);
-    metaLines.forEach((line) => {
-      doc.text(line, 14, y);
-      y += 4.5;
-    });
-    return y + 2;
+    return JsPdfCtor;
   };
 
   const handleDownloadIndividualPayslipPdf = async (
@@ -2210,110 +3083,24 @@ export default function PayrollPage() {
     const key = `single-${getPayslipKey(item, index)}`;
     setPayslipPdfLoadingKey(key);
     try {
-      const { JsPdfCtor, autoTableFn } = await loadPdfLibs();
+      const JsPdfCtor = await loadPdfLibs();
       const doc = new JsPdfCtor({
         orientation: "portrait",
         unit: "mm",
         format: "a4",
       });
       const run = payslipsData.run ?? {};
-      const company = (payslipsData.company ?? {}) as Record<string, unknown>;
       const employee = item.employee ?? {};
-      const companyName = getCompanyName(company);
-      const companyAddress = getCompanyAddress(company);
       const period = getPayslipPeriod(run, item);
-      let y = addPdfHeader(
-        doc,
-        companyName,
-        companyAddress,
-        "Employee Payslip",
-        [
-          `Payroll Period: ${period}`,
-          `Run Status: ${run.status ?? "-"}`,
-          `Generated: ${new Date().toLocaleString()}`,
-        ],
+      const branding = await getCompanyPdfBranding();
+      const bodyHtml = `<section class="employee-payslip">${buildIndividualPayslipHtml(item)}</section>`;
+      const canvas = await renderPayslipHtmlToCanvas(
+        `Payslip - ${employee.employee_code || employee.name || "Employee"} - ${period}`,
+        bodyHtml,
+        period,
+        branding,
       );
-
-      autoTableFn(doc, {
-        startY: y,
-        head: [["Employee Details", "Value"]],
-        body: [
-          ["Employee Code", String(employee.employee_code ?? "-")],
-          ["Name", String(employee.name ?? "-")],
-          ["Department", String(employee.department ?? "-")],
-          ["Designation", String(employee.designation ?? "-")],
-          ["Payment Status", String(item.status ?? "-")],
-        ],
-        theme: "grid",
-        styles: { fontSize: 9, cellPadding: 2.5, overflow: "linebreak" },
-        headStyles: { fillColor: [246, 248, 251], textColor: [23, 34, 58] },
-        columnStyles: { 0: { cellWidth: 50 }, 1: { cellWidth: "auto" } },
-        margin: { left: 14, right: 14 },
-        pageBreak: "avoid",
-      });
-      y = (doc.lastAutoTable?.finalY ?? y) + 6;
-
-      autoTableFn(doc, {
-        startY: y,
-        head: [["Earnings", "Amount"]],
-        body: [
-          ["Basic", formatPdfAmount(item.basic)],
-          ["HRA", formatPdfAmount(item.hra)],
-          ["Allowances", formatPdfAmount(item.allowances)],
-          ["Incentives", formatPdfAmount(item.incentives)],
-          ["Gross Earnings", formatPdfAmount(item.gross)],
-        ],
-        theme: "grid",
-        styles: { fontSize: 9, cellPadding: 2.5 },
-        headStyles: { fillColor: [246, 248, 251], textColor: [23, 34, 58] },
-        columnStyles: { 1: { halign: "right", cellWidth: 45 } },
-        margin: { left: 14, right: 14 },
-        pageBreak: "avoid",
-      });
-      y = (doc.lastAutoTable?.finalY ?? y) + 6;
-
-      autoTableFn(doc, {
-        startY: y,
-        head: [["Deductions", "Amount"]],
-        body: [
-          ["Other Deductions", formatPdfAmount(item.employee_deductions)],
-          ["PF", formatPdfAmount(item.pf)],
-          ["ESI", formatPdfAmount(item.esi)],
-          ["TDS", formatPdfAmount(item.tds)],
-          ["Advance Recovery", formatPdfAmount(item.advance_recovery)],
-          ["Total Deductions", formatPdfAmount(item.total_deductions)],
-        ],
-        theme: "grid",
-        styles: { fontSize: 9, cellPadding: 2.5 },
-        headStyles: { fillColor: [246, 248, 251], textColor: [23, 34, 58] },
-        columnStyles: { 1: { halign: "right", cellWidth: 45 } },
-        margin: { left: 14, right: 14 },
-        pageBreak: "avoid",
-      });
-      y = (doc.lastAutoTable?.finalY ?? y) + 6;
-
-      autoTableFn(doc, {
-        startY: y,
-        head: [["Summary", "Amount"]],
-        body: [["Net Pay", formatPdfAmount(item.net_pay)]],
-        theme: "grid",
-        styles: { fontSize: 10, cellPadding: 3, fontStyle: "bold" },
-        headStyles: { fillColor: [23, 62, 72], textColor: [255, 255, 255] },
-        columnStyles: { 1: { halign: "right", cellWidth: 45 } },
-        margin: { left: 14, right: 14 },
-        pageBreak: "avoid",
-      });
-      y = (doc.lastAutoTable?.finalY ?? y) + 6;
-
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(8);
-      doc.setTextColor(100);
-      doc.text(
-        "Sensitive employee identity and bank details are not displayed.",
-        14,
-        y,
-      );
-
+      doc.addImage(canvas.toDataURL("image/png"), "PNG", 10, 10, 190, 276);
       const code = String(
         employee.employee_code || employee.name || "employee",
       ).replace(/[^a-zA-Z0-9_-]+/g, "-");
@@ -2332,112 +3119,31 @@ export default function PayrollPage() {
     if (!payslipsData || !Array.isArray(payslipsData.payslips)) return;
     setPayslipPdfLoadingKey("all");
     try {
-      const { JsPdfCtor, autoTableFn } = await loadPdfLibs();
+      const JsPdfCtor = await loadPdfLibs();
       const run = payslipsData.run ?? {};
-      const company = (payslipsData.company ?? {}) as Record<string, unknown>;
-      const companyName = getCompanyName(company);
-      const companyAddress = getCompanyAddress(company);
-      const period = getPayslipPeriod(run);
       const payslips = payslipsData.payslips;
       const doc = new JsPdfCtor({
-        orientation: "landscape",
+        orientation: "portrait",
         unit: "mm",
         format: "a4",
       });
-
-      const y = addPdfHeader(
-        doc,
-        companyName,
-        companyAddress,
-        "Payroll Payslips (All Employees)",
-        [
-          `Payroll Period: ${period}`,
-          `Run Status: ${run.status ?? "-"}`,
-          `Employees: ${payslips.length}`,
-          `Generated: ${new Date().toLocaleString()}`,
-        ],
-      );
-
-      if (payslips.length === 0) {
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(10);
-        doc.text("No payslips are available for this payroll run.", 14, y + 4);
-      } else {
-        autoTableFn(doc, {
-          startY: y,
-          head: [
-            [
-              "Employee Code",
-              "Name",
-              "Department",
-              "Designation",
-              "Basic",
-              "HRA",
-              "Allowances",
-              "Incentives",
-              "Gross",
-              "Other Deductions",
-              "PF",
-              "ESI",
-              "TDS",
-              "Advance Recovery",
-              "Total Deductions",
-              "Net Pay",
-              "Status",
-            ],
-          ],
-          body: payslips.map((item) => {
-            const employee = item.employee ?? {};
-            return [
-              String(employee.employee_code ?? "-"),
-              String(employee.name ?? "-"),
-              String(employee.department ?? "-"),
-              String(employee.designation ?? "-"),
-              formatPdfAmount(item.basic),
-              formatPdfAmount(item.hra),
-              formatPdfAmount(item.allowances),
-              formatPdfAmount(item.incentives),
-              formatPdfAmount(item.gross),
-              formatPdfAmount(item.employee_deductions),
-              formatPdfAmount(item.pf),
-              formatPdfAmount(item.esi),
-              formatPdfAmount(item.tds),
-              formatPdfAmount(item.advance_recovery),
-              formatPdfAmount(item.total_deductions),
-              formatPdfAmount(item.net_pay),
-              String(item.status ?? "-"),
-            ];
-          }),
-          theme: "grid",
-          styles: {
-            fontSize: 7.5,
-            cellPadding: 2,
-            overflow: "linebreak",
-            valign: "middle",
-          },
-          headStyles: {
-            fillColor: [246, 248, 251],
-            textColor: [23, 34, 58],
-            fontStyle: "bold",
-          },
-          columnStyles: {
-            4: { halign: "right" },
-            5: { halign: "right" },
-            6: { halign: "right" },
-            7: { halign: "right" },
-            8: { halign: "right" },
-            9: { halign: "right" },
-            10: { halign: "right" },
-            11: { halign: "right" },
-            12: { halign: "right" },
-            13: { halign: "right" },
-          },
-          margin: { left: 10, right: 10, top: 12, bottom: 12 },
-          rowPageBreak: "avoid",
-          showHead: "everyPage",
-        });
+      const branding = await getCompanyPdfBranding();
+      for (let index = 0; index < payslips.length; index += 1) {
+        const item = payslips[index];
+        if (index > 0) doc.addPage("a4", "portrait");
+        const period = getPayslipPeriod(run, item);
+        const bodyHtml = `<section class="employee-payslip">${buildIndividualPayslipHtml(
+          item,
+          index === payslips.length - 1,
+        )}</section>`;
+        const canvas = await renderPayslipHtmlToCanvas(
+          `Payslip - ${item.employee?.employee_code || item.employee?.name || "Employee"} - ${period}`,
+          bodyHtml,
+          period,
+          branding,
+        );
+        doc.addImage(canvas.toDataURL("image/png"), "PNG", 10, 10, 190, 276);
       }
-
       doc.save(
         `payslips-all-${String(run.payroll_month ?? "m")}-${String(run.payroll_year ?? "y")}.pdf`,
       );
@@ -2466,8 +3172,37 @@ export default function PayrollPage() {
     salaryAdvanceForm.recovery_start_month,
     salaryAdvanceForm.number_of_instalments,
   );
+  const payrollSheetEmployees = paginateEmployeeRecords(
+    selectedRun?.items ?? [],
+    payrollSheetPage,
+    payrollSheetPageSize,
+    payrollSheetSearch,
+    (item) => [
+      item.employee?.name,
+      item.employee?.employee_code,
+      item.employee?.employee_id,
+      item.employee?.department,
+      item.employee?.designation,
+    ],
+  );
+  const payslipEmployees = paginateEmployeeRecords(
+    payslipsData?.payslips ?? [],
+    payslipsPage,
+    payslipsPageSize,
+    payslipsSearch,
+    (item) => [
+      item.employee?.name,
+      item.employee?.employee_code,
+      item.employee?.employee_id,
+      item.employee?.department,
+      item.employee?.designation,
+    ],
+  );
 
-  if (dataLoadError || (loading && payrollRuns.length === 0 && employees.length === 0)) {
+  if (
+    dataLoadError ||
+    (loading && payrollRuns.length === 0 && employees.length === 0)
+  ) {
     return (
       <div className="flex min-h-screen bg-[#f6f8fb]">
         <Sidebar />
@@ -2645,6 +3380,9 @@ export default function PayrollPage() {
                       </span>
                     </div>
                     <div className="mt-1 text-[11px] text-[#758195]">
+                      Employee ID: {employee.employee_id ?? "Not provided"}
+                    </div>
+                    <div className="mt-1 text-[11px] text-[#758195]">
                       {employee.payable_days} of {employee.calendar_days} days
                       payable
                     </div>
@@ -2663,11 +3401,9 @@ export default function PayrollPage() {
                       </span>
                     </div>
                     <div className="mt-2 border-t border-[#e8edf3] pt-2 text-[10px] text-[#758195]">
-                      <p>
-                        Unpaid Salary Deduction: Shown after Calculate Payroll
-                      </p>
+                      <p>LOP Deduction: Shown after Calculate Payroll</p>
                       <p className="mt-1">
-                        Final Payable Salary: Shown after Calculate Payroll
+                        Final Net Payable Salary: Shown after Calculate Payroll
                       </p>
                     </div>
                   </div>
@@ -2686,7 +3422,8 @@ export default function PayrollPage() {
                 <ul className="mt-1 list-disc pl-5">
                   {blockedEmployees.map((employee) => (
                     <li key={employee.id}>
-                      {employee.employee_code} — {employee.name}:{" "}
+                      {employee.employee_code} — {employee.name} (Employee ID:{" "}
+                      {employee.employee_id ?? "Not provided"}):{" "}
                       {employee.reason}
                     </li>
                   ))}
@@ -2751,21 +3488,21 @@ export default function PayrollPage() {
                             ? "—"
                             : formatINR(run.total_net_pay)}
                         </td>
-                        <td className="py-3.5 px-4 text-center">
+                        <td className="py-3.5 px-4 text-center align-middle whitespace-nowrap">
                           <span
-                            className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(run.status)}`}
+                            className={`inline-flex min-w-[100px] items-center justify-center whitespace-nowrap rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(run.status)}`}
                           >
                             {payrollStatusLabel(run.status)}
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 text-center">
+                        <td className="py-3.5 px-4 text-center align-middle whitespace-nowrap">
                           {(() => {
                             const paymentStatus = payrollRunPaymentStatus(
                               run.status,
                             );
                             return (
                               <span
-                                className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(paymentStatus)}`}
+                                className={`inline-flex min-w-[100px] items-center justify-center whitespace-nowrap rounded-full px-2.5 py-1 text-[10px] font-bold ${payrollStatusClasses(paymentStatus)}`}
                               >
                                 {payrollStatusLabel(paymentStatus)}
                               </span>
@@ -2775,7 +3512,11 @@ export default function PayrollPage() {
                         <td className="py-3.5 px-4 text-center">
                           <div className="flex items-center justify-center gap-1.5">
                             <button
-                              onClick={() => setSelectedRun(run)}
+                              onClick={() => {
+                                setPayrollSheetPage(1);
+                                setPayrollSheetSearch("");
+                                setSelectedRun(run);
+                              }}
                               className="px-2.5 py-1 bg-[#f6f8fb] hover:bg-[#edf6f4] border border-[#e8edf3] rounded-md text-[#17223a] font-semibold text-[10px] flex items-center gap-1 transition-colors"
                             >
                               <Eye className="h-3 w-3" /> View Items
@@ -2866,6 +3607,9 @@ export default function PayrollPage() {
                   </div>
                   <div className="font-bold text-sm text-[#17223a] mt-1">
                     {emp.name}
+                  </div>
+                  <div className="text-xs text-[#758195]">
+                    Employee ID: {emp.employee_id ?? "Not provided"}
                   </div>
                   <div className="text-xs text-[#758195]">
                     {emp.designation} • {emp.department}
@@ -3014,6 +3758,30 @@ export default function PayrollPage() {
                 </div>
               </div>
 
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <label className="flex min-w-0 flex-1 items-center gap-2 text-xs font-semibold text-[#758195]">
+                  Search employees
+                  <input
+                    type="search"
+                    aria-label="Search Payroll Sheet employees"
+                    value={payrollSheetSearch}
+                    onChange={(event) => {
+                      setPayrollSheetSearch(event.target.value);
+                      setPayrollSheetPage(1);
+                    }}
+                    placeholder="Name, employee ID, department..."
+                    className="w-full max-w-sm rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs font-medium text-[#17223a] outline-hidden focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]"
+                  />
+                </label>
+                <EmployeeRowsPerPageSelect
+                  label="Payroll Sheet"
+                  pageSize={payrollSheetPageSize}
+                  onPageSizeChange={(pageSize) => {
+                    setPayrollSheetPageSize(pageSize);
+                    setPayrollSheetPage(1);
+                  }}
+                />
+              </div>
               <div className="border border-[#e8edf3] rounded-xl overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full min-w-[1900px] text-left text-xs">
@@ -3028,15 +3796,14 @@ export default function PayrollPage() {
                         <th className="p-3 text-right">Allowances</th>
                         <th className="p-3 text-right">Incentives</th>
                         <th className="p-3 text-right">Gross Earnings</th>
-                        <th className="p-3 text-right">
-                          Unpaid Salary Deduction
-                        </th>
+                        <th className="p-3 text-right">LOP Deduction</th>
                         <th className="p-3 text-right">Deductions</th>
                         <th className="p-3 text-right">
                           Advances / Recoveries
                         </th>
+                        <th className="p-3 text-right">Total Deductions</th>
                         <th className="p-3 text-right font-bold text-[#173e48]">
-                          Final Payable Salary
+                          Final Net Payable Salary
                         </th>
                         <th className="p-3 text-right">Paid Amount</th>
                         <th className="p-3 text-right">Remaining Amount</th>
@@ -3048,7 +3815,7 @@ export default function PayrollPage() {
                       {(selectedRun.items || []).length === 0 ? (
                         <tr>
                           <td
-                            colSpan={17}
+                            colSpan={18}
                             className="p-8 text-center text-[#758195]"
                           >
                             This draft has no calculated employee details yet.
@@ -3056,31 +3823,41 @@ export default function PayrollPage() {
                             continue.
                           </td>
                         </tr>
+                      ) : payrollSheetEmployees.total === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={18}
+                            className="p-8 text-center text-[#758195]"
+                          >
+                            No employees match your search.
+                          </td>
+                        </tr>
                       ) : (
-                        (selectedRun.items || []).map((itm) => {
+                        payrollSheetEmployees.pageRecords.map((itm) => {
                           const alreadyPaid = Number(
                             itm.already_paid_amount ?? 0,
                           );
-                          const remaining =
-                            selectedRun.status === "REVERSED"
-                              ? 0
-                              : Number(
-                                  itm.remaining_payable ??
-                                    Math.max(
-                                      0,
-                                      Number(itm.net_pay) - alreadyPaid,
-                                    ),
-                                );
-                          const paymentStatus =
-                            selectedRun.status === "REVERSED"
-                              ? "REVERSED"
-                              : itm.payment_status === "PAID" ||
-                                  (remaining === 0 &&
-                                    Number(itm.net_pay) > 0)
-                                ? "PAID"
-                                : alreadyPaid > 0
-                                  ? "PARTIALLY_PAID"
-                                  : "PENDING";
+                          const itemReversed =
+                            selectedRun.status === "REVERSED" ||
+                            Boolean(itm.reversed_at) ||
+                            itm.payment_status === "REVERSED";
+                          const remaining = itemReversed
+                            ? 0
+                            : Number(
+                                itm.remaining_payable ??
+                                  Math.max(
+                                    0,
+                                    Number(itm.net_pay) - alreadyPaid,
+                                  ),
+                              );
+                          const paymentStatus = itemReversed
+                            ? "REVERSED"
+                            : itm.payment_status === "PAID" ||
+                                (remaining === 0 && Number(itm.net_pay) > 0)
+                              ? "PAID"
+                              : alreadyPaid > 0
+                                ? "PARTIALLY_PAID"
+                                : "PENDING";
 
                           return (
                             <tr
@@ -3091,6 +3868,10 @@ export default function PayrollPage() {
                                 {itm.employee?.name}
                                 <div className="text-[10px] text-[#758195] font-mono">
                                   {itm.employee?.employee_code}
+                                </div>
+                                <div className="text-[10px] text-[#758195]">
+                                  Employee ID:{" "}
+                                  {itm.employee?.employee_id ?? "Not provided"}
                                 </div>
                               </td>
                               <td className="p-3 text-right">
@@ -3123,13 +3904,13 @@ export default function PayrollPage() {
                                   : formatINR(itm.unpaid_salary_deduction)}
                               </td>
                               <td className="p-3 text-right text-[#d75a67]">
-                                {formatINR(
-                                  Number(itm.total_deductions ?? 0) -
-                                    Number(itm.advance_recovery ?? 0),
-                                )}
+                                {formatINR(itm.deductions ?? 0)}
                               </td>
                               <td className="p-3 text-right text-[#d75a67]">
                                 {formatINR(itm.advance_recovery)}
+                              </td>
+                              <td className="p-3 text-right font-medium text-[#d75a67]">
+                                {formatINR(itm.total_deductions ?? 0)}
                               </td>
                               <td className="p-3 text-right font-bold text-[#173e48]">
                                 {formatINR(itm.net_pay)}
@@ -3148,24 +3929,58 @@ export default function PayrollPage() {
                                 </span>
                               </td>
                               <td className="p-3 text-center">
-                                {remaining > 0 &&
-                                ["POSTED", "PARTIALLY_PAID"].includes(
-                                  selectedRun.status,
-                                ) ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  {remaining > 0 &&
+                                  ["POSTED", "PARTIALLY_PAID"].includes(
+                                    selectedRun.status,
+                                  ) ? (
+                                    <button
+                                      onClick={() => {
+                                        setPayingItem(itm);
+                                        setDisburseAmount(String(remaining));
+                                        setDisburseAccountId(
+                                          bankAccounts[0]?.id ?? "",
+                                        );
+                                      }}
+                                      disabled={isRecordingSalaryPayment}
+                                      className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded text-[10px] font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                                    >
+                                      Disburse
+                                    </button>
+                                  ) : null}
                                   <button
-                                    onClick={() => {
-                                      setPayingItem(itm);
-                                      setDisburseAmount(String(remaining));
-                                      setDisburseAccountId(
-                                        bankAccounts[0]?.id ?? "",
-                                      );
-                                    }}
-                                    disabled={isRecordingSalaryPayment}
-                                    className="px-2.5 py-1 bg-[#173e48] hover:bg-[#214e58] text-white rounded text-[10px] font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                                    type="button"
+                                    onClick={() =>
+                                      void handleViewSalaryPaymentDetails(
+                                        selectedRun,
+                                        itm,
+                                      )
+                                    }
+                                    className="px-2.5 py-1 border border-[#173e48]/30 text-[#173e48] hover:bg-[#edf6f4] rounded text-[10px] font-bold transition-colors"
                                   >
-                                    Disburse
+                                    Payments
                                   </button>
-                                ) : null}
+                                  {canReverseEmployeePayroll &&
+                                  !itemReversed &&
+                                  ["POSTED", "PARTIALLY_PAID", "PAID"].includes(
+                                    selectedRun.status,
+                                  ) ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setPayrollItemReversalReason("");
+                                        setPayrollItemToReverse({
+                                          run: selectedRun,
+                                          item: itm,
+                                        });
+                                      }}
+                                      disabled={payrollActionRunId !== null}
+                                      className="px-2.5 py-1 bg-[#fff0f1] hover:bg-[#ffe3e6] border border-[#d75a67]/30 text-[#b84855] rounded text-[10px] font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                                    >
+                                      Reverse
+                                    </button>
+                                  ) : null}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -3175,7 +3990,405 @@ export default function PayrollPage() {
                   </table>
                 </div>
               </div>
+              <EmployeeListPagination
+                label="Payroll Sheet"
+                page={payrollSheetEmployees.currentPage}
+                total={payrollSheetEmployees.total}
+                totalPages={payrollSheetEmployees.totalPages}
+                start={payrollSheetEmployees.start}
+                end={payrollSheetEmployees.end}
+                onPageChange={setPayrollSheetPage}
+              />
             </div>
+          </div>
+        )}
+
+        {(paymentHistoryLoading ||
+          paymentHistoryError ||
+          selectedPaymentHistory) && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#0a2025]/50 p-4 backdrop-blur-xs">
+            <section
+              aria-label="Payroll salary payment details"
+              className="max-h-[85vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-xl border border-[#e8edf3] bg-white p-5 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-[#e8edf3] pb-3">
+                <h3 className="text-sm font-bold text-[#17223a]">
+                  Salary Payment Details
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    payrollPaymentHistoryRequestId.current += 1;
+                    setSelectedPaymentHistory(null);
+                    setPaymentHistoryLoading(false);
+                    setPaymentHistoryError(null);
+                  }}
+                  className="text-[#758195] hover:text-[#17223a]"
+                  aria-label="Close salary payment details"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+              {paymentHistoryLoading && (
+                <p
+                  className="py-6 text-center text-sm text-[#758195]"
+                  role="status"
+                >
+                  Loading salary payment details...
+                </p>
+              )}
+              {paymentHistoryError && (
+                <p
+                  className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] p-3 text-sm text-[#a63b48]"
+                  role="alert"
+                >
+                  {paymentHistoryError}
+                </p>
+              )}
+              {selectedPaymentHistory && (
+                <>
+                  <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+                    <div>
+                      <p className="font-semibold text-[#758195]">Employee</p>
+                      <p className="mt-1 font-medium text-[#17223a]">
+                        {selectedPaymentHistory.employee_name || "-"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#758195]">
+                        Payroll Month
+                      </p>
+                      <p className="mt-1 font-medium text-[#17223a]">
+                        {selectedPaymentHistory.payroll_month ?? "-"} /{" "}
+                        {selectedPaymentHistory.payroll_year ?? "-"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#758195]">
+                        Net Payable Salary
+                      </p>
+                      <p className="mt-1 font-medium text-[#17223a]">
+                        {formatINR(selectedPaymentHistory.net_payable_salary)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#758195]">
+                        Total Paid Amount
+                      </p>
+                      <p className="mt-1 font-medium text-[#16815f]">
+                        {formatINR(selectedPaymentHistory.total_paid_amount)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#758195]">
+                        Remaining Amount
+                      </p>
+                      <p className="mt-1 font-medium text-[#d75a67]">
+                        {formatINR(selectedPaymentHistory.remaining_amount)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#758195]">
+                        Payment Status
+                      </p>
+                      <p className="mt-1 font-medium text-[#17223a]">
+                        {payrollStatusLabel(
+                          selectedPaymentHistory.payment_status,
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  {selectedPaymentHistory.payments.length === 0 ? (
+                    <p className="rounded-lg bg-[#f6f8fb] p-4 text-center text-xs text-[#758195]">
+                      No salary payment transactions are recorded for this
+                      payroll item.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto rounded-lg border border-[#e8edf3]">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#f6f8fb] text-[#758195]">
+                          <tr>
+                            <th className="p-3">Actual Payment Date</th>
+                            <th className="p-3">Payroll Month / Year</th>
+                            <th className="p-3 text-right">Payment Amount</th>
+                            <th className="p-3">Method / Reference</th>
+                            <th className="p-3">Status</th>
+                            <th className="p-3">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#e8edf3]">
+                          {selectedPaymentHistory.payments.map(
+                            (payment, index) => (
+                              <tr key={`${payment.payment_date}-${index}`}>
+                                <td className="p-3">
+                                  {formatSalaryPaymentDate(
+                                    payment.payment_date,
+                                  )}
+                                </td>
+                                <td className="p-3">
+                                  {selectedPaymentHistory.payroll_month ?? "-"}{" "}
+                                  / {selectedPaymentHistory.payroll_year ?? "-"}
+                                </td>
+                                <td className="p-3 text-right">
+                                  {formatINR(payment.amount)}
+                                  {Number(payment.refunded_amount) > 0 && (
+                                    <div className="text-[10px] text-[#d75a67]">
+                                      Refunded{" "}
+                                      {formatINR(payment.refunded_amount)}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-3">
+                                  {payment.payment_mode || "-"}
+                                  {payment.account_name
+                                    ? ` · ${payment.account_name}`
+                                    : ""}
+                                  {payment.payment_reference
+                                    ? ` · ${payment.payment_reference}`
+                                    : ""}
+                                </td>
+                                <td className="p-3">
+                                  {payrollStatusLabel(payment.status)}
+                                </td>
+                                <td className="p-3">
+                                  {canReverseEmployeePayroll &&
+                                  ["PAID", "PARTIALLY_REFUNDED"].includes(
+                                    payment.status,
+                                  ) &&
+                                  Number(payment.amount) >
+                                    Number(payment.refunded_amount) ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleOpenSalaryPaymentRefund(
+                                          selectedPaymentHistory,
+                                          payment,
+                                        )
+                                      }
+                                      className="rounded-md border border-[#d75a67]/30 bg-[#fff0f1] px-2.5 py-1.5 text-[10px] font-bold text-[#b84855] transition-colors hover:bg-[#ffe3e6]"
+                                    >
+                                      Refund
+                                    </button>
+                                  ) : (
+                                    <span className="text-[#9aa4b2]">-</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ),
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+          </div>
+        )}
+
+        {salaryPaymentRefund && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#0a2025]/60 p-4 backdrop-blur-xs">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="salary-refund-title"
+              className="w-full max-w-xl space-y-4 rounded-xl border border-[#e8edf3] bg-white p-5 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-[#e8edf3] pb-3">
+                <div>
+                  <h3
+                    id="salary-refund-title"
+                    className="text-base font-bold text-[#17223a]"
+                  >
+                    Reverse Salary Payment
+                  </h3>
+                  <p className="mt-1 text-xs text-[#758195]">
+                    This refunds only the selected employee payment through
+                    Cash/Bank. It does not reverse the monthly payroll.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close salary refund"
+                  disabled={isSubmittingSalaryRefund}
+                  onClick={() => {
+                    setSalaryPaymentRefund(null);
+                    setSalaryRefundError(null);
+                    salaryRefundRequest.current = null;
+                  }}
+                  className="rounded-md p-1 text-[#758195] hover:text-[#17223a] disabled:opacity-50"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 rounded-lg bg-[#f6f8fb] p-3 text-xs sm:grid-cols-3">
+                <div>
+                  <p className="font-semibold text-[#758195]">Employee</p>
+                  <p className="mt-1 font-medium text-[#17223a]">
+                    {salaryPaymentRefund.history.employee_name}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#758195]">Payroll Period</p>
+                  <p className="mt-1 font-medium text-[#17223a]">
+                    {salaryPaymentRefund.history.payroll_month}/
+                    {salaryPaymentRefund.history.payroll_year}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#758195]">Payment Method</p>
+                  <p className="mt-1 font-medium text-[#17223a]">
+                    {salaryPaymentRefund.payment.payment_mode}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#758195]">
+                    Original Amount
+                  </p>
+                  <p className="mt-1 font-medium text-[#17223a]">
+                    {formatINR(salaryPaymentRefund.payment.amount)}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#758195]">
+                    Already Refunded
+                  </p>
+                  <p className="mt-1 font-medium text-[#b84855]">
+                    {formatINR(salaryPaymentRefund.payment.refunded_amount)}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#758195]">
+                    Remaining Refundable
+                  </p>
+                  <p className="mt-1 font-medium text-[#16815f]">
+                    {formatINR(
+                      Number(salaryPaymentRefund.payment.amount) -
+                        Number(salaryPaymentRefund.payment.refunded_amount),
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <form
+                className="space-y-3"
+                onSubmit={handleSubmitSalaryPaymentRefund}
+              >
+                <label className="block text-xs font-semibold text-[#17223a]">
+                  Refund to Cash/Bank account
+                  <select
+                    required
+                    aria-label="Salary refund Cash/Bank account"
+                    value={salaryRefundAccountId}
+                    onChange={(event) =>
+                      setSalaryRefundAccountId(event.target.value)
+                    }
+                    disabled={isSubmittingSalaryRefund}
+                    className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-medium text-[#17223a]"
+                  >
+                    {bankAccounts
+                      .filter((account) => account.is_active !== false)
+                      .map((account) => (
+                        <option key={account.id} value={account.id}>
+                          {account.account_name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block text-xs font-semibold text-[#17223a]">
+                    Refund amount
+                    <input
+                      type="number"
+                      aria-label="Salary refund amount"
+                      min="0.01"
+                      max={(
+                        Number(salaryPaymentRefund.payment.amount) -
+                        Number(salaryPaymentRefund.payment.refunded_amount)
+                      ).toFixed(2)}
+                      step="0.01"
+                      required
+                      value={salaryRefundAmount}
+                      onChange={(event) =>
+                        setSalaryRefundAmount(event.target.value)
+                      }
+                      disabled={isSubmittingSalaryRefund}
+                      className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-medium text-[#17223a]"
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-[#17223a]">
+                    Refund date
+                    <input
+                      type="date"
+                      aria-label="Salary refund date"
+                      required
+                      value={salaryRefundDate}
+                      onChange={(event) =>
+                        setSalaryRefundDate(event.target.value)
+                      }
+                      disabled={isSubmittingSalaryRefund}
+                      className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-medium text-[#17223a]"
+                    />
+                  </label>
+                </div>
+                <label className="block text-xs font-semibold text-[#17223a]">
+                  Reason
+                  <textarea
+                    required
+                    aria-label="Salary refund reason"
+                    maxLength={Math.max(
+                      0,
+                      500 -
+                        `Salary refund - ${salaryPaymentRefund.history.employee_name} - payroll ${salaryPaymentRefund.history.payroll_month}/${salaryPaymentRefund.history.payroll_year} - `
+                          .length,
+                    )}
+                    value={salaryRefundReason}
+                    onChange={(event) =>
+                      setSalaryRefundReason(event.target.value)
+                    }
+                    disabled={isSubmittingSalaryRefund}
+                    rows={2}
+                    className="mt-1 w-full rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-medium text-[#17223a]"
+                  />
+                </label>
+                <p className="rounded-lg border border-[#d49422]/30 bg-[#fff4df] p-3 text-[11px] text-[#8b621c]">
+                  The refund creates a Cash/Bank receipt journal: debit the
+                  selected Cash/Bank account and credit Salary Payable (2200).
+                </p>
+                {salaryRefundError && (
+                  <p
+                    role="alert"
+                    className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] p-3 text-xs text-[#a63b48]"
+                  >
+                    {salaryRefundError}
+                  </p>
+                )}
+                <div className="flex justify-end gap-2 border-t border-[#e8edf3] pt-3">
+                  <button
+                    type="button"
+                    disabled={isSubmittingSalaryRefund}
+                    onClick={() => {
+                      setSalaryPaymentRefund(null);
+                      setSalaryRefundError(null);
+                      salaryRefundRequest.current = null;
+                    }}
+                    className="rounded-lg border border-[#e8edf3] px-4 py-2 text-xs font-semibold text-[#526176] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmittingSalaryRefund}
+                    className="rounded-lg bg-[#173e48] px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {isSubmittingSalaryRefund
+                      ? "Recording Refund..."
+                      : "Confirm Refund"}
+                  </button>
+                </div>
+              </form>
+            </section>
           </div>
         )}
 
@@ -3188,13 +4401,12 @@ export default function PayrollPage() {
                   <h3 className="text-base font-bold text-[#17223a] flex items-center gap-2">
                     <FileText className="h-4 w-4 text-[#173e48]" />
                     Payslips:{" "}
-                    {payslipsData?.run?.payroll_month ??
-                      payslipsRunLabel.split(" / ")[0] ??
-                      "-"}{" "}
-                    /{" "}
-                    {payslipsData?.run?.payroll_year ??
-                      payslipsRunLabel.split(" / ")[1] ??
-                      "-"}
+                    {payslipsData
+                      ? formatPayrollPeriod(
+                          payslipsData.run?.payroll_month,
+                          payslipsData.run?.payroll_year,
+                        )
+                      : payslipsRunLabel}
                   </h3>
                   <p className="text-xs text-[#758195]">
                     Run Status: {payslipsData?.run?.status ?? "?"}
@@ -3303,8 +4515,10 @@ export default function PayrollPage() {
                             Payroll Period
                           </p>
                           <p className="mt-1 font-medium text-[#17223a]">
-                            {payslipsData.run?.payroll_month ?? "-"} /{" "}
-                            {payslipsData.run?.payroll_year ?? "-"}
+                            {formatPayrollPeriod(
+                              payslipsData.run?.payroll_month,
+                              payslipsData.run?.payroll_year,
+                            )}
                           </p>
                         </div>
                         <div>
@@ -3330,7 +4544,10 @@ export default function PayrollPage() {
                                 {selectedPayslipItem.employee?.name ?? "-"} (
                                 {selectedPayslipItem.employee?.employee_code ??
                                   "-"}
-                                ) ?{" "}
+                                ) · Employee ID:{" "}
+                                {selectedPayslipItem.employee?.employee_id ??
+                                  "Not provided"}{" "}
+                                ·{" "}
                                 {getPayslipPeriod(
                                   payslipsData.run,
                                   selectedPayslipItem,
@@ -3355,6 +4572,11 @@ export default function PayrollPage() {
                                 {selectedPayslipItem.employee?.employee_code ??
                                   "-"}
                                 )
+                              </p>
+                              <p className="text-[#758195]">
+                                Employee ID:{" "}
+                                {selectedPayslipItem.employee?.employee_id ??
+                                  "Not provided"}
                               </p>
                               <p className="text-[#758195]">
                                 {selectedPayslipItem.employee?.department ??
@@ -3393,19 +4615,14 @@ export default function PayrollPage() {
                                 Deductions
                               </p>
                               <p className="mt-1 text-[#17223a]">
-                                Other Deductions:{" "}
+                                Common Deductions:{" "}
+                                {formatINR(selectedPayslipItem.deductions ?? 0)}
+                              </p>
+                              <p className="text-[#17223a]">
+                                LOP Deduction:{" "}
                                 {formatINR(
-                                  selectedPayslipItem.employee_deductions ?? 0,
+                                  selectedPayslipItem.lop_deduction ?? 0,
                                 )}
-                              </p>
-                              <p className="text-[#17223a]">
-                                PF: {formatINR(selectedPayslipItem.pf ?? 0)}
-                              </p>
-                              <p className="text-[#17223a]">
-                                ESI: {formatINR(selectedPayslipItem.esi ?? 0)}
-                              </p>
-                              <p className="text-[#17223a]">
-                                TDS: {formatINR(selectedPayslipItem.tds ?? 0)}
                               </p>
                               <p className="text-[#17223a]">
                                 Advance Recovery:{" "}
@@ -3414,7 +4631,7 @@ export default function PayrollPage() {
                                 )}
                               </p>
                               <p className="font-semibold text-[#17223a]">
-                                Total:{" "}
+                                Total Deductions:{" "}
                                 {formatINR(
                                   selectedPayslipItem.total_deductions ?? 0,
                                 )}
@@ -3422,14 +4639,10 @@ export default function PayrollPage() {
                             </div>
                             <div className="rounded-lg border border-[#e8edf3] bg-white p-3">
                               <p className="font-semibold text-[#758195]">
-                                Net Pay & Status
+                                Final Net Payable Salary
                               </p>
                               <p className="mt-1 text-base font-bold text-[#173e48]">
                                 {formatINR(selectedPayslipItem.net_pay ?? 0)}
-                              </p>
-                              <p className="text-[#17223a]">
-                                Payment Status:{" "}
-                                {selectedPayslipItem.status ?? "-"}
                               </p>
                             </div>
                           </div>
@@ -3440,6 +4653,30 @@ export default function PayrollPage() {
                         </div>
                       )}
 
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                        <label className="flex min-w-0 flex-1 items-center gap-2 text-xs font-semibold text-[#758195]">
+                          Search employees
+                          <input
+                            type="search"
+                            aria-label="Search Payslips employees"
+                            value={payslipsSearch}
+                            onChange={(event) => {
+                              setPayslipsSearch(event.target.value);
+                              setPayslipsPage(1);
+                            }}
+                            placeholder="Name, employee ID, department..."
+                            className="w-full max-w-sm rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs font-medium text-[#17223a] outline-hidden focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]"
+                          />
+                        </label>
+                        <EmployeeRowsPerPageSelect
+                          label="Payslips"
+                          pageSize={payslipsPageSize}
+                          onPageSizeChange={(pageSize) => {
+                            setPayslipsPageSize(pageSize);
+                            setPayslipsPage(1);
+                          }}
+                        />
+                      </div>
                       <div className="border border-[#e8edf3] rounded-xl overflow-hidden">
                         <div className="overflow-x-auto">
                           <table className="w-full text-left text-xs">
@@ -3454,12 +4691,10 @@ export default function PayrollPage() {
                                 <th className="p-3 text-right">Allowances</th>
                                 <th className="p-3 text-right">Incentives</th>
                                 <th className="p-3 text-right">Gross</th>
+                                <th className="p-3 text-right">Deductions</th>
                                 <th className="p-3 text-right">
-                                  Other Deductions
+                                  LOP Deduction
                                 </th>
-                                <th className="p-3 text-right">PF</th>
-                                <th className="p-3 text-right">ESI</th>
-                                <th className="p-3 text-right">TDS</th>
                                 <th className="p-3 text-right">
                                   Advance Recovery
                                 </th>
@@ -3467,7 +4702,7 @@ export default function PayrollPage() {
                                   Total Deductions
                                 </th>
                                 <th className="p-3 text-right font-bold text-[#173e48]">
-                                  Net Pay
+                                  Final Net Payable Salary
                                 </th>
                                 <th className="p-3 text-center">
                                   Payment Status
@@ -3476,120 +4711,149 @@ export default function PayrollPage() {
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#e8edf3]">
-                              {(payslipsData.payslips ?? []).map(
-                                (item, index) => {
-                                  const employee = item.employee ?? {};
-                                  const key = getPayslipKey(item, index);
-                                  const pdfBusy =
-                                    payslipPdfLoadingKey === `single-${key}`;
-                                  return (
-                                    <tr
-                                      key={`${employee.employee_code ?? employee.name ?? "payslip"}-${index}`}
-                                      className="hover:bg-[#edf6f4]/40 transition-colors"
-                                    >
-                                      <td className="p-3 font-medium text-[#17223a]">
-                                        <div>{employee.name ?? "?"}</div>
-                                        <div className="text-[10px] text-[#758195] font-mono">
-                                          {employee.employee_code ?? "?"}
-                                        </div>
-                                      </td>
-                                      <td className="p-3 text-[#758195]">
-                                        <div>{employee.department ?? "?"}</div>
-                                        <div className="text-[10px]">
-                                          {employee.designation ?? "?"}
-                                        </div>
-                                      </td>
-                                      <td className="p-3 text-right text-[#17223a]">
-                                        {formatINR(item.basic ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#17223a]">
-                                        {formatINR(item.hra ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#17223a]">
-                                        {formatINR(item.allowances ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#17223a]">
-                                        {formatINR(item.incentives ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right font-medium text-[#17223a]">
-                                        {formatINR(item.gross ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(
-                                          item.employee_deductions ?? 0,
-                                        )}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(item.pf ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(item.esi ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(item.tds ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(item.advance_recovery ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right text-[#d75a67]">
-                                        {formatINR(item.total_deductions ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-right font-bold text-[#173e48]">
-                                        {formatINR(item.net_pay ?? 0)}
-                                      </td>
-                                      <td className="p-3 text-center">
-                                        <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#f6f8fb] border border-[#e8edf3] text-[#17223a]">
-                                          {item.status ?? "?"}
-                                        </span>
-                                      </td>
-                                      <td className="p-3">
-                                        <div className="flex flex-wrap items-center justify-center gap-1.5">
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setSelectedPayslipItem(item)
-                                            }
-                                            className="px-2 py-1 rounded-md border border-[#e8edf3] bg-white text-[#17223a] font-semibold hover:bg-[#f6f8fb]"
-                                          >
-                                            View
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              void handleDownloadIndividualPayslipPdf(
-                                                item,
-                                                index,
-                                              );
-                                            }}
-                                            disabled={
-                                              payslipPdfLoadingKey !== null
-                                            }
-                                            className="px-2 py-1 rounded-md border border-[#173e48] text-[#173e48] font-semibold hover:bg-[#edf6f4] disabled:cursor-not-allowed disabled:opacity-60"
-                                          >
-                                            {pdfBusy ? "PDF..." : "PDF"}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handlePrintIndividualPayslip(item)
-                                            }
-                                            disabled={
-                                              payslipPdfLoadingKey === "all"
-                                            }
-                                            className="px-2 py-1 rounded-md bg-[#173e48] text-white font-semibold hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-60"
-                                          >
-                                            Print
-                                          </button>
-                                        </div>
-                                      </td>
-                                    </tr>
-                                  );
-                                },
+                              {payslipEmployees.total === 0 ? (
+                                <tr>
+                                  <td
+                                    colSpan={14}
+                                    className="p-8 text-center text-[#758195]"
+                                  >
+                                    No employees match your search.
+                                  </td>
+                                </tr>
+                              ) : (
+                                payslipEmployees.pageRecords.map(
+                                  (item, pageIndex) => {
+                                    const index =
+                                      payslipEmployees.pageRecordIndices[
+                                        pageIndex
+                                      ];
+                                    const employee = item.employee ?? {};
+                                    const key = getPayslipKey(item, index);
+                                    const pdfBusy =
+                                      payslipPdfLoadingKey === `single-${key}`;
+                                    return (
+                                      <tr
+                                        key={`${employee.employee_code ?? employee.name ?? "payslip"}-${index}`}
+                                        className="hover:bg-[#edf6f4]/40 transition-colors"
+                                      >
+                                        <td className="p-3 font-medium text-[#17223a]">
+                                          <div>{employee.name ?? "?"}</div>
+                                          <div className="text-[10px] text-[#758195] font-mono">
+                                            {employee.employee_code ?? "?"}
+                                          </div>
+                                          <div className="text-[10px] text-[#758195]">
+                                            Employee ID:{" "}
+                                            {employee.employee_id ??
+                                              "Not provided"}
+                                          </div>
+                                        </td>
+                                        <td className="p-3 text-[#758195]">
+                                          <div>
+                                            {employee.department ?? "?"}
+                                          </div>
+                                          <div className="text-[10px]">
+                                            {employee.designation ?? "?"}
+                                          </div>
+                                        </td>
+                                        <td className="p-3 text-right text-[#17223a]">
+                                          {formatINR(item.basic ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#17223a]">
+                                          {formatINR(item.hra ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#17223a]">
+                                          {formatINR(item.allowances ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#17223a]">
+                                          {formatINR(item.incentives ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right font-medium text-[#17223a]">
+                                          {formatINR(item.gross ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#d75a67]">
+                                          {formatINR(item.deductions ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#d75a67]">
+                                          {formatINR(item.lop_deduction ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-right text-[#d75a67]">
+                                          {formatINR(
+                                            item.advance_recovery ?? 0,
+                                          )}
+                                        </td>
+                                        <td className="p-3 text-right text-[#d75a67]">
+                                          {formatINR(
+                                            item.total_deductions ?? 0,
+                                          )}
+                                        </td>
+                                        <td className="p-3 text-right font-bold text-[#173e48]">
+                                          {formatINR(item.net_pay ?? 0)}
+                                        </td>
+                                        <td className="p-3 text-center">
+                                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#f6f8fb] border border-[#e8edf3] text-[#17223a]">
+                                            {item.status ?? "?"}
+                                          </span>
+                                        </td>
+                                        <td className="p-3">
+                                          <div className="flex flex-wrap items-center justify-center gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setSelectedPayslipItem(item)
+                                              }
+                                              className="px-2 py-1 rounded-md border border-[#e8edf3] bg-white text-[#17223a] font-semibold hover:bg-[#f6f8fb]"
+                                            >
+                                              View
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                void handleDownloadIndividualPayslipPdf(
+                                                  item,
+                                                  index,
+                                                );
+                                              }}
+                                              disabled={
+                                                payslipPdfLoadingKey !== null
+                                              }
+                                              className="px-2 py-1 rounded-md border border-[#173e48] text-[#173e48] font-semibold hover:bg-[#edf6f4] disabled:cursor-not-allowed disabled:opacity-60"
+                                            >
+                                              {pdfBusy ? "PDF..." : "PDF"}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handlePrintIndividualPayslip(
+                                                  item,
+                                                )
+                                              }
+                                              disabled={
+                                                payslipPdfLoadingKey === "all"
+                                              }
+                                              className="px-2 py-1 rounded-md bg-[#173e48] text-white font-semibold hover:bg-[#214e58] disabled:cursor-not-allowed disabled:opacity-60"
+                                            >
+                                              Print
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  },
+                                )
                               )}
                             </tbody>
                           </table>
                         </div>
                       </div>
+                      <EmployeeListPagination
+                        label="Payslips"
+                        page={payslipEmployees.currentPage}
+                        total={payslipEmployees.total}
+                        totalPages={payslipEmployees.totalPages}
+                        start={payslipEmployees.start}
+                        end={payslipEmployees.end}
+                        onPageChange={setPayslipsPage}
+                      />
                       <p className="text-[11px] text-[#758195]">
                         Sensitive employee identity and bank details are not
                         displayed.
@@ -3656,6 +4920,70 @@ export default function PayrollPage() {
                   className="rounded-lg bg-[#b84855] px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {isReversingPayroll ? "Reversing..." : "Confirm Reversal"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {payrollItemToReverse && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#0a2025]/50 p-4 backdrop-blur-xs">
+            <div className="w-full max-w-md space-y-4 rounded-xl border border-[#e8edf3] bg-white p-6 shadow-2xl">
+              <div>
+                <h3 className="text-sm font-bold text-[#17223a]">
+                  Reverse employee payroll
+                </h3>
+                <p className="mt-1 text-xs text-[#758195]">
+                  {payrollItemToReverse.item.employee?.name ?? "Employee"} —{" "}
+                  {payrollItemToReverse.run.payroll_month}/
+                  {payrollItemToReverse.run.payroll_year}
+                </p>
+                <p className="mt-2 text-xs text-[#758195]">
+                  Only this employee&apos;s payroll component will be reversed.
+                  If paid, this employee&apos;s salary payments must be fully
+                  refunded through Cash / Bank first. Salary advance recovery
+                  items are currently ineligible.
+                </p>
+              </div>
+              <label className="block text-xs font-bold text-[#17223a]">
+                Reversal reason *
+                <textarea
+                  required
+                  value={payrollItemReversalReason}
+                  onChange={(event) =>
+                    setPayrollItemReversalReason(event.target.value)
+                  }
+                  rows={3}
+                  maxLength={500}
+                  className="mt-1 w-full resize-y rounded-lg border border-[#e8edf3] px-3 py-2 font-normal"
+                  placeholder="Explain why this employee payroll is being reversed"
+                />
+              </label>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isReversingPayrollItem}
+                  onClick={() => {
+                    setPayrollItemToReverse(null);
+                    setPayrollItemReversalReason("");
+                  }}
+                  className="rounded-lg bg-[#f6f8fb] px-3 py-2 text-xs font-semibold text-[#758195] disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isReversingPayrollItem ||
+                    !payrollItemReversalReason.trim() ||
+                    payrollActionRunId !== null
+                  }
+                  onClick={() => void handleReversePayrollItem()}
+                  className="rounded-lg bg-[#b84855] px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isReversingPayrollItem
+                    ? "Reversing..."
+                    : "Confirm Employee Reversal"}
                 </button>
               </div>
             </div>
@@ -3810,6 +5138,14 @@ export default function PayrollPage() {
                     </dd>
                   </div>
                   <div>
+                    <dt className="font-semibold text-[#758195]">
+                      Employee ID
+                    </dt>
+                    <dd className="mt-1 font-medium text-[#17223a]">
+                      {employeeDetails.employee_id || "-"}
+                    </dd>
+                  </div>
+                  <div>
                     <dt className="font-semibold text-[#758195]">Name</dt>
                     <dd className="mt-1 font-medium text-[#17223a]">
                       {employeeDetails.name}
@@ -3886,6 +5222,115 @@ export default function PayrollPage() {
                     </dd>
                   </div>
                 </dl>
+              )}
+
+              {employeeDetails && !employeeDetailsLoadingId && (
+                <section
+                  aria-label="Salary payment history"
+                  className="space-y-3 border-t border-[#e8edf3] pt-4"
+                >
+                  <div className="flex flex-wrap items-end justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-[#17223a]">
+                        Salary Payment History
+                      </h4>
+                      <p className="mt-1 text-xs text-[#758195]">
+                        Actual payment transactions across payroll months.
+                      </p>
+                    </div>
+                    {employeePaymentHistory && (
+                      <p className="text-xs font-semibold text-[#16815f]">
+                        Total Salary Paid:{" "}
+                        {formatINR(employeePaymentHistory.total_paid_amount)}
+                      </p>
+                    )}
+                  </div>
+                  {employeePaymentHistoryLoading && (
+                    <p className="text-xs text-[#758195]" role="status">
+                      Loading salary payment history...
+                    </p>
+                  )}
+                  {employeePaymentHistoryError && (
+                    <p
+                      className="rounded-lg border border-[#d75a67]/25 bg-[#feecef] p-3 text-xs text-[#a63b48]"
+                      role="alert"
+                    >
+                      {employeePaymentHistoryError}
+                    </p>
+                  )}
+                  {employeePaymentHistory &&
+                    (employeePaymentHistory.payrolls.length === 0 ? (
+                      <p className="rounded-lg bg-[#f6f8fb] p-4 text-center text-xs text-[#758195]">
+                        No payroll payment history is available.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border border-[#e8edf3]">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-[#f6f8fb] text-[#758195]">
+                            <tr>
+                              <th className="p-3">Actual Payment Date</th>
+                              <th className="p-3">Payroll Month / Year</th>
+                              <th className="p-3 text-right">Payment Amount</th>
+                              <th className="p-3">Payment Method</th>
+                              <th className="p-3">Payment Reference</th>
+                              <th className="p-3">Payment Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#e8edf3]">
+                            {employeePaymentHistory.payrolls.flatMap(
+                              (payroll, payrollIndex) =>
+                                (payroll.payments.length > 0
+                                  ? payroll.payments
+                                  : [null]
+                                ).map((payment, paymentIndex) => (
+                                  <tr
+                                    key={`${payroll.payroll_year}-${payroll.payroll_month}-${payrollIndex}-${paymentIndex}`}
+                                  >
+                                    <td className="p-3">
+                                      {formatSalaryPaymentDate(
+                                        payment?.payment_date,
+                                      )}
+                                    </td>
+                                    <td className="p-3">
+                                      {payroll.payroll_month ?? "-"} /{" "}
+                                      {payroll.payroll_year ?? "-"}
+                                    </td>
+                                    <td className="p-3 text-right">
+                                      {payment
+                                        ? formatINR(payment.amount)
+                                        : "-"}
+                                      {payment &&
+                                        Number(payment.refunded_amount) > 0 && (
+                                          <div className="text-[10px] text-[#d75a67]">
+                                            Refunded{" "}
+                                            {formatINR(payment.refunded_amount)}
+                                          </div>
+                                        )}
+                                    </td>
+                                    <td className="p-3">
+                                      {payment?.payment_mode || "-"}
+                                      {payment?.account_name
+                                        ? ` · ${payment.account_name}`
+                                        : ""}
+                                    </td>
+                                    <td className="p-3">
+                                      {payment?.payment_reference || "-"}
+                                    </td>
+                                    <td className="p-3">
+                                      {payment
+                                        ? payrollStatusLabel(payment.status)
+                                        : payrollStatusLabel(
+                                            payroll.payment_status,
+                                          )}
+                                    </td>
+                                  </tr>
+                                )),
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    ))}
+                </section>
               )}
 
               {employeeDetails && !employeeDetailsLoadingId && (
@@ -4915,8 +6360,11 @@ export default function PayrollPage() {
                       : "Terminate Employee"}
                 </h3>
                 <p className="mt-1 text-xs text-[#758195]">
-                  {employeeStatusAction.employee.name} — existing payroll
-                  history will be preserved.
+                  {employeeStatusAction.employee.name} (
+                  {employeeStatusAction.employee.employee_code ?? "?"}) ·
+                  Employee ID:{" "}
+                  {employeeStatusAction.employee.employee_id ?? "Not provided"}{" "}
+                  — existing payroll history will be preserved.
                 </p>
               </div>
               <label className="block text-xs font-semibold text-[#17223a]">
@@ -5017,6 +6465,24 @@ export default function PayrollPage() {
                 onSubmit={handleUpdateEmployee}
                 className="space-y-3 text-xs"
               >
+                <div>
+                  <label className="block font-bold text-[#17223a] mb-1">
+                    Employee ID{selectedEmployee.employee_id ? " *" : ""}
+                  </label>
+                  <input
+                    type="text"
+                    required={Boolean(selectedEmployee.employee_id)}
+                    maxLength={100}
+                    value={editEmployeeForm.employee_id}
+                    onChange={(e) =>
+                      setEditEmployeeForm({
+                        ...editEmployeeForm,
+                        employee_id: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                  />
+                </div>
                 <div>
                   <label className="block font-bold text-[#17223a] mb-1">
                     Full Name *
@@ -5249,6 +6715,19 @@ export default function PayrollPage() {
                 onSubmit={handleCreateEmployee}
                 className="space-y-3 text-xs"
               >
+                <div>
+                  <label className="block font-bold text-[#17223a] mb-1">
+                    Employee ID *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    value={empEmployeeId}
+                    onChange={(e) => setEmpEmployeeId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48] outline-hidden text-[#17223a]"
+                  />
+                </div>
                 <div>
                   <label className="block font-bold text-[#17223a] mb-1">
                     Full Name *

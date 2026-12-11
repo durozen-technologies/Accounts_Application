@@ -25,6 +25,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { useRouter } from 'next/navigation';
 
 import api from '../../lib/api';
 
@@ -265,6 +266,7 @@ export default function NotificationDropdown({
   onClose,
   onUpdated,
 }: NotificationDropdownProps) {
+  const router = useRouter();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -437,6 +439,37 @@ export default function NotificationDropdown({
     }
   }
 
+  async function openNotification(notification: Notification) {
+    if (
+      !['invoices', 'vendor-bills'].includes(notification.module ?? '') ||
+      !notification.related_record_id
+    ) {
+      return;
+    }
+
+    if (!notification.read_at) {
+      await markAsRead(notification.id);
+    }
+    const recordId = encodeURIComponent(notification.related_record_id);
+    if (
+      notification.module === 'vendor-bills' &&
+      window.location.pathname.replace(/\/$/, '') === '/vendor-bills'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('durozen:open-vendor-bill', {
+          detail: notification.related_record_id,
+        }),
+      );
+    } else {
+      router.push(
+        notification.module === 'invoices'
+          ? `/invoices?invoiceId=${recordId}`
+          : `/vendor-bills?billId=${recordId}`,
+      );
+    }
+    onClose();
+  }
+
   async function markAllAsRead() {
     try {
       setMarkingAll(true);
@@ -580,22 +613,53 @@ export default function NotificationDropdown({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="mb-1">
-                        <span
-                          className="inline-flex max-w-full rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ring-black/5"
-                          style={{
-                            backgroundColor: style.backgroundColor,
-                            color: style.textColor,
-                          }}
+                      {['invoices', 'vendor-bills'].includes(
+                        notification.module ?? '',
+                      ) &&
+                      notification.related_record_id ? (
+                        <button
+                          type="button"
+                          onClick={() => void openNotification(notification)}
+                          className="block w-full cursor-pointer text-left"
+                          aria-label={`Open ${notification.module === 'invoices' ? 'invoice' : 'vendor bill'}: ${notification.message}`}
                         >
-                          {notification.title ||
-                            getNotificationTitle(notification.type)}
-                        </span>
-                      </p>
+                          <span className="mb-1 block">
+                            <span
+                              className="inline-flex max-w-full rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ring-black/5"
+                              style={{
+                                backgroundColor: style.backgroundColor,
+                                color: style.textColor,
+                              }}
+                            >
+                              {notification.title ||
+                                getNotificationTitle(notification.type)}
+                            </span>
+                          </span>
 
-                      <p className="break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
-                        {notification.message}
-                      </p>
+                          <span className="block whitespace-pre-line break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
+                            {notification.message}
+                          </span>
+                        </button>
+                      ) : (
+                        <>
+                          <p className="mb-1">
+                            <span
+                              className="inline-flex max-w-full rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ring-black/5"
+                              style={{
+                                backgroundColor: style.backgroundColor,
+                                color: style.textColor,
+                              }}
+                            >
+                              {notification.title ||
+                                getNotificationTitle(notification.type)}
+                            </span>
+                          </p>
+
+                          <p className="break-words text-xs font-medium leading-5 text-[#29364d] [overflow-wrap:anywhere]">
+                            {notification.message}
+                          </p>
+                        </>
+                      )}
 
                       {getNotificationModule(notification.module) && (
                         <p className="mt-1 text-[10px] text-[#758195]">

@@ -1,16 +1,27 @@
-import { Entity, Column, ManyToOne, JoinColumn } from 'typeorm';
+import { Entity, Column, ManyToOne, JoinColumn, Unique } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { SalaryPaymentStatus } from '../../../shared/enums/salary-payment-status.enum';
 import { PayrollRun } from './payroll-run.entity';
 import { Employee } from '../../employees/entities/employee.entity';
+import { JournalEntry } from '../../accounting/entities/journal-entry.entity';
 
 @Entity('payroll_items')
+@Unique('UQ_payroll_items_run_employee', ['payroll_run_id', 'employee_id'])
 export class PayrollItem extends BaseEntity {
   @Column({ type: 'uuid' })
   payroll_run_id: string;
 
   @Column({ type: 'uuid' })
   employee_id: string;
+
+  @Column({ type: 'uuid', nullable: true })
+  posting_journal_entry_id: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  reversal_journal_entry_id: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  reversed_at: Date | null;
 
   @Column('numeric', { precision: 18, scale: 2, default: 0 })
   basic: number;
@@ -73,4 +84,12 @@ export class PayrollItem extends BaseEntity {
   @ManyToOne(() => Employee)
   @JoinColumn({ name: 'employee_id' })
   employee: Employee;
+
+  @ManyToOne(() => JournalEntry, { nullable: true })
+  @JoinColumn({ name: 'posting_journal_entry_id' })
+  posting_journal_entry: JournalEntry | null;
+
+  @ManyToOne(() => JournalEntry, { nullable: true })
+  @JoinColumn({ name: 'reversal_journal_entry_id' })
+  reversal_journal_entry: JournalEntry | null;
 }

@@ -13,6 +13,7 @@ import {
   Not,
   DataSource,
   In,
+  EntityManager,
 } from 'typeorm';
 
 import { Vendor } from './entities/vendor.entity';
@@ -33,6 +34,11 @@ import { CreateVendorDto } from './dto/create-vendor.dto';
 import { UpdateVendorDto } from './dto/update-vendor.dto';
 
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
+import { PartiesService } from '../parties/parties.service';
+import { Party } from '../parties/entities/party.entity';
+import { BusinessRole } from '../../shared/enums/business-role.enum';
+import { Customer } from '../customers/entities/customer.entity';
+import { validateGSTINFormat } from '../customers/constants/indian-states.constant';
 
 export interface LedgerEntry {
   id: string;
@@ -65,6 +71,8 @@ export class VendorsService {
     private readonly auditService: AuditService,
 
     private readonly notificationsService: NotificationsService,
+
+    private readonly partiesService: PartiesService,
   ) {}
 
   // ==========================================
@@ -83,6 +91,20 @@ export class VendorsService {
       opening_balance: vendor.opening_balance,
       bank_verification_status:
         vendor.bank_verification_status,
+    };
+  }
+
+  private createCustomerAuditSnapshot(customer: Customer) {
+    return {
+      id: customer.id,
+      customer_code: customer.customer_code,
+      name: customer.name,
+      mobile: customer.mobile,
+      email: customer.email,
+      gstin: customer.gstin,
+      city: customer.city,
+      opening_balance: customer.opening_balance,
+      status: customer.status,
     };
   }
 
@@ -166,7 +188,7 @@ export class VendorsService {
   ): Promise<void> {
     if (!gstin) return;
 
-    const normalizedGstin = gstin.trim().toUpperCase();
+    const normalizedGstin = gstin.toUpperCase();
 
     const existing = await this.vendorRepository.findOne({
       where: {
@@ -177,7 +199,7 @@ export class VendorsService {
 
     if (existing) {
       throw new ConflictException(
-        'Vendor with this GSTIN already exists',
+        'This GSTIN is already registered.',
       );
     }
   }
@@ -190,35 +212,36 @@ export class VendorsService {
     createVendorDto: CreateVendorDto,
     userId: string,
   ) {
+    const businessRoles =
+      createVendorDto.business_roles ?? [BusinessRole.VENDOR];
+    if (!businessRoles.includes(BusinessRole.VENDOR)) {
+      throw new BadRequestException(
+        'The Vendor role is required in Vendor Master.',
+      );
+    }
+
     const mobile = createVendorDto.mobile?.trim();
-    const gstin = createVendorDto.gstin?.trim().toUpperCase();
+    const gstin = createVendorDto.gstin?.toUpperCase();
+
+    if (gstin) {
+      const validation = validateGSTINFormat(gstin);
+      if (!validation.valid) {
+        throw new BadRequestException(validation.error);
+      }
+    }
 
     await this.checkDuplicateMobile(mobile);
     await this.checkDuplicateGstin(gstin);
 
-    const savedVendor = await this.dataSource.transaction(
+    const creation = await this.dataSource.transaction(
       async (manager) => {
-        /*
-         * PostgreSQL transaction-level advisory lock.
-         * This prevents two simultaneous requests from
-         * generating the same VEN number.
-         */
-        await manager.query(
-          `SELECT pg_advisory_xact_lock(hashtext($1))`,
-          ['accounts_software_vendor_code_sequence'],
-        );
-
         const vendorRepo = manager.getRepository(Vendor);
-
-        const vendorCode = await this.generateVendorCode(
-          vendorRepo,
-        );
 
         const vendor = vendorRepo.create({
           ...createVendorDto,
           mobile,
           gstin: gstin || undefined,
-          vendor_code: vendorCode,
+          vendor_code: '',
           city: createVendorDto.city?.trim() || '',
           bank_ifsc: createVendorDto.bank_ifsc
             ?.trim()
@@ -234,10 +257,71 @@ export class VendorsService {
           bank_verification_notes: null,
         });
 
-        return vendorRepo.save(vendor);
+        const party = await this.partiesService.upsertFromVendor(
+          manager,
+          vendor,
+          true,
+          createVendorDto.business_name,
+        );
+        vendor.party_id = party.id;
+        vendor.name = party.business_name || party.name;
+        vendor.contact_person = party.contact_person;
+        vendor.mobile = party.mobile;
+        vendor.email = party.email;
+        vendor.gstin = party.gstin;
+        vendor.address = party.address;
+        vendor.city = party.city;
+        vendor.state = party.state;
+        vendor.state_code = party.state_code;
+        vendor.pincode = party.pincode;
+
+        const existingRole = await vendorRepo.findOne({
+          where: { party_id: party.id },
+        });
+        if (existingRole) {
+          throw new ConflictException(
+            `This party already has vendor ID ${existingRole.vendor_code}.`,
+          );
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(hashtext($1))',
+          ['accounts_software_vendor_code_sequence'],
+        );
+        vendor.vendor_code = await this.generateVendorCode(vendorRepo);
+
+        const savedVendor = await vendorRepo.save(vendor);
+        const createdCustomer = businessRoles.includes(BusinessRole.CUSTOMER)
+          ? await this.partiesService.getOrCreateForCustomerRole(
+              manager,
+              party,
+            )
+          : null;
+
+        return { savedVendor, createdCustomer };
       },
     );
 
+    const { savedVendor, createdCustomer } = creation;
+    await this.recordVendorCreation(savedVendor, userId);
+    if (createdCustomer) {
+      await this.recordLinkedCustomerCreation(createdCustomer, userId);
+    }
+
+    return savedVendor;
+  }
+
+  async createLinkedPartyRole(
+    manager: EntityManager,
+    party: Party,
+  ): Promise<Vendor | null> {
+    return this.partiesService.getOrCreateForVendorRole(manager, party);
+  }
+
+  async recordVendorCreation(
+    savedVendor: Vendor,
+    userId: string,
+  ): Promise<void> {
     const auditLog = await this.auditService.log({
       user_id: userId,
       action: 'CREATE_VENDOR',
@@ -254,8 +338,28 @@ export class VendorsService {
       related_record_id: savedVendor.id,
       event_key: `audit:${auditLog.id}:notification`,
     });
+  }
 
-    return savedVendor;
+  private async recordLinkedCustomerCreation(
+    customer: Customer,
+    userId: string,
+  ): Promise<void> {
+    const auditLog = await this.auditService.log({
+      user_id: userId,
+      action: 'CREATE',
+      entity_type: 'CUSTOMER',
+      entity_id: customer.id,
+      new_values: this.createCustomerAuditSnapshot(customer),
+    });
+
+    await this.notificationsService.notifyOtherRoleSafely(userId, {
+      title: 'New customer created',
+      message: `A new customer, ${customer.name}, has been added.`,
+      type: 'CUSTOMER_CREATED',
+      module: 'customers',
+      related_record_id: customer.id,
+      event_key: `audit:${auditLog.id}:notification`,
+    });
   }
 
   // ==========================================
@@ -265,13 +369,13 @@ export class VendorsService {
   async getSummary() {
     const vendorCounts = await this.vendorRepository
       .createQueryBuilder('vendor')
-      .select('COUNT(*)', 'total_vendors')
+      .select('COUNT(DISTINCT vendor.party_id)', 'total_vendors')
       .addSelect(
-        `COUNT(*) FILTER (WHERE vendor.status = 'ACTIVE')`,
+        `COUNT(DISTINCT vendor.party_id) FILTER (WHERE vendor.status = 'ACTIVE')`,
         'active_vendors',
       )
       .addSelect(
-        `COUNT(*) FILTER (WHERE vendor.status = 'INACTIVE')`,
+        `COUNT(DISTINCT vendor.party_id) FILTER (WHERE vendor.status = 'INACTIVE')`,
         'inactive_vendors',
       )
       .getRawOne();
@@ -338,9 +442,11 @@ export class VendorsService {
   // ==========================================
 
   async findAll() {
-    return this.vendorRepository.find({
+    const vendors = await this.vendorRepository.find({
       order: { created_at: 'DESC' },
+      relations: ['party'],
     });
+    return vendors.map((vendor) => this.applyPartyDetails(vendor));
   }
 
   // ==========================================
@@ -350,6 +456,7 @@ export class VendorsService {
   async findOne(id: string) {
     const vendor = await this.vendorRepository.findOne({
       where: { id },
+      relations: ['party'],
     });
 
     if (!vendor) {
@@ -358,6 +465,25 @@ export class VendorsService {
       );
     }
 
+    return this.applyPartyDetails(vendor);
+  }
+
+  private applyPartyDetails(vendor: Vendor): Vendor {
+    const party = vendor.party;
+    if (!party) {
+      return vendor;
+    }
+
+    vendor.name = party.business_name || party.name;
+    vendor.contact_person = party.contact_person;
+    vendor.mobile = party.mobile;
+    vendor.email = party.email;
+    vendor.gstin = party.gstin;
+    vendor.address = party.address;
+    vendor.city = party.city;
+    vendor.state = party.state;
+    vendor.state_code = party.state_code;
+    vendor.pincode = party.pincode;
     return vendor;
   }
 
@@ -375,7 +501,14 @@ export class VendorsService {
     const oldValues = this.createAuditSnapshot(vendor);
 
     const mobile = updateVendorDto.mobile?.trim();
-    const gstin = updateVendorDto.gstin?.trim().toUpperCase();
+    const gstin = updateVendorDto.gstin?.toUpperCase();
+
+    if (gstin) {
+      const validation = validateGSTINFormat(gstin);
+      if (!validation.valid) {
+        throw new BadRequestException(validation.error);
+      }
+    }
 
     await this.checkDuplicateMobile(mobile, id);
     await this.checkDuplicateGstin(gstin, id);
@@ -416,7 +549,13 @@ export class VendorsService {
       vendor.bank_verification_notes = null;
     }
 
-    const savedVendor = await this.vendorRepository.save(vendor);
+    const savedVendor = await this.dataSource.transaction(
+      async (manager) => {
+        const saved = await manager.save(vendor);
+        await this.partiesService.upsertFromVendor(manager, saved);
+        return saved;
+      },
+    );
 
     await this.auditService.log({
       user_id: userId,

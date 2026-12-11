@@ -21,6 +21,7 @@ import {
   CreditCard,
   Wallet,
   Search,
+  Download,
 } from 'lucide-react';
 
 interface Vendor {
@@ -233,6 +234,7 @@ export default function VendorBillsPage() {
   const [pageError, setPageError] = useState('');
   const [postingId, setPostingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   // Pagination state - added only for pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -600,7 +602,7 @@ export default function VendorBillsPage() {
     }
   };
 
-  const handleViewBill = async (billId: string) => {
+  const handleViewBill = useCallback(async (billId: string) => {
     setViewLoading(true);
     setViewBill(null);
     setShowViewModal(true);
@@ -617,7 +619,72 @@ export default function VendorBillsPage() {
     } finally {
       setViewLoading(false);
     }
+  }, []);
+
+  const handleDownloadBillPdf = async (bill: VendorBill) => {
+    setDownloadingId(bill.id);
+    setPageError('');
+
+    try {
+      const response = await api.get(
+        `/vendor-bills/${bill.id}/pdf`,
+        { responseType: 'blob' },
+      );
+      const blob =
+        response.data instanceof Blob
+          ? response.data
+          : new Blob([response.data], { type: 'application/pdf' });
+
+      if (blob.type && !blob.type.includes('pdf')) {
+        const errorText = await blob.text();
+        throw new Error(
+          errorText || 'Server returned an invalid purchase bill document',
+        );
+      }
+
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const displayNumber = getDisplayedBillNumber(bill);
+      link.href = url;
+      link.download =
+        `Purchase-Bill-${displayNumber.replace(/[^a-zA-Z0-9-]/g, '-')}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    } catch (err: unknown) {
+      setPageError(
+        getErrorMessage(err, 'Failed to download purchase bill PDF.'),
+      );
+    } finally {
+      setDownloadingId(null);
+    }
   };
+
+  useEffect(() => {
+    const billId = new URLSearchParams(window.location.search).get('billId');
+    if (billId) {
+      void Promise.resolve().then(() => handleViewBill(billId));
+    }
+
+    const openNotificationBill = (event: Event) => {
+      const notificationBillId = (event as CustomEvent<string>).detail;
+      if (notificationBillId) {
+        void handleViewBill(notificationBillId);
+      }
+    };
+    window.addEventListener(
+      'durozen:open-vendor-bill',
+      openNotificationBill,
+    );
+
+    return () => {
+      window.removeEventListener(
+        'durozen:open-vendor-bill',
+        openNotificationBill,
+      );
+    };
+  }, [handleViewBill]);
 
   const handleEditBill = async (billId: string) => {
     setError('');
@@ -979,6 +1046,16 @@ export default function VendorBillsPage() {
                               className="p-2 rounded-lg border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4]"
                             >
                               <Eye className="h-4 w-4" />
+                            </button>
+
+                            <button
+                              type="button"
+                              title="Download PDF"
+                              disabled={downloadingId === bill.id}
+                              onClick={() => void handleDownloadBillPdf(bill)}
+                              className="p-2 rounded-lg border border-[#e8edf3] text-[#173e48] hover:bg-[#edf6f4] disabled:opacity-50"
+                            >
+                              <Download className="h-4 w-4" />
                             </button>
 
                             {bill.status === 'DRAFT' && (

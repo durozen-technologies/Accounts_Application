@@ -17,6 +17,7 @@ import { VendorPaymentAllocation } from '../payables/entities/vendor-payment-all
 
 import { JournalEntry } from '../accounting/entities/journal-entry.entity';
 import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-note.entity';
+import { PartiesModule } from '../parties/parties.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { VendorDebitNote } from '../vendor-debit-notes/entities/vendor-debit-not
     ]),
     AuditModule,
     NotificationsModule,
+    PartiesModule,
   ],
   controllers: [VendorsController],
   providers: [VendorsService],

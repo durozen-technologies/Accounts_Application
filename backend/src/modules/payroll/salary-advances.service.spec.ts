@@ -37,6 +37,7 @@ function createHarness(initialStatus = SalaryAdvanceStatus.PENDING_APPROVAL) {
   const employee = Object.assign(new Employee(), {
     id: employeeId,
     employee_code: 'EMP-0001',
+    employee_id: 'STAFF-001',
     name: 'Test Employee',
     department: 'Engineering',
     designation: 'Engineer',
@@ -206,6 +207,7 @@ describe('SalaryAdvancesService', () => {
     expect(result.employee).toMatchObject({
       id: employeeId,
       employee_code: 'EMP-0001',
+      employee_id: 'STAFF-001',
     });
     expect(result.employee).not.toHaveProperty('bank_account_number');
     expect(result.reason).toBe('Emergency expense');

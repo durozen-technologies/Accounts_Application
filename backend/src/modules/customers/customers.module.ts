@@ -10,6 +10,8 @@ import { AuditModule } from '../audit/audit.module';
 import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { PartiesModule } from '../parties/parties.module';
+import { VendorsModule } from '../vendors/vendors.module';
 
 @Module({
   imports: [
@@ -18,6 +20,8 @@ import { NotificationsModule } from '../notifications/notifications.module';
     AccountingModule,
     CompanyModule,
     NotificationsModule,
+    PartiesModule,
+    VendorsModule,
   ],
   controllers: [CustomersController],
   providers: [CustomersService],

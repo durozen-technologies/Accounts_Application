@@ -13,6 +13,9 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UseGuards } from '@nestjs/common';
+import { ReversalPermissionGuard } from '../auth/guards/reversal-permission.guard';
+import { RequireReversalPage } from '../auth/decorators/reversal-page.decorator';
+import { ReversalPage } from '../../shared/enums/reversal-page.enum';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('vendor-payments')
@@ -115,6 +118,8 @@ export class PayablesController {
   }
 
   @Post(':id/reverse')
+  @RequireReversalPage(ReversalPage.PAYABLES)
+  @UseGuards(ReversalPermissionGuard)
   async reversePayment(
     @Param('id') id: string,
     @Body('reason') reason?: string,

@@ -16,6 +16,7 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { ReversalPermissionGuard } from '../auth/guards/reversal-permission.guard';
 
 @Module({
   imports: [
@@ -32,7 +33,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     NotificationsModule,
   ],
   controllers: [PayablesController],
-  providers: [PayablesService],
+  providers: [PayablesService, ReversalPermissionGuard],
   exports: [PayablesService],
 })
 export class PayablesModule {}
