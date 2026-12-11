@@ -36,6 +36,7 @@ RUN npm ci --omit=dev --workspace=frontend --include-workspace-root --prefix /ap
 COPY --from=builder /app/frontend/.next ./.next
 COPY --from=builder /app/frontend/public ./public
 COPY --from=builder /app/frontend/next.config.ts ./next.config.ts
+COPY --from=builder /app/node_modules/typescript /app/node_modules/typescript
 
 EXPOSE 3000
 
