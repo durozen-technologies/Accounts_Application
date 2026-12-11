@@ -431,7 +431,13 @@ export default function InvoicesPage() {
     const invoice = invoices.find((item) => item.id === invoiceId);
     if (invoice) {
       openedInvoiceNotificationRef.current = invoiceId;
-      void handleOpenView(invoice);
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) void handleOpenView(invoice);
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [handleOpenView, invoices, loading, selectedInvoice]);
 
