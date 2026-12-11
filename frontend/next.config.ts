@@ -20,6 +20,8 @@ if (!Number.isSafeInteger(idleTimeoutSeconds) || idleTimeoutSeconds <= 0) {
   );
 }
 
+const internalBackendUrl = process.env.INTERNAL_BACKEND_URL?.replace(/\/+$/, '');
+
 const nextConfig: NextConfig = {
   /* config options here */
   env: {
@@ -28,6 +30,18 @@ const nextConfig: NextConfig = {
   },
   cacheComponents: true,
   partialPrefetching: true,
+  async rewrites() {
+    if (!internalBackendUrl) {
+      return [];
+    }
+
+    return [
+      {
+        source: '/api/v1/:path*',
+        destination: `${internalBackendUrl}/api/v1/:path*`,
+      },
+    ];
+  },
 };
 
 export default nextConfig;

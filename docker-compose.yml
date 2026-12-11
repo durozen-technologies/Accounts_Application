@@ -1,0 +1,82 @@
+services:
+  accounts-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-Account_db}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+    volumes:
+      - accounts_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-Account_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - accounts_internal
+
+  accounts-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      accounts-db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DB_HOST: accounts-db
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-Account_db}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+      DB_SSL: ${DB_SSL:-false}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      EMPLOYEE_DATA_ENCRYPTION_KEY: ${EMPLOYEE_DATA_ENCRYPTION_KEY:?EMPLOYEE_DATA_ENCRYPTION_KEY must be set}
+      SESSION_IDLE_TIMEOUT_SECONDS: ${SESSION_IDLE_TIMEOUT_SECONDS:-1800}
+      SESSION_MAX_AGE_SECONDS: ${SESSION_MAX_AGE_SECONDS:-28800}
+      BACKEND_URL: http://accounts-backend:4000
+      FRONTEND_URL: ${FRONTEND_URL:?FRONTEND_URL must be set to your frontend domain}
+      ENABLE_AUTOMATIC_FY_CLOSING: ${ENABLE_AUTOMATIC_FY_CLOSING:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+    expose:
+      - "4000"
+    volumes:
+      - accounts_uploads:/app/backend/uploads
+    networks:
+      - accounts_internal
+
+  accounts-frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: /api/v1
+        NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS: ${NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS:-1800}
+    restart: unless-stopped
+    depends_on:
+      - accounts-backend
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      NEXT_PUBLIC_API_URL: /api/v1
+      NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS: ${NEXT_PUBLIC_SESSION_IDLE_TIMEOUT_SECONDS:-1800}
+      INTERNAL_BACKEND_URL: http://accounts-backend:4000
+    expose:
+      - "3000"
+    networks:
+      - accounts_internal
+      - dokploy-network
+
+volumes:
+  accounts_pg_data:
+  accounts_uploads:
+
+networks:
+  accounts_internal:
+    internal: true
+  dokploy-network:
+    external: true

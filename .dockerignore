@@ -1,0 +1,16 @@
+.git
+.gitignore
+node_modules
+*/node_modules
+.next
+frontend/.next
+frontend/out
+backend/dist
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.log
+*.dump
+backend/uploads
+frontend/AGENTS.md
