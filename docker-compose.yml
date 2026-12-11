@@ -67,6 +67,8 @@ services:
       INTERNAL_BACKEND_URL: http://accounts-backend:4000
     expose:
       - "3000"
+    labels:
+      - "traefik.docker.network=dokploy-network"
     networks:
       - accounts_internal
       - dokploy-network
