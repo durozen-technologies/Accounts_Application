@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import Image from 'next/image';
 import { useRouter } from 'next/navigation';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
@@ -26,6 +27,8 @@ import {
   Pencil,
   X,
   RefreshCw,
+  Upload,
+  Trash2,
 } from 'lucide-react';
 
 interface CompanySettings {
@@ -38,6 +41,15 @@ interface CompanySettings {
   pincode: string;
   phone: string;
   email: string;
+  logo_url?: string | null;
+  pdf_footer_text: string;
+}
+
+const DEFAULT_PDF_FOOTER_TEXT =
+  'This is a system-generated document by Durozen | www.durozen.in';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
 }
 
 interface FinancialYear {
@@ -71,9 +83,9 @@ type ReversalPagePermissions = Record<ReversalPage, boolean>;
 const DEFAULT_REVERSAL_PERMISSIONS: ReversalPagePermissions = {
   JOURNAL_ENTRIES: true,
   INVOICES: false,
-  EXPENSES: true,
+  EXPENSES: false,
   RECEIVABLES: false,
-  PAYABLES: true,
+  PAYABLES: false,
   VENDOR_BILLS: false,
   EMPLOYEE_PAYROLL: false,
 };
@@ -235,9 +247,25 @@ export default function SettingsPage() {
     pincode: '600002',
     phone: '+91 98765 43210',
     email: 'accounts@durozen.com',
+    pdf_footer_text: DEFAULT_PDF_FOOTER_TEXT,
   });
 
   const [saving, setSaving] = useState(false);
+  const [companyLogoPreview, setCompanyLogoPreview] = useState<string | null>(null);
+  const [selectedCompanyLogo, setSelectedCompanyLogo] = useState<File | null>(null);
+  const [companyLogoRemovalPending, setCompanyLogoRemovalPending] = useState(false);
+  const [savingCompanyLogo, setSavingCompanyLogo] = useState(false);
+  const [companyLogoError, setCompanyLogoError] = useState('');
+  const [companyLogoMessage, setCompanyLogoMessage] = useState('');
+  const companyLogoInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (companyLogoPreview?.startsWith('blob:')) {
+        URL.revokeObjectURL(companyLogoPreview);
+      }
+    };
+  }, [companyLogoPreview]);
 
   // Financial years
   const [financialYears, setFinancialYears] = useState<FinancialYear[]>([]);
@@ -271,6 +299,7 @@ export default function SettingsPage() {
 
   const [passwordMessage, setPasswordMessage] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
+  const passwordChangeInFlight = useRef(false);
 
   const [showCurrentPassword, setShowCurrentPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -342,16 +371,116 @@ export default function SettingsPage() {
   }, [user?.role, setUser, router]);
 
   // Load company settings
+  const loadCompanyLogo = async (logoId: string | null) => {
+    if (!logoId) {
+      setCompanyLogoPreview(null);
+      return;
+    }
+
+    try {
+      const response = await api.get<Blob>('/company/logo', {
+        responseType: 'blob',
+      });
+      if (response.status === 204 || response.data.size === 0) {
+        setCompanyLogoPreview(null);
+        return;
+      }
+      setCompanyLogoPreview(URL.createObjectURL(response.data));
+    } catch (error: unknown) {
+      setCompanyLogoError(
+        getApiErrorMessage(error, 'Unable to load the active company logo.'),
+      );
+    }
+  };
+
   const loadCompanySettings = async () => {
     try {
-      const response = await api.get('/company/settings');
-      const data = response.data?.data ?? response.data;
+      const response = await api.get<unknown>('/company/settings');
+      const payload = response.data;
+      const data =
+        isRecord(payload) && 'data' in payload ? payload.data : payload;
 
-      if (data) {
-        setSettings((prev) => ({ ...prev, ...data }));
+      if (isRecord(data)) {
+        setSettings((prev) => ({
+          ...prev,
+          ...data,
+          pdf_footer_text:
+            typeof data.pdf_footer_text === 'string'
+              ? data.pdf_footer_text
+              : DEFAULT_PDF_FOOTER_TEXT,
+        }));
+        await loadCompanyLogo(
+          typeof data.logo_url === 'string' ? data.logo_url : null,
+        );
       }
     } catch (error) {
       console.error('Failed to load company settings:', error);
+    }
+  };
+
+  const handleCompanyLogoSelection = (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    const validType =
+      (extension === 'png' && file.type === 'image/png') ||
+      (['jpg', 'jpeg'].includes(extension ?? '') && file.type === 'image/jpeg');
+    if (!validType) {
+      setCompanyLogoError('Choose a PNG, JPG, or JPEG image.');
+      return;
+    }
+    if (file.size === 0 || file.size > 5 * 1024 * 1024) {
+      setCompanyLogoError('Company logo must be between 1 byte and 5 MB.');
+      return;
+    }
+
+    setCompanyLogoError('');
+    setCompanyLogoMessage('');
+    setSelectedCompanyLogo(file);
+    setCompanyLogoRemovalPending(false);
+    setCompanyLogoPreview(URL.createObjectURL(file));
+  };
+
+  const handleSaveCompanyLogo = async () => {
+    if (!isCEO || (!selectedCompanyLogo && !companyLogoRemovalPending)) return;
+
+    setSavingCompanyLogo(true);
+    setCompanyLogoError('');
+    setCompanyLogoMessage('');
+    try {
+      if (selectedCompanyLogo) {
+        const formData = new FormData();
+        formData.append('logo', selectedCompanyLogo);
+        const response = await api.post<unknown>('/company/logo', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+        const payload = response.data;
+        const data =
+          isRecord(payload) && 'data' in payload ? payload.data : payload;
+        const logoId = isRecord(data) ? data.logo_url : null;
+        if (typeof logoId === 'string') {
+          setSettings((previous) => ({ ...previous, logo_url: logoId }));
+          await loadCompanyLogo(logoId);
+        }
+      } else {
+        await api.delete('/company/logo');
+        setSettings((previous) => ({ ...previous, logo_url: null }));
+        setCompanyLogoPreview(null);
+      }
+
+      setSelectedCompanyLogo(null);
+      setCompanyLogoRemovalPending(false);
+      setCompanyLogoMessage('Company logo saved successfully.');
+    } catch (error: unknown) {
+      setCompanyLogoError(
+        getApiErrorMessage(error, 'Unable to save the company logo.'),
+      );
+    } finally {
+      setSavingCompanyLogo(false);
     }
   };
 
@@ -745,7 +874,7 @@ export default function SettingsPage() {
   // CEO changes own password
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isCEO) return;
+    if (!isCEO || passwordChangeInFlight.current) return;
 
     const { currentPassword, newPassword, confirmPassword } = passwordData;
 
@@ -778,6 +907,7 @@ export default function SettingsPage() {
 
     if (Object.values(errors).some(Boolean)) return;
 
+    passwordChangeInFlight.current = true;
     setChangingPassword(true);
 
     try {
@@ -811,18 +941,15 @@ export default function SettingsPage() {
         router.replace('/login');
       }, 5000);
     } catch (err: unknown) {
-      showTimedMessage(
-        'passwordError',
-        (value) => {
-          setPasswordErrors((prev) => ({
-            ...prev,
-            currentPassword: value,
-          }));
-        },
-        getApiErrorMessage(err, 'Unable to change password.'),
-        3000,
-      );
+      setPasswordErrors((prev) => ({
+        ...prev,
+        currentPassword: getApiErrorMessage(
+          err,
+          'Unable to change password.',
+        ),
+      }));
     } finally {
+      passwordChangeInFlight.current = false;
       setChangingPassword(false);
     }
   };
@@ -1297,6 +1424,36 @@ export default function SettingsPage() {
                 </div>
               </div>
 
+              <div>
+                <label
+                  htmlFor="pdf-footer-text"
+                  className="block font-semibold text-xs text-[#17223a] mb-1"
+                >
+                  PDF Footer Text
+                </label>
+                <input
+                  id="pdf-footer-text"
+                  type="text"
+                  disabled={!isCEO}
+                  value={settings.pdf_footer_text}
+                  onChange={(event) =>
+                    setSettings({
+                      ...settings,
+                      pdf_footer_text: event.target.value,
+                    })
+                  }
+                  className="w-full h-9 px-2.5 rounded-md border border-[#e8edf3] outline-none text-xs text-[#17223a] focus:border-[#173e48] disabled:bg-[#f6f8fb]"
+                />
+                <div className="mt-2 rounded-md border border-[#e8edf3] bg-[#f6f8fb] px-3 py-2">
+                  <p className="text-[10px] font-semibold text-[#758195]">
+                    Preview
+                  </p>
+                  <p className="mt-1 text-center text-[10px] text-[#526174]">
+                    {settings.pdf_footer_text}
+                  </p>
+                </div>
+              </div>
+
               {isCEO && (
                 <div className="flex justify-end pt-1">
                   <button
@@ -1310,6 +1467,114 @@ export default function SettingsPage() {
                 </div>
               )}
             </form>
+
+            <div className="border-t border-[#e8edf3] pt-4 space-y-3">
+              <div>
+                <h4 className="font-bold text-xs text-[#17223a]">
+                  Company Logo
+                </h4>
+                <p className="text-[10px] text-[#758195] mt-0.5">
+                  The active logo is reused in company PDF downloads.
+                </p>
+                {isAccountant && (
+                  <p className="text-[10px] text-[#1b9e76] mt-1 font-semibold">
+                    Read-only access
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                <div className="w-36 h-24 rounded-md border border-[#e8edf3] bg-[#f6f8fb] flex items-center justify-center overflow-hidden">
+                  {companyLogoPreview ? (
+                    <Image
+                      src={companyLogoPreview}
+                      alt="Active company logo preview"
+                      width={144}
+                      height={96}
+                      unoptimized
+                      className="max-w-full max-h-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-[10px] text-[#758195]">
+                      No company logo uploaded
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex-1 space-y-2">
+                  <p className="text-[10px] text-[#758195]">
+                    PNG, JPG, and JPEG files up to 5 MB are supported.
+                  </p>
+                  {isCEO && (
+                    <>
+                      <input
+                        ref={companyLogoInputRef}
+                        type="file"
+                        accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                        onChange={handleCompanyLogoSelection}
+                        className="hidden"
+                      />
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => companyLogoInputRef.current?.click()}
+                          className="flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#173e48] hover:bg-[#214e58] text-white text-xs font-semibold"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          {settings.logo_url ? 'Replace Logo' : 'Upload Company Logo'}
+                        </button>
+                        {(settings.logo_url || selectedCompanyLogo) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedCompanyLogo(null);
+                              setCompanyLogoPreview(null);
+                              setCompanyLogoRemovalPending(
+                                Boolean(settings.logo_url),
+                              );
+                              setCompanyLogoError('');
+                              setCompanyLogoMessage('');
+                            }}
+                            className="flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#526174] hover:bg-[#f6f8fb] text-xs font-semibold"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Remove Logo
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleSaveCompanyLogo}
+                          disabled={
+                            savingCompanyLogo ||
+                            (!selectedCompanyLogo &&
+                              !companyLogoRemovalPending)
+                          }
+                          className="flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#e8edf3] text-[#173e48] hover:bg-[#f6f8fb] text-xs font-semibold disabled:opacity-50"
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          {savingCompanyLogo ? 'Saving...' : 'Save Logo'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {companyLogoRemovalPending && (
+                    <p className="text-[10px] text-[#758195]">
+                      The active logo will be removed when you save.
+                    </p>
+                  )}
+                  {companyLogoError && (
+                    <p role="alert" className="text-[10px] text-red-600">
+                      {companyLogoError}
+                    </p>
+                  )}
+                  {companyLogoMessage && (
+                    <p role="status" className="text-[10px] text-green-700">
+                      {companyLogoMessage}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
           </section>
 
           {/* Financial Years */}

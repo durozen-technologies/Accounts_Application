@@ -1,11 +1,15 @@
-import { Entity, Column } from 'typeorm';
+import { Entity, Column, Unique } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { EmployeeStatus } from '../../../shared/enums/employee-status.enum';
 
 @Entity('employees')
+@Unique('UQ_employees_employee_id', ['employee_id'])
 export class Employee extends BaseEntity {
   @Column({ unique: true })
   employee_code: string;
+
+  @Column({ nullable: true })
+  employee_id: string | null;
 
   @Column()
   name: string;

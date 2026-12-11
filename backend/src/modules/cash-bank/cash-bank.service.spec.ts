@@ -491,6 +491,7 @@ function createTransactionHarness(options: {
   paymentJournal?: any;
   previousRefunds?: any[];
   refundJournals?: any[];
+  auditService?: any;
 } = {}) {
   const account = options.account || {
     id: 'cash-account',
@@ -521,6 +522,18 @@ function createTransactionHarness(options: {
     ),
     find: vi.fn(async () => options.refundJournals ?? []),
   };
+  const journalEntry = options.postJournal || {
+    id: 'journal-1',
+    status: JournalStatus.POSTED,
+    source_type: JournalSourceType.MANUAL,
+    posting_date: new Date('2026-04-01'),
+    narration: 'Test cash transaction',
+    lines: [
+      { account_id: 'cash-ledger', debit: 50, credit: 0 },
+      { account_id: 'revenue-ledger', debit: 0, credit: 50 },
+    ],
+  };
+  const savedRefundTransactions: any[] = [];
   const manager: any = {
     getRepository: (entity: any) => entity === CashBankAccount
       ? { createQueryBuilder: () => accountQueryBuilder }
@@ -542,25 +555,39 @@ function createTransactionHarness(options: {
           : entity === JournalEntryLine
             ? { createQueryBuilder: () => ledgerQueryBuilder }
             : {},
+    find: vi.fn(async (entity: any) => {
+      if (entity === PayrollItem) {
+        return options.payrollItem ? [options.payrollItem] : [];
+      }
+      if (entity === SalaryPayment) {
+        return options.salaryPayment ? [options.salaryPayment] : [];
+      }
+      if (entity === AccountTransaction) {
+        return [...(options.previousRefunds ?? []), ...savedRefundTransactions];
+      }
+      if (entity === JournalEntry) {
+        return [...(options.refundJournals ?? []), journalEntry];
+      }
+      return [];
+    }),
     create: vi.fn((_entity, data) => data),
-    save: vi.fn(async (value) => value),
-  };
-  const journalEntry = options.postJournal || {
-    id: 'journal-1',
-    status: JournalStatus.POSTED,
-    source_type: JournalSourceType.MANUAL,
-    posting_date: new Date('2026-04-01'),
-    narration: 'Test cash transaction',
-    lines: [
-      { account_id: 'cash-ledger', debit: 50, credit: 0 },
-      { account_id: 'revenue-ledger', debit: 0, credit: 50 },
-    ],
+    save: vi.fn(async (value) => {
+      if (value?.salary_payment_id) savedRefundTransactions.push(value);
+      return value;
+    }),
   };
   const accountingService = { postJournalEntry: vi.fn(async () => journalEntry) };
   const dataSource = { transaction: vi.fn(async (callback: any) => callback(manager)) };
   const companyService = { getActiveFinancialYear: vi.fn(async () => ({ id: 'fy-1' })) };
   return {
-    service: new CashBankService({} as any, {} as any, accountingService as any, companyService as any, dataSource as any),
+    service: new CashBankService(
+      {} as any,
+      {} as any,
+      accountingService as any,
+      companyService as any,
+      dataSource as any,
+      options.auditService,
+    ),
     account,
     manager,
     journalRepository,
@@ -571,6 +598,70 @@ function createTransactionHarness(options: {
 
 describe('CashBankService transaction safety', () => {
   const date = new Date('2026-04-01');
+
+  it('updates only the refunded employee payment and recalculates the run status', async () => {
+    const firstItem = {
+      id: 'item-1',
+      payroll_run_id: 'run-id',
+      net_pay: 100,
+      payment_status: 'PAID',
+      reversed_at: null,
+    };
+    const secondItem = {
+      id: 'item-2',
+      payroll_run_id: 'run-id',
+      net_pay: 100,
+      payment_status: 'PAID',
+      reversed_at: null,
+    };
+    const run = { id: 'run-id', status: PayrollStatus.PAID };
+    const payments = [
+      { id: 'payment-1', payroll_item_id: firstItem.id, amount: 60 },
+      { id: 'payment-1b', payroll_item_id: firstItem.id, amount: 40 },
+      { id: 'payment-2', payroll_item_id: secondItem.id, amount: 100 },
+    ];
+    const manager: any = {
+      find: vi.fn(async (entity: any) => {
+        if (entity === PayrollItem) return [firstItem, secondItem];
+        if (entity === SalaryPayment) return payments;
+        if (entity === AccountTransaction) {
+          return [
+            {
+              salary_payment_id: 'payment-1',
+              transaction_type: AccountTransactionType.RECEIPT,
+              amount: 60,
+              reference_type: 'JOURNAL',
+              reference_id: 'refund-journal',
+            },
+          ];
+        }
+        if (entity === JournalEntry) {
+          return [
+            {
+              id: 'refund-journal',
+              status: JournalStatus.POSTED,
+              reversed_by_id: null,
+            },
+          ];
+        }
+        return [];
+      }),
+      save: vi.fn(async (value: any) => value),
+    };
+    const service = new CashBankService(
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+
+    await (service as any).refreshSalaryPaymentRunStatus(manager, run);
+
+    expect(firstItem.payment_status).toBe('PENDING');
+    expect(secondItem.payment_status).toBe('PAID');
+    expect(run.status).toBe(PayrollStatus.PARTIALLY_PAID);
+  });
 
   it.each([AccountTransactionType.RECEIPT, AccountTransactionType.PAYMENT])(
     'requires the payroll workflow for unlinked Salary Payable %s entries',
@@ -601,8 +692,20 @@ describe('CashBankService transaction safety', () => {
   );
 
   it('records an eligible salary refund against its payment and remaining amount', async () => {
+    const payrollItem = {
+      id: 'payroll-item-1',
+      payroll_run_id: 'payroll-run-1',
+      net_pay: 100,
+      payment_status: 'PAID',
+    };
+    const payrollRun = {
+      id: 'payroll-run-1',
+      status: PayrollStatus.PARTIALLY_PAID,
+    };
+    const auditService = { log: vi.fn(async () => ({ id: 'audit-id' })) };
     const salaryPayment = {
       id: 'salary-payment-1',
+      payroll_item_id: payrollItem.id,
       amount: 100,
       journal_entry_id: 'salary-payment-journal',
     };
@@ -615,8 +718,9 @@ describe('CashBankService transaction safety', () => {
           account_type: 'LIABILITY',
         },
         salaryPayment,
-        payrollItem: { id: 'payroll-item-1', payroll_run_id: 'payroll-run-1' },
-        payrollRun: { id: 'payroll-run-1', status: PayrollStatus.PARTIALLY_PAID },
+        payrollItem,
+        payrollRun,
+        auditService,
         paymentJournal: {
           id: 'salary-payment-journal',
           status: JournalStatus.POSTED,
@@ -674,6 +778,16 @@ describe('CashBankService transaction safety', () => {
     expect(manager.create).toHaveBeenCalledWith(
       AccountTransaction,
       expect.objectContaining({ salary_payment_id: salaryPayment.id }),
+    );
+    expect(payrollItem.payment_status).toBe('PENDING');
+    expect(payrollRun.status).toBe(PayrollStatus.POSTED);
+    expect(auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'SALARY_PAYMENT_REFUNDED',
+        entity_type: 'SALARY_PAYMENT',
+        entity_id: salaryPayment.id,
+      }),
+      manager,
     );
   });
 

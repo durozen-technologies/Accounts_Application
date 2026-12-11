@@ -45,6 +45,36 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+@keyframes notification-toast-enter {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes notification-toast-exit {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+}
+
+.notification-toast-enter {
+  animation: notification-toast-enter 180ms ease-out both;
+}
+
+.notification-toast-exit {
+  animation: notification-toast-exit 200ms ease-in forwards;
+}
+
 /* Custom Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -171,6 +201,25 @@ body {
 
 /* Print Styles for Invoices and Statutory Documents */
 @media print {
+  .company-pdf-print-footer,
+  .customer-profile-print .company-pdf-print-footer,
+  #printable-tax-invoice .company-pdf-print-footer,
+  #printable-receipt-voucher .company-pdf-print-footer,
+  #printable-customer-ledger-receivables .company-pdf-print-footer,
+  #m5-report-print-root .company-pdf-print-footer {
+    display: block !important;
+    visibility: visible !important;
+    width: 100% !important;
+    margin: 8mm 0 0 !important;
+    color: #758195 !important;
+    font-family: Arial, sans-serif !important;
+    font-size: 8pt !important;
+    font-weight: 400 !important;
+    text-align: center !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
   body {
     background-color: #ffffff !important;
     color: #000000 !important;

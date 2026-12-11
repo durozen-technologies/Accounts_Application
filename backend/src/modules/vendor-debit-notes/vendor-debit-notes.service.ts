@@ -20,6 +20,8 @@ import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
+import { JournalStatus } from '../../shared/enums/journal-status.enum';
+import { VendorDebitNotesQueryDto } from './dto/vendor-debit-notes-query.dto';
 
 @Injectable()
 export class VendorDebitNotesService {
@@ -197,12 +199,33 @@ export class VendorDebitNotesService {
     });
   }
 
-  async findAll(query: any = {}) {
+  async findAll(query: VendorDebitNotesQueryDto = {}) {
+    const page = Number(query.page ?? 1);
+    const limit = Number(query.limit ?? 10);
+
+    if (!Number.isInteger(page) || page < 1) {
+      throw new BadRequestException('Page must be a positive integer');
+    }
+
+    if (![10, 20, 30].includes(limit)) {
+      throw new BadRequestException(
+        'Limit must be 10, 20, or 30',
+      );
+    }
+
+    const requestedStatus = query.status?.trim().toUpperCase();
+    const status = requestedStatus === 'ALL' ? undefined : requestedStatus;
+    if (status && !['DRAFT', 'POSTED', 'REVERSED'].includes(status)) {
+      throw new BadRequestException('Invalid vendor debit note status');
+    }
+
     const qb = this.debitNoteRepository
       .createQueryBuilder('note')
       .leftJoinAndSelect('note.vendor', 'vendor')
       .leftJoinAndSelect('note.bill', 'bill')
-      .orderBy('note.created_at', 'DESC');
+      .leftJoinAndSelect('note.journal_entry', 'journal_entry')
+      .orderBy('note.created_at', 'DESC')
+      .addOrderBy('note.id', 'DESC');
 
     if (query.vendor_id) {
       qb.andWhere('note.vendor_id = :vendorId', {
@@ -216,13 +239,66 @@ export class VendorDebitNotesService {
       });
     }
 
-    if (query.status) {
+    if (status === 'DRAFT') {
       qb.andWhere('note.status = :status', {
-        status: query.status,
+        status: 'DRAFT',
       });
+    } else if (status === 'POSTED') {
+      qb.andWhere('note.status = :status', {
+        status: 'POSTED',
+      }).andWhere(
+        '(journal_entry.id IS NULL OR journal_entry.status <> :reversedStatus)',
+        { reversedStatus: JournalStatus.REVERSED },
+      );
+    } else if (status === 'REVERSED') {
+      qb.andWhere(
+        '(note.status = :status OR journal_entry.status = :reversedStatus)',
+        {
+          status: 'REVERSED',
+          reversedStatus: JournalStatus.REVERSED,
+        },
+      );
     }
 
-    return qb.getMany();
+    const search = query.search?.trim();
+    if (search) {
+      qb.andWhere(
+        `(
+          note.note_number ILIKE :search
+          OR vendor.name ILIKE :search
+          OR bill.bill_number ILIKE :search
+          OR bill.vendor_bill_number ILIKE :search
+          OR note.reason ILIKE :search
+          OR CASE
+            WHEN journal_entry.status = :reversedStatus THEN :reversedLabel
+            ELSE note.status
+          END ILIKE :search
+          OR journal_entry.status::text ILIKE :search
+        )`,
+        {
+          search: `%${search}%`,
+          reversedStatus: JournalStatus.REVERSED,
+          reversedLabel: 'REVERSED',
+        },
+      );
+    }
+
+    const totalRecords = await qb.getCount();
+    const totalPages = Math.ceil(totalRecords / limit);
+    const currentPage = Math.min(page, Math.max(totalPages, 1));
+    const records = await qb
+      .skip((currentPage - 1) * limit)
+      .take(limit)
+      .getMany();
+
+    return {
+      records,
+      currentPage,
+      limit,
+      rowsPerPage: limit,
+      totalRecords,
+      totalPages,
+    };
   }
 
   async findOne(id: string) {

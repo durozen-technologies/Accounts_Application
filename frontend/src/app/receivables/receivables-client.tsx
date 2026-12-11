@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import PaginationControls from '../../components/PaginationControls';
@@ -12,6 +12,13 @@ import {
   numberToIndianWords,
 } from '../../lib/format';
 import api, { getApiErrorMessage } from '../../lib/api';
+import {
+  printElementWithCompanyPdfFooter,
+} from '../../lib/company-pdf-footer';
+import {
+  filterCustomerLedgerRows,
+  formatCustomerLedgerBalance,
+} from '../customers/customer-ledger-utils';
 import {
   PlusCircle,
   ArrowDownRight,
@@ -31,11 +38,34 @@ import {
   Download,
   History,
   BookOpen,
+  Calendar,
   FileX,
+  Phone,
   XCircle,
 } from 'lucide-react';
 
-const MAX_RECEIPT_AMOUNT = 500000;
+const MAX_RECEIPT_AMOUNT = 5_000_000;
+const RUPEE_AMOUNT_PATTERN = /^\d+(?:\.\d{1,2})?$/;
+const NEW_INVOICE_NUMBER_PATTERN = /^DZT\/INV\/[0-9]{4}-[0-9]{2}\/[0-9]{4,}$/;
+
+type ReceivablesClassificationFilter = 'ALL' | 'NEW' | 'EXISTING';
+
+const isNewInvoiceNumber = (invoiceNumber?: string | null) =>
+  NEW_INVOICE_NUMBER_PATTERN.test(invoiceNumber || '');
+
+const receiptMatchesReceivablesFilter = (
+  receipt: ReceiptRecord,
+  filter: ReceivablesClassificationFilter,
+) => {
+  if (filter === 'ALL') return true;
+  const invoiceNumbers =
+    receipt.allocations?.flatMap((allocation) =>
+      allocation.invoice ? [allocation.invoice.invoice_number] : [],
+    ) || [];
+  return filter === 'NEW'
+    ? invoiceNumbers.some(isNewInvoiceNumber)
+    : invoiceNumbers.some((invoiceNumber) => !isNewInvoiceNumber(invoiceNumber));
+};
 
 interface ActiveFinancialYear {
   name: string;
@@ -50,9 +80,13 @@ interface CustomerSummary {
   name?: string;
   customer_code?: string;
   billing_address?: string;
+  business_name?: string;
+  email?: string;
   gstin?: string;
+  mobile?: string;
   state?: string;
   state_code?: string | number;
+  status?: string;
 }
 
 interface CustomerRecord extends CustomerSummary {
@@ -62,7 +96,7 @@ interface CustomerRecord extends CustomerSummary {
 interface InvoiceRecord {
   id: string;
   customer_id: string;
-  invoice_number?: string;
+  invoice_number?: string | null;
   customer_name?: string;
   invoice_date: string;
   due_date: string;
@@ -124,6 +158,8 @@ interface AgeingSummary {
   above90?: Amount;
   total_outstanding?: Amount;
   total_advances?: Amount;
+  new_receivables?: Amount;
+  existing_receivables?: Amount;
 }
 
 interface AgeingData {
@@ -148,6 +184,7 @@ interface CustomerLedgerData {
     opening_balance?: Amount;
     total_invoiced?: Amount;
     total_paid?: Amount;
+    unallocated_advances?: Amount;
     outstanding_balance?: Amount;
   };
   ledger?: LedgerEntry[];
@@ -218,6 +255,8 @@ export default function ReceivablesPage() {
       above90: 0,
       total_outstanding: 0,
       total_advances: 0,
+      new_receivables: 0,
+      existing_receivables: 0,
     },
     customers: [],
     invoices: [],
@@ -232,6 +271,10 @@ export default function ReceivablesPage() {
   const [customerFilter, setCustomerFilter] = useState('ALL');
   const [bucketFilter, setBucketFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [invoiceReceivablesFilter, setInvoiceReceivablesFilter] =
+    useState<ReceivablesClassificationFilter>('ALL');
+  const [receiptReceivablesFilter, setReceiptReceivablesFilter] =
+    useState<ReceivablesClassificationFilter>('ALL');
   const [invoiceTablePage, setInvoiceTablePage] = useState(1);
   const [invoiceTablePageSize, setInvoiceTablePageSize] = useState(10);
   const [receiptTablePage, setReceiptTablePage] = useState(1);
@@ -258,12 +301,35 @@ export default function ReceivablesPage() {
 
   // Customer Ledger Tab State
   const [selectedLedgerCustomerId, setSelectedLedgerCustomerId] = useState('');
+  const [selectedLedgerCustomer, setSelectedLedgerCustomer] =
+    useState<CustomerRecord | null>(null);
+  const [ledgerCustomerSearchValue, setLedgerCustomerSearchValue] = useState('');
+  const [ledgerCustomerSuggestions, setLedgerCustomerSuggestions] = useState<CustomerRecord[]>([]);
+  const [ledgerCustomerSearchLoading, setLedgerCustomerSearchLoading] = useState(false);
+  const [ledgerCustomerSearchError, setLedgerCustomerSearchError] = useState('');
+  const [showLedgerCustomerSuggestions, setShowLedgerCustomerSuggestions] = useState(false);
+  const [activeLedgerCustomerSuggestionIndex, setActiveLedgerCustomerSuggestionIndex] = useState(-1);
+  const ledgerCustomerSearchContainerRef = useRef<HTMLDivElement | null>(null);
+  const ledgerRequestRef = useRef(0);
   const [tabLedgerData, setTabLedgerData] = useState<CustomerLedgerData | null>(null);
   const [tabLedgerLoading, setTabLedgerLoading] = useState(false);
+  const [tabLedgerError, setTabLedgerError] = useState('');
+  const [ledgerStartDate, setLedgerStartDate] = useState('');
+  const [ledgerEndDate, setLedgerEndDate] = useState('');
 
   // Record Receipt Form State
   const [receiptCustomerId, setReceiptCustomerId] = useState('');
+  const [selectedReceiptCustomer, setSelectedReceiptCustomer] =
+    useState<CustomerRecord | null>(null);
+  const [customerSearchValue, setCustomerSearchValue] = useState('');
+  const [customerSuggestions, setCustomerSuggestions] = useState<CustomerRecord[]>([]);
+  const [customerSearchLoading, setCustomerSearchLoading] = useState(false);
+  const [customerSearchError, setCustomerSearchError] = useState('');
+  const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
+  const [activeCustomerSuggestionIndex, setActiveCustomerSuggestionIndex] = useState(-1);
+  const customerSearchContainerRef = useRef<HTMLDivElement | null>(null);
   const [receiptDate, setReceiptDate] = useState('');
+  const [receiptNumber, setReceiptNumber] = useState('');
   const [activeFinancialYear, setActiveFinancialYear] = useState<ActiveFinancialYear | null>(null);
   const [activeFinancialYearError, setActiveFinancialYearError] = useState('');
   const [receiptAmount, setReceiptAmount] = useState('');
@@ -271,14 +337,21 @@ export default function ReceivablesPage() {
   const [receiptPaymentMode, setReceiptPaymentMode] = useState('BANK_TRANSFER');
   const [receiptRefNumber, setReceiptRefNumber] = useState('');
   const [receiptRemarks, setReceiptRemarks] = useState('');
-  const [invoiceAllocations, setInvoiceAllocations] = useState<{ [id: string]: number }>({});
+  const [receiptOutstandingInvoices, setReceiptOutstandingInvoices] = useState<InvoiceRecord[]>([]);
+  const [loadingReceiptInvoices, setLoadingReceiptInvoices] = useState(false);
+  const [receiptInvoicesError, setReceiptInvoicesError] = useState('');
+  const receiptInvoiceRequestRef = useRef(0);
+  const [invoiceAllocations, setInvoiceAllocations] = useState<{ [id: string]: string }>({});
   const [receiptErrors, setReceiptErrors] = useState<Record<string, string>>({});
   const [submittingReceipt, setSubmittingReceipt] = useState(false);
   const receiptIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const receiptDuplicateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const receiptDuplicateRequestRef = useRef(0);
 
   // Allocate Advance Modal State
   const [selectedAdvanceReceipt, setSelectedAdvanceReceipt] = useState<ReceiptRecord | null>(null);
-  const [advanceAllocations, setAdvanceAllocations] = useState<{ [id: string]: number }>({});
+  const [advanceAllocations, setAdvanceAllocations] = useState<{ [id: string]: string }>({});
+  const [advanceAllocationErrors, setAdvanceAllocationErrors] = useState<Record<string, string>>({});
   const [submittingAdvance, setSubmittingAdvance] = useState(false);
 
   // Reverse Receipt Modal State
@@ -331,10 +404,6 @@ export default function ReceivablesPage() {
     if (data.bankAccounts.length > 0) {
       setReceiptAccountId((current) => current || data.bankAccounts[0].id);
     }
-    if (data.customers.length > 0) {
-      setReceiptCustomerId((current) => current || data.customers[0].id);
-      setSelectedLedgerCustomerId((current) => current || data.customers[0].id);
-    }
   }, []);
 
   const loadData = async () => {
@@ -375,10 +444,106 @@ export default function ReceivablesPage() {
     };
   }, [requestData, applyData]);
 
+  const loadReceiptOutstandingInvoices = async (customerId: string) => {
+    const requestId = ++receiptInvoiceRequestRef.current;
+    setReceiptOutstandingInvoices([]);
+    setReceiptInvoicesError('');
+    setLoadingReceiptInvoices(true);
+    try {
+      const response = await api.get('/receipts/outstanding-invoices', {
+        params: { customer_id: customerId },
+      });
+      if (!Array.isArray(response.data?.data)) {
+        throw new Error('Outstanding invoice response has an invalid structure.');
+      }
+      if (requestId === receiptInvoiceRequestRef.current) {
+        setReceiptOutstandingInvoices(response.data.data);
+      }
+    } catch (error) {
+      if (requestId === receiptInvoiceRequestRef.current) {
+        console.error('Failed to load customer outstanding invoices:', error);
+        setReceiptInvoicesError(
+          getApiErrorMessage(error, 'Outstanding invoices could not be loaded.'),
+        );
+      }
+    } finally {
+      if (requestId === receiptInvoiceRequestRef.current) {
+        setLoadingReceiptInvoices(false);
+      }
+    }
+  };
+
+  const selectReceiptCustomer = (customer: CustomerRecord) => {
+    setReceiptCustomerId(customer.id);
+    setSelectedReceiptCustomer(customer);
+    setCustomerSearchValue('');
+    setCustomerSuggestions([]);
+    setCustomerSearchLoading(false);
+    setCustomerSearchError('');
+    setShowCustomerSuggestions(false);
+    setActiveCustomerSuggestionIndex(-1);
+    setInvoiceAllocations({});
+    setReceiptErrors((previous) => {
+      const next = { ...previous };
+      delete next.customer;
+      delete next.allocations;
+      return next;
+    });
+    void loadReceiptOutstandingInvoices(customer.id);
+  };
+
+  useEffect(() => {
+    const searchTerm = customerSearchValue.trim();
+    if (searchTerm.length < 2) return;
+
+    let active = true;
+    const timeout = window.setTimeout(async () => {
+      try {
+        const response = await api.get('/customers', {
+          params: { search: searchTerm, page: 1, limit: 10 },
+        });
+        if (!Array.isArray(response.data?.data)) {
+          throw new Error('Customer search response has an invalid structure.');
+        }
+        if (active) {
+          setCustomerSuggestions(response.data.data);
+          setActiveCustomerSuggestionIndex(-1);
+        }
+      } catch (error) {
+        if (active) {
+          console.error('Failed to search customers for receipt:', error);
+          setCustomerSearchError(
+            getApiErrorMessage(error, 'Customers could not be searched.'),
+          );
+        }
+      } finally {
+        if (active) setCustomerSearchLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [customerSearchValue]);
+
+  useEffect(() => {
+    const closeSuggestionsOutside = (event: PointerEvent) => {
+      if (
+        customerSearchContainerRef.current &&
+        !customerSearchContainerRef.current.contains(event.target as Node)
+      ) {
+        setShowCustomerSuggestions(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', closeSuggestionsOutside);
+    return () =>
+      document.removeEventListener('pointerdown', closeSuggestionsOutside);
+  }, []);
+
   // Filter invoices for selected customer for receipt modal
-  const customerUnpaidInvoices = invoices.filter(
-    (inv) => inv.customer_id === receiptCustomerId && Number(inv.balance_due) > 0,
-  );
+  const customerUnpaidInvoices = receiptOutstandingInvoices;
 
   // Auto-allocate entered receipt amount FIFO across customer's invoices (Oldest Due Date First)
   const handleAutoAllocateFIFO = () => {
@@ -390,13 +555,20 @@ export default function ReceivablesPage() {
     if (totalToDistribute > MAX_RECEIPT_AMOUNT) {
       setReceiptErrors((previous) => ({
         ...previous,
-        amount: 'Receipt amount cannot exceed ₹5,00,000.',
+        amount: 'Maximum receipt amount allowed is ₹50,00,000.',
+      }));
+      return;
+    }
+    if (!RUPEE_AMOUNT_PATTERN.test(receiptAmount)) {
+      setReceiptErrors((previous) => ({
+        ...previous,
+        amount: 'Receipt amount must have no more than 2 decimal places.',
       }));
       return;
     }
 
     let remaining = totalToDistribute;
-    const newAllocations: { [id: string]: number } = {};
+    const newAllocations: { [id: string]: string } = {};
 
     // Sort customer unpaid invoices strictly by due date ascending (oldest first)
     const sorted = [...customerUnpaidInvoices].sort(
@@ -405,21 +577,33 @@ export default function ReceivablesPage() {
 
     for (const inv of sorted) {
       if (remaining <= 0) {
-        newAllocations[inv.id] = 0;
+        newAllocations[inv.id] = '0.00';
         continue;
       }
       const due = Number(inv.balance_due) || 0;
       const alloc = Math.min(remaining, due);
-      newAllocations[inv.id] = Number(alloc.toFixed(2));
+      newAllocations[inv.id] = Number(alloc.toFixed(2)).toFixed(2);
       remaining = Number((remaining - alloc).toFixed(2));
     }
 
     setInvoiceAllocations(newAllocations);
+    setReceiptErrors((previous) => {
+      const next = { ...previous };
+      delete next.allocations;
+      for (const invoice of customerUnpaidInvoices) {
+        delete next[`allocation-${invoice.id}`];
+      }
+      return next;
+    });
   };
 
   // Open Record Receipt Modal pre-configured for a specific invoice / customer
-  const openReceiptModalForInvoice = async (inv?: InvoiceRecord) => {
+  const openReceiptModalForInvoice = async (
+    inv?: InvoiceRecord,
+    presetCustomer?: CustomerRecord,
+  ) => {
     receiptIdempotencyRef.current = null;
+    setReceiptNumber('');
     let financialYear: ActiveFinancialYear | null = null;
     let financialYearError = '';
     try {
@@ -446,11 +630,34 @@ export default function ReceivablesPage() {
     setReceiptDate(receiptDateValue);
     setReceiptErrors(financialYearError ? { date: financialYearError } : {});
     if (inv) {
-      setReceiptCustomerId(inv.customer_id);
+      const customer =
+        customers.find((item) => item.id === inv.customer_id) || {
+          id: inv.customer_id,
+          name: inv.customer_name || '',
+        };
+      selectReceiptCustomer(customer);
       setReceiptAmount(String(inv.balance_due || ''));
       setReceiptRemarks(`Payment for Invoice ${inv.invoice_number}`);
-      setInvoiceAllocations({ [inv.id]: Number(inv.balance_due) });
+      setInvoiceAllocations({
+        [inv.id]: (Number(inv.balance_due) || 0).toFixed(2),
+      });
+    } else if (presetCustomer) {
+      selectReceiptCustomer(presetCustomer);
+      setReceiptAmount('');
+      setReceiptRemarks('');
     } else {
+      receiptInvoiceRequestRef.current += 1;
+      setReceiptCustomerId('');
+      setSelectedReceiptCustomer(null);
+      setCustomerSearchValue('');
+      setCustomerSuggestions([]);
+      setCustomerSearchLoading(false);
+      setCustomerSearchError('');
+      setShowCustomerSuggestions(false);
+      setActiveCustomerSuggestionIndex(-1);
+      setReceiptOutstandingInvoices([]);
+      setLoadingReceiptInvoices(false);
+      setReceiptInvoicesError('');
       setInvoiceAllocations({});
       setReceiptAmount('');
       setReceiptRemarks('');
@@ -521,7 +728,29 @@ export default function ReceivablesPage() {
     }
   };
 
-  const printReceipt = () => window.print();
+  const printReceipt = () => {
+    try {
+      window.print();
+    } catch (error: unknown) {
+      alert(
+        error instanceof Error ? error.message : 'Unable to print the receipt.',
+      );
+    }
+  };
+
+  const printCustomerStatement = async () => {
+    try {
+      await printElementWithCompanyPdfFooter(
+        document.getElementById('printable-customer-ledger-receivables'),
+      );
+    } catch (error: unknown) {
+      alert(
+        error instanceof Error
+          ? error.message
+          : 'Unable to print the customer statement.',
+      );
+    }
+  };
 
   const clearReceiptError = (field: string) => {
     setReceiptErrors((previous) => {
@@ -533,22 +762,94 @@ export default function ReceivablesPage() {
 
   const fetchTabCustomerLedger = async (customerId: string) => {
     if (!customerId) return;
+    const requestId = ++ledgerRequestRef.current;
     setTabLedgerLoading(true);
     setTabLedgerData(null);
+    setTabLedgerError('');
     try {
       const response = await api.get(`/customers/${customerId}/ledger`);
       const ledger = response.data?.data;
       if (!ledger || typeof ledger !== 'object' || !Array.isArray(ledger.ledger)) {
         throw new Error('Customer ledger response has an invalid structure.');
       }
-      setTabLedgerData(ledger);
+      if (requestId === ledgerRequestRef.current) {
+        setTabLedgerData(ledger);
+      }
     } catch (err: unknown) {
       console.error('Failed to load tab customer ledger:', err);
-      alert(getApiErrorMessage(err, 'Customer ledger could not be loaded.'));
+      if (requestId === ledgerRequestRef.current) {
+        setTabLedgerError(
+          getApiErrorMessage(err, 'Customer ledger could not be loaded.'),
+        );
+      }
     } finally {
-      setTabLedgerLoading(false);
+      if (requestId === ledgerRequestRef.current) {
+        setTabLedgerLoading(false);
+      }
     }
   };
+
+  const selectLedgerCustomer = (customer: CustomerRecord) => {
+    setSelectedLedgerCustomerId(customer.id);
+    setSelectedLedgerCustomer(customer);
+    setLedgerCustomerSearchValue('');
+    setLedgerCustomerSuggestions([]);
+    setLedgerCustomerSearchLoading(false);
+    setLedgerCustomerSearchError('');
+    setShowLedgerCustomerSuggestions(false);
+    setActiveLedgerCustomerSuggestionIndex(-1);
+    void fetchTabCustomerLedger(customer.id);
+  };
+
+  useEffect(() => {
+    const searchTerm = ledgerCustomerSearchValue.trim();
+    if (searchTerm.length < 2) return;
+
+    let active = true;
+    const timeout = window.setTimeout(async () => {
+      try {
+        const response = await api.get('/customers', {
+          params: { search: searchTerm, page: 1, limit: 10 },
+        });
+        if (!Array.isArray(response.data?.data)) {
+          throw new Error('Customer search response has an invalid structure.');
+        }
+        if (active) {
+          setLedgerCustomerSuggestions(response.data.data);
+          setActiveLedgerCustomerSuggestionIndex(-1);
+        }
+      } catch (error) {
+        if (active) {
+          console.error('Failed to search customers for customer ledger:', error);
+          setLedgerCustomerSearchError(
+            getApiErrorMessage(error, 'Customers could not be searched.'),
+          );
+        }
+      } finally {
+        if (active) setLedgerCustomerSearchLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [ledgerCustomerSearchValue]);
+
+  useEffect(() => {
+    const closeSuggestionsOutside = (event: PointerEvent) => {
+      if (
+        ledgerCustomerSearchContainerRef.current &&
+        !ledgerCustomerSearchContainerRef.current.contains(event.target as Node)
+      ) {
+        setShowLedgerCustomerSuggestions(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', closeSuggestionsOutside);
+    return () =>
+      document.removeEventListener('pointerdown', closeSuggestionsOutside);
+  }, []);
 
   // Open Invoice Payments History Modal (Multiple payments for 1 invoice)
   const openInvoicePaymentsModal = async (inv: InvoiceRecord) => {
@@ -569,12 +870,63 @@ export default function ReceivablesPage() {
     }
   };
 
+  const getReceiptDuplicateError = async (value: string): Promise<string> => {
+    const normalized = value.trim();
+    if (!normalized) return '';
+    const response = await api.get('/receipts/validate-receipt-number', {
+      params: { receipt_number: normalized },
+    });
+    const duplicate = response.data?.data?.duplicate;
+    if (typeof duplicate !== 'boolean') {
+      throw new Error('Receipt ID duplicate response is invalid.');
+    }
+    return duplicate
+      ? `Receipt ID ${normalized} is already registered. Please enter a different Receipt ID.`
+      : '';
+  };
+
+  const applyReceiptDuplicateError = (message: string) => {
+    setReceiptErrors((previous) => {
+      const next = { ...previous };
+      if (message) next.receiptNumber = message;
+      else if (next.receiptNumber?.includes('already registered')) {
+        delete next.receiptNumber;
+      }
+      return next;
+    });
+  };
+
+  const scheduleReceiptDuplicateCheck = (
+    value: string,
+    delay = 350,
+  ) => {
+    receiptDuplicateRequestRef.current += 1;
+    const requestId = receiptDuplicateRequestRef.current;
+    if (receiptDuplicateTimerRef.current) {
+      clearTimeout(receiptDuplicateTimerRef.current);
+    }
+    receiptDuplicateTimerRef.current = setTimeout(async () => {
+      try {
+        const message = await getReceiptDuplicateError(value);
+        if (requestId !== receiptDuplicateRequestRef.current) return;
+        applyReceiptDuplicateError(message);
+      } catch (error: unknown) {
+        if (requestId !== receiptDuplicateRequestRef.current) return;
+        console.error('Unable to validate Receipt ID:', error);
+      }
+    }, delay);
+  };
+
   // Handle Create Receipt Submit
   const handleRecordReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
     const amountVal = Number(receiptAmount);
     const errors: Record<string, string> = {};
-    if (!receiptCustomerId) {
+    if (
+      !receiptCustomerId ||
+      !selectedReceiptCustomer ||
+      selectedReceiptCustomer.id !== receiptCustomerId
+    ) {
       errors.customer = 'Please select a customer.';
     }
     if (!receiptDate) {
@@ -588,7 +940,9 @@ export default function ReceivablesPage() {
     if (!receiptAmount || !Number.isFinite(amountVal) || amountVal <= 0) {
       errors.amount = 'Please enter a receipt amount greater than zero.';
     } else if (amountVal > MAX_RECEIPT_AMOUNT) {
-      errors.amount = 'Receipt amount cannot exceed ₹5,00,000.';
+      errors.amount = 'Maximum receipt amount allowed is ₹50,00,000.';
+    } else if (!RUPEE_AMOUNT_PATTERN.test(receiptAmount)) {
+      errors.amount = 'Receipt amount must have no more than 2 decimal places.';
     }
     if (!receiptPaymentMode) errors.mode = 'Please select a payment mode.';
     if (!receiptAccountId) errors.account = 'Please select a receiving account.';
@@ -601,18 +955,66 @@ export default function ReceivablesPage() {
     }
 
     // Build allocations array
-    const allocations = Object.entries(invoiceAllocations)
-      .filter(([, amt]) => Number(amt) > 0)
-      .map(([invId, amt]) => ({
-        invoice_id: invId,
-        allocated_amount: Number(amt),
-      }));
+    const allocations: { invoice_id: string; allocated_amount: number }[] = [];
+    let totalAllocated = 0;
+    let allocationError = '';
+    for (const [invoiceId, rawAmount] of Object.entries(invoiceAllocations)) {
+      if (rawAmount === '') continue;
+      const allocationAmount = Number(rawAmount);
+      if (
+        !Number.isFinite(allocationAmount) ||
+        allocationAmount < 0 ||
+        !RUPEE_AMOUNT_PATTERN.test(rawAmount)
+      ) {
+        allocationError =
+          'Allocation amounts must be non-negative and have no more than 2 decimal places.';
+        break;
+      }
+      if (allocationAmount > MAX_RECEIPT_AMOUNT) {
+        allocationError = 'Maximum allocation amount allowed is ₹50,00,000.';
+        break;
+      }
+      const invoice = customerUnpaidInvoices.find((item) => item.id === invoiceId);
+      if (!invoice || allocationAmount > Number(invoice.balance_due)) {
+        allocationError = `Allocation cannot exceed the outstanding balance of invoice ${invoice?.invoice_number || ''}.`;
+        break;
+      }
+      if (allocationAmount > 0) {
+        allocations.push({
+          invoice_id: invoiceId,
+          allocated_amount: allocationAmount,
+        });
+        totalAllocated += allocationAmount;
+      }
+    }
 
-    const totalAllocated = allocations.reduce((sum, a) => sum + a.allocated_amount, 0);
-    if (totalAllocated > amountVal + 0.01) {
+    if (allocationError) {
+      setReceiptErrors({ allocations: allocationError });
+      return;
+    }
+    totalAllocated = Number(totalAllocated.toFixed(2));
+    if (totalAllocated > amountVal) {
       setReceiptErrors({
         allocations: `Total allocated to invoices (₹${totalAllocated.toFixed(2)}) cannot exceed total receipt amount (₹${amountVal.toFixed(2)}).`,
       });
+      return;
+    }
+
+    if (receiptDuplicateTimerRef.current) {
+      clearTimeout(receiptDuplicateTimerRef.current);
+      receiptDuplicateTimerRef.current = null;
+    }
+    receiptDuplicateRequestRef.current += 1;
+    try {
+      const duplicateMessage = await getReceiptDuplicateError(receiptNumber);
+      if (duplicateMessage) {
+        applyReceiptDuplicateError(duplicateMessage);
+        setSubmittingReceipt(false);
+        return;
+      }
+    } catch (error: unknown) {
+      console.error('Unable to validate Receipt ID:', error);
+      setSubmittingReceipt(false);
       return;
     }
 
@@ -620,6 +1022,7 @@ export default function ReceivablesPage() {
     try {
       const receiptRequest = {
         customer_id: receiptCustomerId,
+        receipt_number: receiptNumber === '' ? undefined : receiptNumber,
         payment_date: receiptDate,
         amount: amountVal,
         payment_mode: receiptPaymentMode,
@@ -657,13 +1060,39 @@ export default function ReceivablesPage() {
 
       setShowReceiptModal(false);
       setReceiptAmount('');
+      setReceiptNumber('');
       setReceiptRefNumber('');
       setReceiptRemarks('');
+      setReceiptCustomerId('');
+      setSelectedReceiptCustomer(null);
+      setCustomerSearchValue('');
+      setReceiptOutstandingInvoices([]);
       setInvoiceAllocations({});
       receiptIdempotencyRef.current = null;
       loadData();
     } catch (err: unknown) {
-      alert((err as RequestError).response?.data?.error?.message || 'Failed to record receipt');
+      const requestError = err as {
+        response?: {
+          status?: number;
+          data?: { message?: string; error?: { message?: string } };
+        };
+      };
+      const responseMessage =
+        requestError.response?.data?.error?.message ||
+        requestError.response?.data?.message ||
+        getApiErrorMessage(err, 'Failed to record receipt');
+      if (
+        requestError.response?.status === 409 &&
+        typeof responseMessage === 'string'
+      ) {
+        applyReceiptDuplicateError(
+          responseMessage.includes('Receipt ID')
+            ? responseMessage
+            : `Receipt ID ${receiptNumber.trim()} is already registered. Please enter a different Receipt ID.`,
+        );
+        return;
+      }
+      alert(getApiErrorMessage(err, 'Failed to record receipt'));
     } finally {
       setSubmittingReceipt(false);
     }
@@ -674,14 +1103,41 @@ export default function ReceivablesPage() {
     e.preventDefault();
     if (!selectedAdvanceReceipt) return;
 
-    const allocations = Object.entries(advanceAllocations)
-      .filter(([, amt]) => Number(amt) > 0)
-      .map(([invId, amt]) => ({
-        invoice_id: invId,
-        allocated_amount: Number(amt),
-      }));
+    const allocations: { invoice_id: string; allocated_amount: number }[] = [];
+    const allocationErrors: Record<string, string> = {};
+    for (const [invoiceId, rawAmount] of Object.entries(advanceAllocations)) {
+      if (rawAmount === '') continue;
+      const amount = Number(rawAmount);
+      const invoice = invoices.find((item) => item.id === invoiceId);
+      if (
+        !Number.isFinite(amount) ||
+        amount < 0 ||
+        !RUPEE_AMOUNT_PATTERN.test(rawAmount)
+      ) {
+        allocationErrors[invoiceId] =
+          'Enter a non-negative amount with no more than 2 decimal places.';
+      } else if (amount > MAX_RECEIPT_AMOUNT) {
+        allocationErrors[invoiceId] =
+          'Maximum allocation amount allowed is ₹50,00,000.';
+      } else if (
+        !invoice ||
+        amount > Number(invoice.balance_due) ||
+        amount > Number(selectedAdvanceReceipt.unallocated_amount)
+      ) {
+        allocationErrors[invoiceId] =
+          'Allocation cannot exceed the invoice balance due or available advance.';
+      } else if (amount > 0) {
+        allocations.push({ invoice_id: invoiceId, allocated_amount: amount });
+      }
+    }
+    setAdvanceAllocationErrors(allocationErrors);
+    if (Object.keys(allocationErrors).length > 0) {
+      return;
+    }
 
-    const totalAlloc = allocations.reduce((sum, a) => sum + a.allocated_amount, 0);
+    const totalAlloc = Number(
+      allocations.reduce((sum, a) => sum + a.allocated_amount, 0).toFixed(2),
+    );
     const available = Number(selectedAdvanceReceipt.unallocated_amount) || 0;
 
     if (allocations.length === 0) {
@@ -705,6 +1161,7 @@ export default function ReceivablesPage() {
       setShowAllocateModal(false);
       setSelectedAdvanceReceipt(null);
       setAdvanceAllocations({});
+      setAdvanceAllocationErrors({});
       loadData();
     } catch (err: unknown) {
       alert((err as RequestError).response?.data?.error?.message || 'Failed to allocate advance');
@@ -763,6 +1220,8 @@ export default function ReceivablesPage() {
     above90: 0,
     total_outstanding: 0,
     total_advances: 0,
+    new_receivables: 0,
+    existing_receivables: 0,
   };
 
   const totalOverdue =
@@ -771,6 +1230,16 @@ export default function ReceivablesPage() {
     Number(summary.days61_90 || 0) +
     Number(summary.above90 || 0);
 
+  const filteredTabLedgerRows = useMemo(
+    () =>
+      filterCustomerLedgerRows(
+        tabLedgerData?.ledger || [],
+        ledgerStartDate,
+        ledgerEndDate,
+      ),
+    [tabLedgerData?.ledger, ledgerStartDate, ledgerEndDate],
+  );
+
   // Filter Outstanding Invoices
   const filteredInvoices = invoices.filter((inv) => {
     const matchesSearch =
@@ -778,7 +1247,11 @@ export default function ReceivablesPage() {
       inv.customer_name?.toLowerCase().includes(searchTerm.toLowerCase());
     const matchesCust = customerFilter === 'ALL' || inv.customer_id === customerFilter;
     const matchesBucket = bucketFilter === 'ALL' || inv.ageing_bucket === bucketFilter;
-    return matchesSearch && matchesCust && matchesBucket;
+    const matchesReceivableType =
+      invoiceReceivablesFilter === 'ALL' ||
+      isNewInvoiceNumber(inv.invoice_number) ===
+        (invoiceReceivablesFilter === 'NEW');
+    return matchesSearch && matchesCust && matchesBucket && matchesReceivableType;
   });
 
   // Filter Receipts
@@ -789,7 +1262,12 @@ export default function ReceivablesPage() {
       r.reference_number?.toLowerCase().includes(searchTerm.toLowerCase());
     const matchesCust = customerFilter === 'ALL' || r.customer_id === customerFilter;
     const matchesStatus = statusFilter === 'ALL' || r.status === statusFilter;
-    return matchesSearch && matchesCust && matchesStatus;
+    return (
+      matchesSearch &&
+      matchesCust &&
+      matchesStatus &&
+      receiptMatchesReceivablesFilter(r, receiptReceivablesFilter)
+    );
   });
 
   // Filter Customer Ageing
@@ -903,52 +1381,76 @@ export default function ReceivablesPage() {
 
         <div className="w-full max-w-7xl space-y-6 p-4 sm:p-6 mx-auto no-print">
           {/* Top KPI Cards (SRS 4.4) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
-              <span className="text-[10px] font-bold text-[#8993a5] uppercase tracking-wider">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="min-h-10 break-words text-[10px] font-bold leading-4 tracking-wider text-[#8993a5] uppercase">
                 Total Outstanding Receivables
               </span>
-              <div className="text-xl font-bold text-[#173e48] mt-1">
+              <div className="mt-1 text-xl leading-7 font-bold text-[#173e48]">
                 {formatINR(summary.total_outstanding)}
               </div>
-              <div className="text-[11px] text-[#758195] mt-0.5">
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
                 Total pending collection from customers
               </div>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
-              <span className="text-[10px] font-bold text-[#1b9e76] uppercase tracking-wider flex items-center gap-1">
-                <Clock className="h-3 w-3" /> Current (Not Yet Due)
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="flex min-h-10 items-start gap-1 break-words text-[10px] font-bold leading-4 tracking-wider text-[#1b9e76] uppercase">
+                <Clock className="mt-0.5 h-3 w-3 shrink-0" /> Current (Not Yet Due)
               </span>
-              <div className="text-xl font-bold text-[#1b9e76] mt-1">
+              <div className="mt-1 text-xl leading-7 font-bold text-[#1b9e76]">
                 {formatINR(summary.current)}
               </div>
-              <div className="text-[11px] text-[#758195] mt-0.5">
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
                 Invoices within agreed credit payment term
               </div>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
-              <span className="text-[10px] font-bold text-[#d75a67] uppercase tracking-wider flex items-center gap-1">
-                <AlertTriangle className="h-3 w-3" /> Overdue Dues (1+ Days)
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="flex min-h-10 items-start gap-1 break-words text-[10px] font-bold leading-4 tracking-wider text-[#d75a67] uppercase">
+                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> Overdue Dues
               </span>
-              <div className="text-xl font-bold text-[#d75a67] mt-1">
+              <div className="mt-1 text-xl leading-7 font-bold text-[#d75a67]">
                 {formatINR(totalOverdue)}
               </div>
-              <div className="text-[11px] text-[#758195] mt-0.5">
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
                 Outstanding past due date commitments
               </div>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-[#e8edf3] shadow-xs">
-              <span className="text-[10px] font-bold text-[#2769d7] uppercase tracking-wider flex items-center gap-1">
-                <DollarSign className="h-3 w-3" /> Customer Advances (Liability)
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="flex min-h-10 items-start gap-1 break-words text-[10px] font-bold leading-4 tracking-wider text-[#2769d7] uppercase">
+                <DollarSign className="mt-0.5 h-3 w-3 shrink-0" /> Customer Advances (Liability)
               </span>
-              <div className="text-xl font-bold text-[#2769d7] mt-1">
+              <div className="mt-1 text-xl leading-7 font-bold text-[#2769d7]">
                 {formatINR(summary.total_advances)}
               </div>
-              <div className="text-[11px] text-[#758195] mt-0.5">
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
                 Unallocated advance payments (Account 2500)
+              </div>
+            </div>
+
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="flex min-h-10 items-start gap-1 break-words text-[10px] font-bold leading-4 tracking-wider text-[#367b80] uppercase">
+                <FileText className="mt-0.5 h-3 w-3 shrink-0" /> New Receivables
+              </span>
+              <div className="mt-1 text-xl leading-7 font-bold text-[#367b80]">
+                {formatINR(summary.new_receivables)}
+              </div>
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
+                Outstanding balance on new-format invoices
+              </div>
+            </div>
+
+            <div className="flex h-full min-h-[154px] flex-col rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs">
+              <span className="flex min-h-10 items-start gap-1 break-words text-[10px] font-bold leading-4 tracking-wider text-[#c18a2a] uppercase">
+                <History className="mt-0.5 h-3 w-3 shrink-0" /> Existing Receivables
+              </span>
+              <div className="mt-1 text-xl leading-7 font-bold text-[#c18a2a]">
+                {formatINR(summary.existing_receivables)}
+              </div>
+              <div className="mt-auto pt-3 text-[11px] leading-4 text-[#758195]">
+                Outstanding balance on legacy invoices
               </div>
             </div>
           </div>
@@ -965,16 +1467,6 @@ export default function ReceivablesPage() {
                   Statutory ageing analysis categorizing customer invoice dues by elapsed days past invoice due date
                 </p>
               </div>
-              <button
-                onClick={() => {
-                  setBucketFilter('ALL');
-                  setInvoiceTablePage(1);
-                  setActiveTab('INVOICES');
-                }}
-                className="text-xs font-bold text-[#173e48] hover:underline"
-              >
-                View All Overdues
-              </button>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1">
@@ -1115,13 +1607,7 @@ export default function ReceivablesPage() {
               </button>
 
               <button
-                onClick={() => {
-                  setActiveTab('CUSTOMER_LEDGER');
-                  if (!selectedLedgerCustomerId && customers.length > 0) {
-                    setSelectedLedgerCustomerId(customers[0].id);
-                    fetchTabCustomerLedger(customers[0].id);
-                  }
-                }}
+                onClick={() => setActiveTab('CUSTOMER_LEDGER')}
                 className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors shrink-0 ${
                   activeTab === 'CUSTOMER_LEDGER'
                     ? 'bg-[#173e48] text-white shadow-xs'
@@ -1221,6 +1707,23 @@ export default function ReceivablesPage() {
                   </select>
                 )}
 
+                {activeTab === 'INVOICES' && (
+                  <select
+                    value={invoiceReceivablesFilter}
+                    onChange={(e) => {
+                      setInvoiceReceivablesFilter(
+                        e.target.value as ReceivablesClassificationFilter,
+                      );
+                      setInvoiceTablePage(1);
+                    }}
+                    className="px-3 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  >
+                    <option value="ALL">All Receivables</option>
+                    <option value="NEW">New Receivables</option>
+                    <option value="EXISTING">Existing Receivables</option>
+                  </select>
+                )}
+
                 {activeTab === 'RECEIPTS' && (
                   <select
                     value={statusFilter}
@@ -1235,6 +1738,23 @@ export default function ReceivablesPage() {
                     <option value="ALL">All Statuses</option>
                     <option value="POSTED">Posted</option>
                     <option value="REVERSED">Reversed</option>
+                  </select>
+                )}
+
+                {activeTab === 'RECEIPTS' && (
+                  <select
+                    value={receiptReceivablesFilter}
+                    onChange={(e) => {
+                      setReceiptReceivablesFilter(
+                        e.target.value as ReceivablesClassificationFilter,
+                      );
+                      setReceiptTablePage(1);
+                    }}
+                    className="px-3 py-2 bg-[#f6f8fb] rounded-lg border border-[#e8edf3] text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 focus:ring-[#367b80]"
+                  >
+                    <option value="ALL">All Receipts</option>
+                    <option value="NEW">New Receivables</option>
+                    <option value="EXISTING">Existing Receivables</option>
                   </select>
                 )}
               </div>
@@ -1566,8 +2086,14 @@ export default function ReceivablesPage() {
                             <div className="flex justify-center gap-1.5">
                               <button
                                 onClick={() => {
-                                  setSelectedLedgerCustomerId(c.customer_id);
-                                  fetchTabCustomerLedger(c.customer_id);
+                                  const customer = customers.find(
+                                    (item) => item.id === c.customer_id,
+                                  ) || {
+                                    id: c.customer_id,
+                                    name: c.customer_name || '',
+                                    gstin: c.gstin,
+                                  };
+                                  selectLedgerCustomer(customer);
                                   setActiveTab('CUSTOMER_LEDGER');
                                 }}
                                 className="px-2.5 py-1 rounded-md border border-[#e8edf3] bg-white text-[#173e48] text-[11px] font-bold"
@@ -1576,8 +2102,15 @@ export default function ReceivablesPage() {
                               </button>
                               <button
                                 onClick={() => {
-                                  setReceiptCustomerId(c.customer_id);
-                                  openReceiptModalForInvoice();
+                                  const customer = customers.find(
+                                    (item) => item.id === c.customer_id,
+                                  );
+                                  if (customer) {
+                                    void openReceiptModalForInvoice(
+                                      undefined,
+                                      customer,
+                                    );
+                                  }
                                 }}
                                 className="px-2.5 py-1 rounded-md bg-[#173e48] hover:bg-[#2059bd] text-white text-[11px] font-bold"
                               >
@@ -1615,27 +2148,152 @@ export default function ReceivablesPage() {
                   <label className="block text-[10px] font-bold text-[#8993a5] uppercase tracking-wider mb-1">
                     Select Customer for Detailed Subsidiary Ledger:
                   </label>
-                  <select
-                    value={selectedLedgerCustomerId}
-                    onChange={(e) => {
-                      setSelectedLedgerCustomerId(e.target.value);
-                      fetchTabCustomerLedger(e.target.value);
-                    }}
-                    className="w-full sm:w-80 px-3 py-2 rounded-lg border border-[#e8edf3] bg-[#f6f8fb] text-xs font-bold text-[#17223a] focus:ring-1 focus:ring-[#367b80]"
+                  <div
+                    className="relative w-full sm:w-80"
+                    ref={ledgerCustomerSearchContainerRef}
                   >
-                    <option value="">-- Choose Customer --</option>
-                    {customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.gstin ? `(${c.gstin})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    <input
+                      type="text"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={showLedgerCustomerSuggestions}
+                      aria-controls="ledger-customer-suggestions"
+                      aria-activedescendant={
+                        activeLedgerCustomerSuggestionIndex >= 0
+                          ? `ledger-customer-suggestion-${activeLedgerCustomerSuggestionIndex}`
+                          : undefined
+                      }
+                      autoComplete="off"
+                      placeholder="Search customer..."
+                      value={
+                        selectedLedgerCustomer?.name ?? ledgerCustomerSearchValue
+                      }
+                      onFocus={() => {
+                        if (!selectedLedgerCustomer) {
+                          setShowLedgerCustomerSuggestions(true);
+                        }
+                      }}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        ledgerRequestRef.current += 1;
+                        setSelectedLedgerCustomerId('');
+                        setSelectedLedgerCustomer(null);
+                        setTabLedgerData(null);
+                        setTabLedgerLoading(false);
+                        setTabLedgerError('');
+                        setLedgerCustomerSearchValue(value);
+                        setLedgerCustomerSuggestions([]);
+                        setLedgerCustomerSearchLoading(
+                          value.trim().length >= 2,
+                        );
+                        setLedgerCustomerSearchError('');
+                        setShowLedgerCustomerSuggestions(true);
+                        setActiveLedgerCustomerSuggestionIndex(-1);
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === 'ArrowDown' &&
+                          ledgerCustomerSuggestions.length > 0
+                        ) {
+                          event.preventDefault();
+                          setShowLedgerCustomerSuggestions(true);
+                          setActiveLedgerCustomerSuggestionIndex((current) =>
+                            current >= ledgerCustomerSuggestions.length - 1
+                              ? 0
+                              : current + 1,
+                          );
+                        } else if (
+                          event.key === 'ArrowUp' &&
+                          ledgerCustomerSuggestions.length > 0
+                        ) {
+                          event.preventDefault();
+                          setActiveLedgerCustomerSuggestionIndex((current) =>
+                            current <= 0
+                              ? ledgerCustomerSuggestions.length - 1
+                              : current - 1,
+                          );
+                        } else if (
+                          event.key === 'Enter' &&
+                          showLedgerCustomerSuggestions
+                        ) {
+                          event.preventDefault();
+                          const customer =
+                            ledgerCustomerSuggestions[
+                              activeLedgerCustomerSuggestionIndex
+                            ];
+                          if (customer) selectLedgerCustomer(customer);
+                        } else if (event.key === 'Escape') {
+                          setShowLedgerCustomerSuggestions(false);
+                        }
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-[#e8edf3] bg-[#f6f8fb] text-xs font-bold text-[#17223a] focus:ring-1 focus:ring-[#367b80]"
+                    />
+                    {showLedgerCustomerSuggestions && (
+                      <div
+                        id="ledger-customer-suggestions"
+                        role="listbox"
+                        className="absolute z-40 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-[#e8edf3] bg-white py-1 shadow-lg"
+                      >
+                        {ledgerCustomerSearchValue.trim().length < 2 ? (
+                          <div className="px-3 py-2 text-[11px] text-[#758195]">
+                            Type at least 2 characters to search.
+                          </div>
+                        ) : ledgerCustomerSearchLoading ? (
+                          <div
+                            role="status"
+                            className="flex items-center gap-2 px-3 py-2 text-[11px] text-[#758195]"
+                          >
+                            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[#367b80] border-t-transparent" />
+                            Searching customers...
+                          </div>
+                        ) : ledgerCustomerSearchError ? (
+                          <div
+                            role="alert"
+                            className="px-3 py-2 text-[11px] text-[#d75a67]"
+                          >
+                            {ledgerCustomerSearchError}
+                          </div>
+                        ) : ledgerCustomerSuggestions.length === 0 ? (
+                          <div className="px-3 py-2 text-[11px] text-[#758195]">
+                            No customers found.
+                          </div>
+                        ) : (
+                          ledgerCustomerSuggestions.map((customer, index) => (
+                            <button
+                              key={customer.id}
+                              id={`ledger-customer-suggestion-${index}`}
+                              type="button"
+                              role="option"
+                              aria-selected={
+                                index === activeLedgerCustomerSuggestionIndex
+                              }
+                              onMouseEnter={() =>
+                                setActiveLedgerCustomerSuggestionIndex(index)
+                              }
+                              onClick={() => selectLedgerCustomer(customer)}
+                              className={`block w-full px-3 py-2 text-left text-xs ${
+                                index === activeLedgerCustomerSuggestionIndex
+                                  ? 'bg-[#edf6f4] text-[#173e48]'
+                                  : 'text-[#17223a] hover:bg-[#f6f8fb]'
+                              }`}
+                            >
+                              {customer.name} —{' '}
+                              {customer.gstin
+                                ? `GSTIN: ${customer.gstin}`
+                                : 'Unregistered (B2C)'}
+                              {customer.state ? ` (${customer.state})` : ''}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {tabLedgerData && (
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => window.print()}
+                      onClick={printCustomerStatement}
                       className="no-print flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#173e48] text-white text-xs font-bold hover:bg-[#2059bd] shadow-xs"
                     >
                       <Printer className="h-4 w-4" />
@@ -1649,141 +2307,200 @@ export default function ReceivablesPage() {
                 <div className="bg-white p-12 rounded-xl border border-[#e8edf3] text-center text-xs text-[#758195]">
                   Loading customer ledger entries...
                 </div>
-              ) : !tabLedgerData ? (
+              ) : tabLedgerError ? (
+                <div
+                  role="alert"
+                  className="bg-white p-12 rounded-xl border border-[#f8bcc4] text-center text-xs text-[#d75a67]"
+                >
+                  {tabLedgerError}
+                </div>
+              ) : !selectedLedgerCustomerId || !tabLedgerData ? (
                 <div className="bg-white p-12 rounded-xl border border-[#e8edf3] text-center text-xs text-[#758195]">
                   Please select a customer above to view their invoices, payment receipts, and running balance ledger.
                 </div>
               ) : (
                 <div
                   id="printable-customer-ledger-receivables"
-                  className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-xs p-6 space-y-6"
+                  className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-xs p-6 space-y-5"
                 >
-                  {/* Statement Header */}
-                  <div className="flex justify-between items-start border-b border-[#e8edf3] pb-4">
-                    <div>
-                      <div className="text-lg font-black tracking-tight text-[#173e48]">
-                        DUROZEN TECHNOLOGIES PRIVATE LIMITED
-                      </div>
-                      <div className="text-[#758195] text-xs mt-1">
-                        123 Tech Park, Anna Salai, Chennai, Tamil Nadu - 600002
-                      </div>
-                      <div className="text-xs text-[#17223a] font-semibold mt-0.5">
-                        GSTIN: 33AABCD1234E1Z5 • State Code: 33
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <span className="px-3 py-1 rounded bg-[#173e48] text-white text-[11px] font-extrabold uppercase tracking-wider">
-                        CUSTOMER STATEMENT OF ACCOUNT
+                  <div className="p-4 bg-[#f6f8fb] rounded-xl border border-[#e8edf3]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold text-[#173e48] bg-white px-2 py-0.5 rounded text-xs border border-[#173e48]/20">
+                        {tabLedgerData.customer?.customer_code || tabLedgerData.customer?.id}
                       </span>
-                      <div className="text-xs text-[#758195] mt-1.5">
-                        Generated when printed
-                      </div>
+                      {tabLedgerData.customer?.state && (
+                        <span className="text-xs text-[#758195]">
+                          {tabLedgerData.customer.state}
+                          {tabLedgerData.customer.state_code
+                            ? ` (${tabLedgerData.customer.state_code})`
+                            : ''}
+                        </span>
+                      )}
+                      {tabLedgerData.customer?.status && (
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                            tabLedgerData.customer.status === 'ACTIVE'
+                              ? 'bg-[#edf6f4] text-[#1b9e76]'
+                              : 'bg-[#fff0f0] text-[#d75a67]'
+                          }`}
+                        >
+                          {tabLedgerData.customer.status}
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-xl font-bold text-[#17223a] mt-2">
+                      {tabLedgerData.customer?.name}
+                    </h2>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#758195] mt-1.5">
+                      {tabLedgerData.customer?.mobile && (
+                        <span className="flex items-center gap-1 font-mono">
+                          <Phone className="h-3.5 w-3.5 text-[#8993a5]" />
+                          {tabLedgerData.customer.mobile}
+                        </span>
+                      )}
+                      {tabLedgerData.customer?.business_name && (
+                        <span>{tabLedgerData.customer.business_name}</span>
+                      )}
+                      {tabLedgerData.customer?.email && (
+                        <span>{tabLedgerData.customer.email}</span>
+                      )}
+                      {tabLedgerData.customer?.gstin && (
+                        <span className="font-mono text-[#173e48] font-bold">
+                          GSTIN: {tabLedgerData.customer.gstin}
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  {/* Customer Information Strip */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#fbfcfd] p-4 rounded-lg border border-[#e8edf3] text-xs">
-                    <div>
-                      <div className="text-[10px] font-bold text-[#8993a5] uppercase">Customer Master:</div>
-                      <div className="font-bold text-sm text-[#17223a] mt-0.5">
-                        {tabLedgerData.customer?.name}
-                      </div>
-                      <div className="text-[#758195]">{tabLedgerData.customer?.billing_address || 'Address on file'}</div>
-                      <div className="font-semibold text-[#17223a]">
-                        GSTIN: <span className="font-mono">{tabLedgerData.customer?.gstin || 'Unregistered / B2C'}</span>
-                      </div>
-                    </div>
-                    <div className="sm:text-right space-y-1">
-                      <div className="text-[10px] font-bold text-[#8993a5] uppercase">Account Summary:</div>
-                      <div>
-                        <span className="text-[#758195]">Customer Code:</span>{' '}
-                        <span className="font-mono font-bold">{tabLedgerData.customer?.customer_code || tabLedgerData.customer?.id}</span>
-                      </div>
-                      <div>
-                        <span className="text-[#758195]">State:</span>{' '}
-                        <span className="font-medium">{tabLedgerData.customer?.state || 'Tamil Nadu'}</span>
-                      </div>
-                      <div>
-                        <span className="text-[#758195]">Net Current Balance Due:</span>{' '}
-                        <span className="font-bold text-sm text-[#173e48]">{formatINR(tabLedgerData.summary?.outstanding_balance)}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 4 Financial KPI Cards */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div className="p-3 rounded-lg bg-[#f6f8fb] border border-[#e8edf3]">
-                      <span className="text-[10px] uppercase font-bold text-[#8993a5] block">Opening Balance</span>
-                      <strong className="text-base font-bold text-[#17223a] block mt-0.5">
+                  <div className="customer-financial-kpis grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 bg-[#173e48] text-white rounded-xl border border-[#42636b] overflow-hidden">
+                    <div className="p-3.5 border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Opening Balance</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {formatINR(tabLedgerData.summary?.opening_balance)}
                       </strong>
                     </div>
-                    <div className="p-3 rounded-lg bg-[#edf6f4] border border-[#cbe4dd]">
-                      <span className="text-[10px] uppercase font-bold text-[#173e48] block">Total Invoiced</span>
-                      <strong className="text-base font-bold text-[#173e48] block mt-0.5">
+                    <div className="p-3.5 border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Total Invoiced</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {formatINR(tabLedgerData.summary?.total_invoiced)}
                       </strong>
                     </div>
-                    <div className="p-3 rounded-lg bg-[#e9f1ff] border border-[#cbdcf8]">
-                      <span className="text-[10px] uppercase font-bold text-[#2769d7] block">Total Receipts Paid</span>
-                      <strong className="text-base font-bold text-[#2769d7] block mt-0.5">
+                    <div className="p-3.5 border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Total Receipts</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {formatINR(tabLedgerData.summary?.total_paid)}
                       </strong>
                     </div>
-                    <div className="p-3 rounded-lg bg-[#fff4df] border border-[#fae5be]">
-                      <span className="text-[10px] uppercase font-bold text-[#c18a2a] block">Net Outstanding</span>
-                      <strong className="text-base font-bold text-[#c18a2a] block mt-0.5">
+                    <div className="p-3.5 border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Net Outstanding</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
                         {formatINR(tabLedgerData.summary?.outstanding_balance)}
+                      </strong>
+                    </div>
+                    <div className="p-3.5 border-t sm:border-t-0 sm:border-r border-[#42636b]">
+                      <span className="text-[10px] text-[#bfd1d1] uppercase font-bold block">Unadjusted Customer Advance</span>
+                      <strong className="text-lg font-bold text-white block mt-0.5">
+                        {formatINR(tabLedgerData.summary?.unallocated_advances)}
                       </strong>
                     </div>
                   </div>
 
-                  {/* Chronological Statement Ledger Table */}
-                  <div className="border border-[#e8edf3] rounded-lg overflow-hidden">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#f6f8fb] text-[#8993a5] uppercase text-[10px] font-bold border-b border-[#e8edf3]">
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-[#17223a]">Customer Ledger Statement</h3>
+                        <p className="text-[11px] text-[#8993a5]">
+                          Chronological transactions with running balance. A negative balance represents customer advances, shown separately from outstanding receivables.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 bg-[#f6f8fb] px-2 py-1 rounded border border-[#e8edf3]">
+                          <Calendar className="h-3.5 w-3.5 text-[#8993a5]" />
+                          <label className="flex items-center gap-1 text-[#758195]">
+                            <span className="sr-only">From Date</span>
+                            <input
+                              type="date"
+                              aria-label="From Date"
+                              title="From Date"
+                              value={ledgerStartDate}
+                              onChange={(event) => setLedgerStartDate(event.target.value)}
+                              className="bg-transparent text-xs text-[#17223a] focus:outline-none"
+                            />
+                          </label>
+                          <span>to</span>
+                          <label className="flex items-center gap-1 text-[#758195]">
+                            <span className="sr-only">To Date</span>
+                            <input
+                              type="date"
+                              aria-label="To Date"
+                              title="To Date"
+                              value={ledgerEndDate}
+                              onChange={(event) => setLedgerEndDate(event.target.value)}
+                              className="bg-transparent text-xs text-[#17223a] focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                        {(ledgerStartDate || ledgerEndDate) && (
+                          <button
+                            onClick={() => {
+                              setLedgerStartDate('');
+                              setLedgerEndDate('');
+                            }}
+                            className="px-2 py-1 text-xs text-[#d75a67] font-semibold hover:underline"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="border border-[#e8edf3] rounded-lg overflow-x-auto">
+                      <table className="w-full text-left text-xs min-w-[850px]">
+                        <thead className="bg-[#f6f8fb] text-[#8993a5] text-[10px] uppercase font-bold">
                         <tr>
-                          <th className="p-3">Date</th>
-                          <th className="p-3">Type</th>
-                          <th className="p-3 font-mono">Reference #</th>
-                          <th className="p-3">Description</th>
-                          <th className="p-3 text-right">Debit (₹)</th>
-                          <th className="p-3 text-right">Credit (₹)</th>
-                          <th className="p-3 text-right font-bold text-[#17223a]">Running Balance</th>
+                          <th className="p-3 text-center whitespace-nowrap">Posting Date</th>
+                          <th className="p-3 text-center whitespace-nowrap">Type</th>
+                          <th className="p-3 whitespace-nowrap">Voucher #</th>
+                          <th className="p-3 whitespace-nowrap">Description</th>
+                          <th className="p-3 text-right whitespace-nowrap">Debit (₹)</th>
+                          <th className="p-3 text-right whitespace-nowrap">Credit (₹)</th>
+                          <th className="p-3 text-right font-bold whitespace-nowrap">Running Balance (₹)</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#e8edf3]">
-                        {(!tabLedgerData.ledger || tabLedgerData.ledger.length === 0) ? (
+                        {filteredTabLedgerRows.length === 0 ? (
                           <tr>
-                            <td colSpan={7} className="p-8 text-center text-[#758195]">
-                              No transactions recorded for this customer.
+                            <td colSpan={7} className="py-8 text-center text-[#8993a5]">
+                              No ledger entries match the selected filters.
                             </td>
                           </tr>
                         ) : (
-                          tabLedgerData.ledger.map((entry, idx: number) => (
-                            <tr key={`${entry.ref_number}-${idx}`} className="hover:bg-[#fbfcfd]">
-                              <td className="p-3 text-[#758195]">{formatDate(entry.date)}</td>
-                              <td className="p-3">
+                          filteredTabLedgerRows.map((entry, idx: number) => (
+                            <tr key={`${entry.ref_number}-${idx}`} className="hover:bg-[#edf6f4]/40">
+                              <td className="p-3 text-center text-[#758195] font-mono whitespace-nowrap text-xs">{formatDate(entry.date)}</td>
+                              <td className="p-3 text-center whitespace-nowrap">
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                   entry.type === 'INVOICE'
-                                    ? 'bg-[#feecef] text-[#d75a67]'
-                                    : entry.type === 'RECEIPT'
-                                    ? 'bg-[#edf6f4] text-[#1b9e76]'
-                                    : 'bg-[#fff4df] text-[#c18a2a]'
+                                    ? 'bg-[#e9f1ff] text-[#2769d7]'
+                                    : entry.type === 'CREDIT_NOTE'
+                                      ? 'bg-[#fff4e5] text-[#c18a2a]'
+                                      : entry.type === 'CUSTOMER_ADVANCE'
+                                        ? 'bg-[#fff4e5] text-[#c18a2a]'
+                                        : 'bg-[#edf6f4] text-[#1b9e76]'
                                 }`}>
-                                  {entry.type}
+                                  {entry.type === 'CUSTOMER_ADVANCE' ? 'CUSTOMER ADVANCE' : entry.type}
                                 </span>
                               </td>
                               <td className="p-3 font-mono font-bold text-[#173e48]">{entry.ref_number}</td>
                               <td className="p-3 text-[#17223a]">{entry.description}</td>
-                              <td className="p-3 text-right font-semibold text-[#d75a67]">
-                                {entry.debit > 0 ? formatINR(entry.debit) : '-'}
+                              <td className="p-3 text-right font-medium text-[#17223a]">
+                                {Number(entry.debit) > 0 ? formatINR(entry.debit) : '-'}
                               </td>
-                              <td className="p-3 text-right font-semibold text-[#1b9e76]">
-                                {entry.credit > 0 ? formatINR(entry.credit) : '-'}
+                              <td className="p-3 text-right font-medium text-[#1b9e76]">
+                                {Number(entry.credit) > 0 ? formatINR(entry.credit) : '-'}
                               </td>
-                              <td className="p-3 text-right font-bold text-[#17223a]">
-                                {formatINR(entry.running_balance)}
+                              <td className="p-3 text-right font-bold text-[#173e48]">
+                                {formatCustomerLedgerBalance(entry.running_balance)}
                               </td>
                             </tr>
                           ))
@@ -1791,17 +2508,6 @@ export default function ReceivablesPage() {
                       </tbody>
                     </table>
                   </div>
-
-                  {/* Signatory Footer */}
-                  <div className="pt-6 flex justify-between items-end border-t border-[#e8edf3] text-[11px] text-[#758195] avoid-break">
-                    <div>
-                      <div>This is a computer-generated official customer statement of account.</div>
-                      <div className="text-[10px] mt-0.5">Subject to Chennai jurisdiction.</div>
-                    </div>
-                    <div className="text-center space-y-6">
-                      <div className="font-bold text-[#173e48]">For DUROZEN TECHNOLOGIES PVT. LTD.</div>
-                      <div className="border-t border-[#758195]/40 pt-1 text-[10px]">Authorized Signatory</div>
-                    </div>
                   </div>
                 </div>
               )}
@@ -1833,31 +2539,148 @@ export default function ReceivablesPage() {
 
               <form onSubmit={handleRecordReceipt} className="space-y-4 text-xs">
                 {/* Header Inputs */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div
+                    className="relative"
+                    ref={customerSearchContainerRef}
+                  >
                     <label className="block font-bold text-[#17223a] mb-1">
                       Customer <span className="text-[#d75a67]">*</span>
                     </label>
-                    <select
-                      value={receiptCustomerId}
+                    <input
+                      type="text"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={showCustomerSuggestions}
+                      aria-controls="receipt-customer-suggestions"
+                      aria-activedescendant={
+                        activeCustomerSuggestionIndex >= 0
+                          ? `receipt-customer-suggestion-${activeCustomerSuggestionIndex}`
+                          : undefined
+                      }
+                      autoComplete="off"
+                      placeholder="Search customer..."
+                      value={selectedReceiptCustomer?.name ?? customerSearchValue}
+                      onFocus={() => {
+                        if (!selectedReceiptCustomer) {
+                          setShowCustomerSuggestions(true);
+                        }
+                      }}
                       onChange={(e) => {
-                        setReceiptCustomerId(e.target.value);
+                        const value = e.target.value;
+                        receiptInvoiceRequestRef.current += 1;
+                        setReceiptCustomerId('');
+                        setSelectedReceiptCustomer(null);
+                        setCustomerSearchValue(value);
+                        setCustomerSuggestions([]);
+                        setCustomerSearchLoading(value.trim().length >= 2);
+                        setCustomerSearchError('');
+                        setShowCustomerSuggestions(true);
+                        setActiveCustomerSuggestionIndex(-1);
+                        setReceiptOutstandingInvoices([]);
+                        setLoadingReceiptInvoices(false);
+                        setReceiptInvoicesError('');
                         setInvoiceAllocations({});
                         clearReceiptError('customer');
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === 'ArrowDown' &&
+                          customerSuggestions.length > 0
+                        ) {
+                          event.preventDefault();
+                          setShowCustomerSuggestions(true);
+                          setActiveCustomerSuggestionIndex((current) =>
+                            current >= customerSuggestions.length - 1
+                              ? 0
+                              : current + 1,
+                          );
+                        } else if (
+                          event.key === 'ArrowUp' &&
+                          customerSuggestions.length > 0
+                        ) {
+                          event.preventDefault();
+                          setActiveCustomerSuggestionIndex((current) =>
+                            current <= 0
+                              ? customerSuggestions.length - 1
+                              : current - 1,
+                          );
+                        } else if (
+                          event.key === 'Enter' &&
+                          showCustomerSuggestions
+                        ) {
+                          event.preventDefault();
+                          const customer =
+                            customerSuggestions[activeCustomerSuggestionIndex];
+                          if (customer) selectReceiptCustomer(customer);
+                        } else if (event.key === 'Escape') {
+                          setShowCustomerSuggestions(false);
+                        }
                       }}
                       className={`w-full px-3 py-2 rounded-lg border focus:ring-1 text-xs font-semibold text-[#17223a] ${
                         receiptErrors.customer
                           ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-[#d75a67]'
                           : 'border-[#e8edf3] focus:ring-[#367b80]'
                       }`}
-                    >
-                      <option value="">-- Select Customer --</option>
-                      {customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} {c.gstin ? `(${c.gstin})` : ''}
-                        </option>
-                      ))}
-                    </select>
+                    />
+                    {showCustomerSuggestions && (
+                      <div
+                        id="receipt-customer-suggestions"
+                        role="listbox"
+                        className="absolute z-40 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-[#e8edf3] bg-white py-1 shadow-lg"
+                      >
+                        {customerSearchValue.trim().length < 2 ? (
+                          <div className="px-3 py-2 text-[11px] text-[#758195]">
+                            Type at least 2 characters to search.
+                          </div>
+                        ) : customerSearchLoading ? (
+                          <div
+                            role="status"
+                            className="flex items-center gap-2 px-3 py-2 text-[11px] text-[#758195]"
+                          >
+                            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[#367b80] border-t-transparent" />
+                            Searching customers...
+                          </div>
+                        ) : customerSearchError ? (
+                          <div
+                            role="alert"
+                            className="px-3 py-2 text-[11px] text-[#d75a67]"
+                          >
+                            {customerSearchError}
+                          </div>
+                        ) : customerSuggestions.length === 0 ? (
+                          <div className="px-3 py-2 text-[11px] text-[#758195]">
+                            No customers found.
+                          </div>
+                        ) : (
+                          customerSuggestions.map((customer, index) => (
+                            <button
+                              key={customer.id}
+                              id={`receipt-customer-suggestion-${index}`}
+                              type="button"
+                              role="option"
+                              aria-selected={
+                                index === activeCustomerSuggestionIndex
+                              }
+                              onMouseEnter={() =>
+                                setActiveCustomerSuggestionIndex(index)
+                              }
+                              onClick={() => selectReceiptCustomer(customer)}
+                              className={`block w-full px-3 py-2 text-left text-xs ${
+                                index === activeCustomerSuggestionIndex
+                                  ? 'bg-[#edf6f4] text-[#173e48]'
+                                  : 'text-[#17223a] hover:bg-[#f6f8fb]'
+                              }`}
+                            >
+                              {customer.name} —{' '}
+                              {customer.gstin
+                                ? `GSTIN: ${customer.gstin}`
+                                : 'Unregistered (B2C)'}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
                     {receiptErrors.customer && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{receiptErrors.customer}</p>}
                   </div>
 
@@ -1894,6 +2717,40 @@ export default function ReceivablesPage() {
                     />
                     {receiptErrors.date && <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">{receiptErrors.date}</p>}
                   </div>
+
+                  <div>
+                    <label className="block font-bold text-[#17223a] mb-1">
+                      Receipt ID (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={receiptNumber}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setReceiptNumber(value);
+                        scheduleReceiptDuplicateCheck(value);
+                        setReceiptErrors((previous) => {
+                          const next = { ...previous };
+                          if (!value.trim() || !next.receiptNumber?.includes('already registered')) {
+                            delete next.receiptNumber;
+                          }
+                          return next;
+                        });
+                      }}
+                      onBlur={() => scheduleReceiptDuplicateCheck(receiptNumber, 0)}
+                      placeholder="Enter receipt number (optional)"
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-mono text-[#17223a] ${
+                        receiptErrors.receiptNumber
+                          ? 'border-[#d75a67] bg-[#fff8f8] focus:ring-1 focus:ring-[#d75a67]'
+                          : 'border-[#e8edf3] focus:ring-1 focus:ring-[#367b80]'
+                      }`}
+                    />
+                    {receiptErrors.receiptNumber && (
+                      <p className="mt-1 text-[11px] font-semibold text-[#d75a67]">
+                        {receiptErrors.receiptNumber}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1906,20 +2763,28 @@ export default function ReceivablesPage() {
                       required
                       min="0.01"
                       max={MAX_RECEIPT_AMOUNT}
-                      step="any"
+                      step="0.01"
                       placeholder="0.00"
                       value={receiptAmount}
                       onChange={(e) => {
                         const amount = e.target.value;
-                        if (Number(amount) > MAX_RECEIPT_AMOUNT) {
-                          setReceiptErrors((previous) => ({
-                            ...previous,
-                            amount: 'Receipt amount cannot exceed ₹5,00,000.',
-                          }));
-                          return;
-                        }
                         setReceiptAmount(amount);
-                        clearReceiptError('amount');
+                        setReceiptErrors((previous) => {
+                          const next = { ...previous };
+                          if (amount && Number(amount) > MAX_RECEIPT_AMOUNT) {
+                            next.amount =
+                              'Maximum receipt amount allowed is ₹50,00,000.';
+                          } else if (
+                            amount &&
+                            !RUPEE_AMOUNT_PATTERN.test(amount)
+                          ) {
+                            next.amount =
+                              'Receipt amount must have no more than 2 decimal places.';
+                          } else {
+                            delete next.amount;
+                          }
+                          return next;
+                        });
                       }}
                       className={`w-full px-3 py-2 rounded-lg border font-bold text-sm text-[#173e48] focus:ring-1 ${
                         receiptErrors.amount
@@ -2036,7 +2901,25 @@ export default function ReceivablesPage() {
                     )}
                   </div>
 
-                  {customerUnpaidInvoices.length === 0 ? (
+                  {!receiptCustomerId ? (
+                    <div className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg text-center text-[#758195]">
+                      Select a customer to load outstanding invoices.
+                    </div>
+                  ) : loadingReceiptInvoices ? (
+                    <div
+                      role="status"
+                      className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg text-center text-[#758195]"
+                    >
+                      Loading outstanding invoices...
+                    </div>
+                  ) : receiptInvoicesError ? (
+                    <div
+                      role="alert"
+                      className="p-3 bg-[#fff8f8] border border-[#f8bcc4] rounded-lg text-center text-[#d75a67]"
+                    >
+                      {receiptInvoicesError}
+                    </div>
+                  ) : customerUnpaidInvoices.length === 0 ? (
                     <div className="p-3 bg-[#fbfcfd] border border-[#e8edf3] rounded-lg text-center text-[#758195]">
                       No outstanding invoices for this customer. Entire receipt will be recorded as a{' '}
                       <strong>Customer Advance (Liability Account 2500)</strong>.
@@ -2054,7 +2937,7 @@ export default function ReceivablesPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#e8edf3]">
-                          {customerUnpaidInvoices
+                          {[...customerUnpaidInvoices]
                             .sort((a, b) => new Date(a.due_date).getTime() - new Date(b.due_date).getTime())
                             .map((inv, idx) => (
                               <tr key={inv.id}>
@@ -2075,19 +2958,61 @@ export default function ReceivablesPage() {
                                   <input
                                     type="number"
                                     min="0"
-                                    max={Number(inv.balance_due)}
-                                    step="any"
-                                    value={invoiceAllocations[inv.id] || ''}
+                                    max={Math.min(
+                                      Number(inv.balance_due),
+                                      MAX_RECEIPT_AMOUNT,
+                                    )}
+                                    step="0.01"
+                                    value={invoiceAllocations[inv.id] ?? ''}
                                     placeholder="0.00"
                                     onChange={(e) => {
-                                      const val = Number(e.target.value) || 0;
+                                      const rawAmount = e.target.value;
                                       setInvoiceAllocations((prev) => ({
                                         ...prev,
-                                        [inv.id]: Math.min(val, Number(inv.balance_due)),
+                                        [inv.id]: rawAmount,
                                       }));
+                                      setReceiptErrors((previous) => {
+                                        const next = { ...previous };
+                                        const errorKey = `allocation-${inv.id}`;
+                                        const allocationAmount = Number(rawAmount);
+                                        if (
+                                          rawAmount &&
+                                          (!Number.isFinite(allocationAmount) ||
+                                            allocationAmount < 0 ||
+                                            !RUPEE_AMOUNT_PATTERN.test(rawAmount))
+                                        ) {
+                                          next[errorKey] =
+                                            'Enter a non-negative amount with no more than 2 decimal places.';
+                                        } else if (
+                                          rawAmount &&
+                                          allocationAmount > MAX_RECEIPT_AMOUNT
+                                        ) {
+                                          next[errorKey] =
+                                            'Maximum allocation amount allowed is ₹50,00,000.';
+                                        } else if (
+                                          rawAmount &&
+                                          allocationAmount > Number(inv.balance_due)
+                                        ) {
+                                          next[errorKey] =
+                                            'Allocation cannot exceed this invoice balance due.';
+                                        } else {
+                                          delete next[errorKey];
+                                        }
+                                        delete next.allocations;
+                                        return next;
+                                      });
                                     }}
-                                    className="w-24 p-1 rounded border border-[#e8edf3] text-right font-bold text-[#173e48] focus:ring-1 focus:ring-[#367b80]"
+                                    className={`w-24 p-1 rounded border text-right font-bold text-[#173e48] focus:ring-1 focus:ring-[#367b80] ${
+                                      receiptErrors[`allocation-${inv.id}`]
+                                        ? 'border-[#d75a67] bg-[#fff8f8]'
+                                        : 'border-[#e8edf3]'
+                                    }`}
                                   />
+                                  {receiptErrors[`allocation-${inv.id}`] && (
+                                    <p className="mt-1 text-[10px] font-semibold text-[#d75a67]">
+                                      {receiptErrors[`allocation-${inv.id}`]}
+                                    </p>
+                                  )}
                                 </td>
                               </tr>
                             ))}
@@ -2198,19 +3123,59 @@ export default function ReceivablesPage() {
                                 max={Math.min(
                                   Number(inv.balance_due),
                                   Number(selectedAdvanceReceipt.unallocated_amount),
+                                  MAX_RECEIPT_AMOUNT,
                                 )}
-                                step="any"
-                                value={advanceAllocations[inv.id] || ''}
+                                step="0.01"
+                                value={advanceAllocations[inv.id] ?? ''}
                                 placeholder="0.00"
                                 onChange={(e) => {
-                                  const val = Number(e.target.value) || 0;
+                                  const rawAmount = e.target.value;
                                   setAdvanceAllocations((prev) => ({
                                     ...prev,
-                                    [inv.id]: val,
+                                    [inv.id]: rawAmount,
                                   }));
+                                  setAdvanceAllocationErrors((previous) => {
+                                    const next = { ...previous };
+                                    const amount = Number(rawAmount);
+                                    if (
+                                      rawAmount &&
+                                      (!Number.isFinite(amount) ||
+                                        amount < 0 ||
+                                        !RUPEE_AMOUNT_PATTERN.test(rawAmount))
+                                    ) {
+                                      next[inv.id] =
+                                        'Enter a non-negative amount with no more than 2 decimal places.';
+                                    } else if (
+                                      rawAmount &&
+                                      amount > MAX_RECEIPT_AMOUNT
+                                    ) {
+                                      next[inv.id] =
+                                        'Maximum allocation amount allowed is ₹50,00,000.';
+                                    } else if (
+                                      rawAmount &&
+                                      (amount > Number(inv.balance_due) ||
+                                        amount >
+                                          Number(selectedAdvanceReceipt.unallocated_amount))
+                                    ) {
+                                      next[inv.id] =
+                                        'Allocation cannot exceed the invoice balance due or available advance.';
+                                    } else {
+                                      delete next[inv.id];
+                                    }
+                                    return next;
+                                  });
                                 }}
-                                className="w-24 p-1 rounded border border-[#e8edf3] text-right font-bold text-[#173e48] focus:ring-1 focus:ring-[#367b80]"
+                                className={`w-24 p-1 rounded border text-right font-bold text-[#173e48] focus:ring-1 focus:ring-[#367b80] ${
+                                  advanceAllocationErrors[inv.id]
+                                    ? 'border-[#d75a67] bg-[#fff8f8]'
+                                    : 'border-[#e8edf3]'
+                                }`}
                               />
+                              {advanceAllocationErrors[inv.id] && (
+                                <p className="mt-1 text-[10px] font-semibold text-[#d75a67]">
+                                  {advanceAllocationErrors[inv.id]}
+                                </p>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -2512,7 +3477,7 @@ export default function ReceivablesPage() {
                     <table className="w-full text-left text-xs border-collapse">
                       <thead className="bg-[#f6f8fb] text-[#8993a5] text-[10px] uppercase font-bold border-b border-[#e8edf3]">
                         <tr>
-                          <th className="p-2.5">#</th>
+                          <th className="p-2.5">No.</th>
                           <th className="p-2.5">Invoice Number</th>
                           <th className="p-2.5">Invoice Date</th>
                           <th className="p-2.5 text-right">Invoice Amount</th>
@@ -2592,15 +3557,21 @@ export default function ReceivablesPage() {
                 </div>
 
                 {/* Signatory Footer */}
-                <div className="pt-8 flex justify-between items-end border-t border-[#e8edf3] text-[11px] text-[#758195] avoid-break">
-                  <div>
-                    <div>This is a computer-generated official payment receipt voucher.</div>
-                    <div className="text-[10px] mt-0.5">Subject to Chennai jurisdiction.</div>
-                  </div>
-                  <div className="text-center space-y-8">
-                    <div className="font-bold text-[#173e48]">For DUROZEN TECHNOLOGIES PVT. LTD.</div>
-                    <div className="border-t border-[#758195]/40 pt-1 text-[10px]">
-                      Authorized Signatory
+                <div className="pt-8 flex justify-end items-end border-t border-[#e8edf3] text-[11px] text-[#758195] avoid-break">
+                  <div className="w-full">
+                    <div className="flex justify-end">
+                      <div className="text-center space-y-8">
+                        <div className="font-bold text-[#173e48]">For DUROZEN TECHNOLOGIES PVT. LTD.</div>
+                        <div className="border-t border-[#758195]/40 pt-1 text-[10px]">
+                          Authorized Signatory
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-10 flex flex-col items-center">
+                      <div className="receipt-footer-divider h-px w-[45%] border-t border-[#758195]/40" />
+                      <div className="receipt-thank-you mt-3 text-center text-[10px] font-semibold text-[#758195]">
+                        Thankyou For Your Business..
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -3231,6 +4202,20 @@ export default function ReceivablesPage() {
                 .avoid-break {
                   page-break-inside: avoid !important;
                   break-inside: avoid !important;
+                }
+
+                #printable-receipt-voucher .receipt-footer-divider {
+                  width: 45% !important;
+                  min-height: 0.2pt !important;
+                  border-top: 0.3pt solid #758195 !important;
+                }
+
+                #printable-receipt-voucher .receipt-thank-you {
+                  margin-top: 3mm !important;
+                  font-size: 8pt !important;
+                  font-weight: 600 !important;
+                  color: #758195 !important;
+                  text-align: center !important;
                 }
               }
             `,

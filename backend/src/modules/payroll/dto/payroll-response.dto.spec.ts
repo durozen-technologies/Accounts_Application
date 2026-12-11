@@ -12,6 +12,7 @@ import {
 const employeeFields = {
   id: 'employee-id',
   employee_code: 'EMP-0001',
+  employee_id: 'STAFF-001',
   name: 'Test Employee',
   department: 'Engineering',
   designation: 'Developer',
@@ -20,6 +21,7 @@ const employeeFields = {
 function createSensitiveEmployee(): Employee {
   return Object.assign(new Employee(), {
     ...employeeFields,
+    joining_date: new Date('2026-01-15T00:00:00.000Z'),
     pan: 'PAN-SENSITIVE',
     uan: 'UAN-SENSITIVE',
     esi_number: 'ESI-SENSITIVE',
@@ -52,6 +54,7 @@ function createPayrollItem(): PayrollItem {
     advance_recovery: 25,
     net_pay: 1310,
     payment_status: SalaryPaymentStatus.PENDING,
+    payment_date: new Date('2026-12-15T00:00:00.000Z'),
   });
 }
 
@@ -92,10 +95,21 @@ describe('Payroll response Employee projections', () => {
 
     const response = toPayrollPayslipItemResponse(item, 11, 2026);
 
-    expect(response.employee).toEqual(employeeFields);
+    expect(response.employee).toEqual({
+      ...employeeFields,
+      joining_date: new Date('2026-01-15T00:00:00.000Z'),
+    });
     expect(response.month).toBe(11);
     expect(response.year).toBe(2026);
+    expect(response.payment_date).toEqual(
+      new Date('2026-12-15T00:00:00.000Z'),
+    );
     expect(response.incentives).toBe(50);
+    expect(response.deductions).toBe(55);
+    expect(response.lop_deduction).toBe(495);
+    expect(response.active_days).toBe(19);
+    expect(response.paid_inactive_days).toBe(0);
+    expect(response.unpaid_inactive_days).toBe(11);
     expect(response.employee_deductions).toBe(40);
     expect(response.gross).toBe(1350);
     expect(response.pf).toBe(0);
@@ -112,5 +126,15 @@ describe('Payroll response Employee projections', () => {
     expect(response.employee).not.toHaveProperty('bank_name');
     expect(response.employee).not.toHaveProperty('bank_account_number');
     expect(response.employee).not.toHaveProperty('bank_ifsc');
+  });
+
+  it('marks an individually reversed payslip item as reversed', () => {
+    const item = Object.assign(createPayrollItem(), {
+      reversed_at: new Date('2026-12-15T00:00:00.000Z'),
+    });
+
+    expect(toPayrollPayslipItemResponse(item, 12, 2026).status).toBe(
+      'REVERSED',
+    );
   });
 });

@@ -26,8 +26,15 @@ import { Role } from '../../shared/enums/role.enum';
 import { TaxRate } from '../gst/entities/tax-rate.entity';
 import { TaxType } from '../../shared/enums/tax-type.enum';
 import { generateDraftNumber } from '../../shared/utils/draft-number.util';
+import {
+  getBusinessDateInIndia,
+  getDueDateAgeing,
+} from '../../shared/utils/ageing.util';
 
 import { VendorPaymentAllocation } from '../payables/entities/vendor-payment-allocation.entity';
+import { CompanyPdfHeader } from '../company/company-pdf-header';
+import { CompanyPdfFooter } from '../company/company-pdf-footer';
+import PDFDocument from 'pdfkit';
 
 @Injectable()
 export class VendorBillsService {
@@ -533,6 +540,7 @@ export class VendorBillsService {
 
   // LIST VENDOR BILLS
   async findAll(query?: any) {
+    const ageingToday = getBusinessDateInIndia();
     const qb = this.billRepository
       .createQueryBuilder('bill')
       .leftJoinAndSelect('bill.vendor', 'vendor')
@@ -555,10 +563,61 @@ export class VendorBillsService {
       qb.andWhere(
         '(bill.total_amount - COALESCE(bill.amount_paid, 0)) > 0',
       );
+    } else if (query?.forAgeing === 'true') {
+      qb.andWhere('bill.status IN (:...ageingStatuses)', {
+        ageingStatuses: [
+          BillStatus.POSTED,
+          BillStatus.PARTIALLY_PAID,
+        ],
+      });
+      qb.andWhere('bill.balance_due > 0');
+
+      const ageingBucket = query.ageingBucket || 'ALL';
+      const overdueDays = '(CAST(:ageingToday AS date) - bill.due_date)';
+
+      switch (ageingBucket) {
+        case 'ALL':
+          break;
+        case 'CURRENT':
+          qb.andWhere(`${overdueDays} <= 0`, { ageingToday });
+          break;
+        case 'DAYS_1_30':
+          qb.andWhere(
+            `${overdueDays} >= 1 AND ${overdueDays} <= 30`,
+            { ageingToday },
+          );
+          break;
+        case 'DAYS_31_60':
+          qb.andWhere(
+            `${overdueDays} >= 31 AND ${overdueDays} <= 60`,
+            { ageingToday },
+          );
+          break;
+        case 'DAYS_61_90':
+          qb.andWhere(
+            `${overdueDays} >= 61 AND ${overdueDays} <= 90`,
+            { ageingToday },
+          );
+          break;
+        case 'ABOVE_90':
+          qb.andWhere(`${overdueDays} > 90`, { ageingToday });
+          break;
+        default:
+          throw new BadRequestException('Invalid vendor bill ageing bucket.');
+      }
     } else if (query?.status) {
       qb.andWhere('bill.status = :status', {
         status: query.status,
       });
+    }
+
+    const search =
+      typeof query?.search === 'string' ? query.search.trim() : '';
+    if (search) {
+      qb.andWhere(
+        '(vendor.name ILIKE :search OR bill.bill_number ILIKE :search OR bill.vendor_bill_number ILIKE :search)',
+        { search: `%${search}%` },
+      );
     }
 
     if (query?.startDate) {
@@ -573,7 +632,15 @@ export class VendorBillsService {
       });
     }
 
-    return qb.orderBy('bill.bill_date', 'DESC').getMany();
+    const bills = await qb.orderBy('bill.bill_date', 'DESC').getMany();
+    if (query?.forAgeing !== 'true') {
+      return bills;
+    }
+
+    return bills.map((bill) => ({
+      ...bill,
+      ...getDueDateAgeing(bill.due_date, ageingToday),
+    }));
   }
 
   // VIEW SINGLE BILL
@@ -590,6 +657,323 @@ export class VendorBillsService {
     }
 
     return bill;
+  }
+
+  async generatePurchaseBillPdf(
+    billId: string,
+  ): Promise<{ filename: string; buffer: Buffer }> {
+    const bill = await this.findOne(billId);
+    const displayNumber =
+      bill.status === BillStatus.DRAFT
+        ? bill.draft_number || bill.bill_number
+        : bill.bill_number;
+    const branding =
+      await CompanyPdfHeader.loadBranding(this.companyService);
+
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 0,
+        bufferPages: true,
+      });
+      const chunks: Buffer[] = [];
+
+      doc.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const colors = {
+        teal: '#173e48',
+        ink: '#17223a',
+        muted: '#758195',
+        light: '#f6f8fb',
+        panel: '#fbfcfd',
+        border: '#e8edf3',
+        red: '#d75a67',
+      };
+      const left = 26;
+      const right = doc.page.width - 26;
+      const width = right - left;
+
+      const formatINR = (
+        value: number | string | null | undefined,
+      ): string =>
+        `INR ${new Intl.NumberFormat('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(Number(value) || 0)}`;
+
+      const formatDate = (
+        value: Date | string | null | undefined,
+      ): string => {
+        if (!value) return '-';
+        const dateValue =
+          value instanceof Date
+            ? value.toISOString().slice(0, 10)
+            : String(value).slice(0, 10);
+        const date = new Date(`${dateValue}T12:00:00`);
+        return Number.isNaN(date.getTime())
+          ? '-'
+          : new Intl.DateTimeFormat('en-IN', {
+              day: '2-digit',
+              month: 'short',
+              year: 'numeric',
+            }).format(date);
+      };
+
+      const companyGstin = branding.gstin.trim();
+      const billBranding = {
+        ...branding,
+        gstin: companyGstin
+          ? `GSTIN: ${companyGstin.replace(/^GSTIN:\s*/i, '')}`
+          : '',
+      };
+
+      const pageBottom = doc.page.height - 42;
+      const drawPageFrame = () => {
+        doc
+          .lineWidth(0.7)
+          .roundedRect(16, 16, doc.page.width - 32, doc.page.height - 32, 4)
+          .strokeColor(colors.border)
+          .stroke();
+      };
+      const drawPageHeader = (includeTitle = true) => {
+        drawPageFrame();
+        CompanyPdfHeader.drawPdfKitHeader(doc, billBranding, {
+          left,
+          top: 24,
+          logoWidth: 48,
+          logoHeight: 40,
+          textWidth: 360,
+          title: includeTitle ? 'PURCHASE BILL' : undefined,
+          titleYOffset: includeTitle ? 8 : 0,
+        });
+      };
+      drawPageHeader();
+
+      let y = 100;
+      const vendorWidth = 330;
+      const billBoxWidth = width - vendorWidth - 10;
+      const detailsHeight = 82;
+
+      doc.roundedRect(left, y, vendorWidth, detailsHeight, 5)
+        .fillAndStroke(colors.panel, colors.border);
+      doc.roundedRect(left + vendorWidth + 10, y, billBoxWidth, detailsHeight, 5)
+        .fillAndStroke(colors.panel, colors.border);
+
+      doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.muted)
+        .text('VENDOR', left + 12, y + 10);
+      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(colors.ink)
+        .text(bill.vendor?.name || '-', left + 12, y + 24, {
+          width: vendorWidth - 24,
+          height: 12,
+          ellipsis: true,
+          lineBreak: false,
+        });
+      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+        .text(bill.vendor?.address || '-', left + 12, y + 39, {
+          width: vendorWidth - 24,
+          height: 18,
+          ellipsis: true,
+          lineBreak: false,
+        });
+      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+        .text(bill.vendor?.gstin ? `GSTIN: ${bill.vendor.gstin}` : 'GSTIN: -',
+          left + 12, y + 59, {
+            width: vendorWidth - 24,
+            height: 10,
+            ellipsis: true,
+            lineBreak: false,
+          });
+
+      const billDetailsX = left + vendorWidth + 22;
+      doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.muted)
+        .text('BILL DETAILS', billDetailsX, y + 10);
+      const details = [
+        ['Purchase Bill No.', displayNumber],
+        ['Vendor Invoice No.', bill.vendor_bill_number || '-'],
+        ['Bill Date', formatDate(bill.bill_date)],
+        ['Due Date', formatDate(bill.due_date)],
+        ['Status', bill.status.replace(/_/g, ' ')],
+      ];
+      const detailRowSpacing = 10.5;
+      const detailBlockStartY = y + 26;
+      details.forEach(([label, value], index) => {
+        const detailY = detailBlockStartY + index * detailRowSpacing;
+        doc.font('Helvetica').fontSize(6.7).fillColor(colors.muted)
+          .text(`${label}:`, billDetailsX, detailY, {
+            width: 76,
+            height: 9,
+            lineBreak: false,
+            ellipsis: true,
+          });
+        doc.font('Helvetica-Bold').fontSize(6.7).fillColor(colors.ink)
+          .text(value, billDetailsX + 82, detailY, {
+            width: billBoxWidth - 106,
+            height: 9,
+            align: 'right',
+            lineBreak: false,
+            ellipsis: true,
+          });
+      });
+
+      y += detailsHeight + 12;
+      const itemWidths = [34, 195, 48, 78, 112, 50];
+      const itemLabels = [
+        '#',
+        'PURCHASE ITEM / DESCRIPTION',
+        'QTY',
+        'RATE',
+        'TAXABLE',
+        'TAX',
+      ];
+      const drawItemHeader = () => {
+        doc.roundedRect(left, y, width, 22, 3).fill(colors.light);
+        let x = left;
+        itemLabels.forEach((label, index) => {
+          doc.font('Helvetica-Bold').fontSize(6.3).fillColor(colors.muted)
+            .text(label, x + 5, y + 7, {
+              width: itemWidths[index] - 10,
+              align: index >= 2 ? 'right' : 'left',
+              lineBreak: false,
+              ellipsis: true,
+            });
+          x += itemWidths[index];
+        });
+        y += 22;
+      };
+
+      drawItemHeader();
+      const items = bill.items || [];
+      if (items.length === 0) {
+        doc.rect(left, y, width, 28).fillAndStroke('#ffffff', colors.border);
+        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+          .text('No purchase item details.', left + 8, y + 9);
+        y += 28;
+      } else {
+        items.forEach((item, index) => {
+          const descriptionWidth = itemWidths[1] - 12;
+          const descriptionHeight = doc.font('Helvetica').fontSize(7)
+            .heightOfString(item.description || '-', {
+              width: descriptionWidth,
+              lineGap: 1,
+            });
+          const rowHeight = Math.max(24, descriptionHeight + 12);
+          if (y + rowHeight > pageBottom) {
+            doc.addPage({ size: 'A4', margin: 0 });
+            drawPageHeader(false);
+            y = 92;
+            drawItemHeader();
+          }
+          doc.rect(left, y, width, rowHeight).fillAndStroke(
+            index % 2 === 0 ? '#ffffff' : colors.panel,
+            colors.border,
+          );
+          const values = [
+            String(index + 1),
+            item.description || '-',
+            Number(item.quantity || 0).toFixed(3),
+            formatINR(item.unit_price),
+            formatINR(item.taxable_value),
+            `${Number(item.tax_rate || 0).toFixed(2)}%`,
+          ];
+          let x = left;
+          values.forEach((value, column) => {
+            doc.font(column === 4 ? 'Helvetica-Bold' : 'Helvetica')
+              .fontSize(6.8)
+              .fillColor(column === 4 ? colors.ink : colors.muted)
+              .text(value, x + 5, y + 6, {
+                width: itemWidths[column] - 10,
+                height: rowHeight - 10,
+                align: column >= 2 ? 'right' : 'left',
+                lineBreak: column === 1,
+                ellipsis: column !== 1,
+                lineGap: 1,
+              });
+            x += itemWidths[column];
+          });
+          y += rowHeight;
+        });
+      }
+
+      y += 12;
+      const taxableAmount = Number(bill.taxable_amount) || 0;
+      const cgstAmount = Number(bill.cgst_amount) || 0;
+      const sgstAmount = Number(bill.sgst_amount) || 0;
+      const igstAmount = Number(bill.igst_amount) || 0;
+      const totalGst = cgstAmount + sgstAmount + igstAmount;
+      const totals: Array<[string, string, boolean]> = [
+        ['Taxable Amount', formatINR(taxableAmount), false],
+        ['CGST', formatINR(cgstAmount), false],
+        ['SGST', formatINR(sgstAmount), false],
+        ['IGST', formatINR(igstAmount), false],
+        ['Total GST', formatINR(totalGst), true],
+        ['Bill Total', formatINR(bill.total_amount), true],
+        ['Amount Paid', formatINR(bill.amount_paid), false],
+        ['Balance Due', formatINR(bill.balance_due), true],
+      ];
+      const summaryHeight = totals.length * 22;
+      const notesHeight = bill.notes ? 52 : 0;
+      if (y + summaryHeight + notesHeight + 20 > pageBottom) {
+        doc.addPage({ size: 'A4', margin: 0 });
+        drawPageHeader(false);
+        y = 92;
+      }
+
+      const totalsWidth = 187;
+      const totalsX = right - totalsWidth;
+      totals.forEach(([label, value, emphasized], index) => {
+        const rowY = y + index * 22;
+        doc.rect(totalsX, rowY, totalsWidth, 22).fillAndStroke(
+          emphasized ? colors.light : '#ffffff',
+          colors.border,
+        );
+        doc.font(emphasized ? 'Helvetica-Bold' : 'Helvetica')
+          .fontSize(emphasized ? 8 : 7)
+          .fillColor(emphasized ? colors.ink : colors.muted)
+          .text(label, totalsX + 8, rowY + 7, {
+            width: 85,
+            height: 9,
+            lineBreak: false,
+          });
+        doc.font(emphasized ? 'Helvetica-Bold' : 'Helvetica')
+          .fontSize(emphasized ? 8 : 7)
+          .fillColor(emphasized && label === 'Balance Due' ? colors.red : colors.ink)
+          .text(value, totalsX + 96, rowY + 7, {
+            width: totalsWidth - 104,
+            height: 9,
+            align: 'right',
+            lineBreak: false,
+          });
+      });
+
+      y += summaryHeight + 12;
+      if (bill.notes) {
+        doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.muted)
+          .text('Notes', left, y);
+        doc.font('Helvetica').fontSize(7).fillColor(colors.ink)
+          .text(String(bill.notes), left, y + 10, {
+            width: width - totalsWidth - 12,
+            height: 38,
+            ellipsis: true,
+            lineBreak: true,
+          });
+        y += 52;
+      }
+
+      CompanyPdfFooter.draw(doc, billBranding.pdfFooterText, y + 10);
+      CompanyPdfHeader.addPdfKitPageNumbers(doc, billBranding);
+      doc.end();
+    });
+
+    const safeNumber = displayNumber.replace(
+      /[^a-zA-Z0-9-]/g,
+      '-',
+    );
+    return {
+      filename: `Purchase-Bill-${safeNumber || 'bill'}.pdf`,
+      buffer,
+    };
   }
 
   // UPDATE DRAFT BILL

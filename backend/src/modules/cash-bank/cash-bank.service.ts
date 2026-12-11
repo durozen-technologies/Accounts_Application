@@ -26,10 +26,12 @@ import { SalaryPayment } from '../payroll/entities/salary-payment.entity';
 import { PayrollItem } from '../payroll/entities/payroll-item.entity';
 import { PayrollRun } from '../payroll/entities/payroll-run.entity';
 import { PayrollStatus } from '../../shared/enums/payroll-status.enum';
+import { SalaryPaymentStatus } from '../../shared/enums/salary-payment-status.enum';
 import {
   amountToCents,
   centsToDecimal,
 } from '../payroll/dto/salary-advance-response.dto';
+import { getPostedSalaryPaymentRefundTotals } from '../payroll/salary-payment-refund.util';
 
 @Injectable()
 export class CashBankService {
@@ -359,6 +361,12 @@ export class CashBankService {
         }
       }
 
+      let salaryRefundContext: {
+        payment: SalaryPayment;
+        item: PayrollItem;
+        run: PayrollRun;
+        refundedBeforeCents: bigint;
+      } | null = null;
       if (salaryPaymentId) {
         const paymentRepository = manager.getRepository(SalaryPayment);
         const paymentReference = await paymentRepository.findOne({
@@ -458,6 +466,12 @@ export class CashBankService {
             'Salary refund cannot exceed the remaining unrefunded payment amount',
           );
         }
+        salaryRefundContext = {
+          payment: salaryPayment,
+          item,
+          run: payrollRun,
+          refundedBeforeCents: refundedCents,
+        };
       }
 
       const bookBalance = await this.getPostedAssetBalance(manager, account.ledger_account_id);
@@ -490,8 +504,125 @@ export class CashBankService {
         transaction_date: date || new Date(),
       });
       await manager.save(transaction);
+      if (salaryRefundContext) {
+        const totalRefundedCents =
+          salaryRefundContext.refundedBeforeCents +
+          amountToCents(transactionAmount, true);
+        const remainingRefundCents =
+          amountToCents(salaryRefundContext.payment.amount, true) -
+          totalRefundedCents;
+        const payrollRunStatus = await this.refreshSalaryPaymentRunStatus(
+          manager,
+          salaryRefundContext.run,
+        );
+        if (this.auditService) {
+          await this.auditService.log(
+            {
+              user_id: userId,
+              action: 'SALARY_PAYMENT_REFUNDED',
+              entity_type: 'SALARY_PAYMENT',
+              entity_id: salaryRefundContext.payment.id,
+              old_values: {
+                refunded_amount: centsToDecimal(
+                  salaryRefundContext.refundedBeforeCents,
+                ),
+              },
+              new_values: {
+                payroll_run_id: salaryRefundContext.run.id,
+                payroll_item_id: salaryRefundContext.item.id,
+                payment_status:
+                  totalRefundedCents >=
+                  amountToCents(salaryRefundContext.payment.amount, true)
+                    ? 'REFUNDED'
+                    : 'PARTIALLY_REFUNDED',
+                payroll_run_status: payrollRunStatus,
+                refund_amount: centsToDecimal(
+                  amountToCents(transactionAmount, true),
+                ),
+                refunded_amount: centsToDecimal(totalRefundedCents),
+                remaining_refund_amount: centsToDecimal(
+                  remainingRefundCents,
+                ),
+                refund_transaction_id: transaction.id,
+                refund_journal_entry_id: journalEntry.id,
+              },
+            },
+            manager,
+          );
+        }
+      }
       return { message: 'Cash/Bank transaction posted successfully', journal_entry: journalEntry, account, transaction };
     });
+  }
+
+  private async refreshSalaryPaymentRunStatus(
+    manager: EntityManager,
+    run: PayrollRun,
+  ): Promise<PayrollStatus> {
+    const items = await manager.find(PayrollItem, {
+      where: { payroll_run_id: run.id },
+    });
+    const activeItems = items.filter((item) => !item.reversed_at);
+    if (activeItems.length === 0) {
+      run.status = PayrollStatus.POSTED;
+      await manager.save(run);
+      return run.status;
+    }
+
+    const payments = await manager.find(SalaryPayment, {
+      where: { payroll_item_id: In(activeItems.map((item) => item.id)) },
+    });
+    const refundsByPayment = await getPostedSalaryPaymentRefundTotals(
+      manager,
+      payments.map((payment) => payment.id),
+    );
+    const paidCentsByItem = new Map<string, bigint>();
+    const paymentCountByItem = new Map<string, number>();
+    for (const payment of payments) {
+      const amountCents = amountToCents(payment.amount, true);
+      const refundedCents = refundsByPayment.get(payment.id) ?? 0n;
+      const remainingCents =
+        amountCents > refundedCents ? amountCents - refundedCents : 0n;
+      paymentCountByItem.set(
+        payment.payroll_item_id,
+        (paymentCountByItem.get(payment.payroll_item_id) ?? 0) + 1,
+      );
+      paidCentsByItem.set(
+        payment.payroll_item_id,
+        (paidCentsByItem.get(payment.payroll_item_id) ?? 0n) +
+          remainingCents,
+      );
+    }
+
+    for (const item of activeItems) {
+      const netCents = amountToCents(item.net_pay, true);
+      item.payment_status =
+        netCents === 0n ||
+        (paidCentsByItem.get(item.id) ?? 0n) >= netCents
+          ? SalaryPaymentStatus.PAID
+          : (paymentCountByItem.get(item.id) ?? 0) > 0
+            ? SalaryPaymentStatus.PENDING
+            : item.payment_status;
+    }
+    await manager.save(activeItems);
+
+    const allPaid = activeItems.every((item) => {
+      const netCents = amountToCents(item.net_pay, true);
+      return (
+        netCents === 0n ||
+        (paidCentsByItem.get(item.id) ?? 0n) >= netCents
+      );
+    });
+    const anyPaid = [...paidCentsByItem.values()].some(
+      (amount) => amount > 0n,
+    );
+    run.status = allPaid
+      ? PayrollStatus.PAID
+      : anyPaid
+        ? PayrollStatus.PARTIALLY_PAID
+        : PayrollStatus.POSTED;
+    await manager.save(run);
+    return run.status;
   }
 
   async getEligibleSalaryPaymentRefunds() {

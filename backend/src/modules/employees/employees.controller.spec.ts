@@ -27,6 +27,7 @@ function createController() {
   const employee = Object.assign(new Employee(), {
     id: 'employee-id',
     employee_code: 'EMP-0001',
+    employee_id: 'STAFF-001',
     name: 'Test Employee',
     department: 'Engineering',
     designation: 'Engineer',
@@ -90,6 +91,7 @@ describe('EmployeesController salary response mapping', () => {
       { id: 'actor-user-id' },
       {
         name: 'Test Employee',
+        employee_id: 'STAFF-001',
         department: 'Engineering',
         designation: 'Engineer',
         joining_date: '2026-01-15',
@@ -98,6 +100,7 @@ describe('EmployeesController salary response mapping', () => {
     );
 
     expectSafeSalaryResponse(response);
+    expect(response).toHaveProperty('employee_id', 'STAFF-001');
     expect(employeesService.create).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'Test Employee' }),
       'actor-user-id',

@@ -1,12 +1,20 @@
-import { Entity, Column, OneToMany, Index } from 'typeorm';
+import { Entity, Column, OneToMany, Index, JoinColumn, OneToOne } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
 import { Invoice } from '../../invoices/entities/invoice.entity';
 import { CustomerPayment } from '../../receivables/entities/customer-payment.entity';
 import { CreditNote } from '../../invoices/entities/credit-note.entity';
+import { Party } from '../../parties/entities/party.entity';
 
 @Entity('customers')
 export class Customer extends BaseEntity {
+  @Column({ type: 'uuid' })
+  party_id: string;
+
+  @OneToOne(() => Party, (party) => party.customer)
+  @JoinColumn({ name: 'party_id' })
+  party?: Party;
+
   @Index({ unique: true })
   @Column({ unique: true })
   customer_code: string;

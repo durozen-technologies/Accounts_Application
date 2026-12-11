@@ -54,7 +54,7 @@ export class AttachmentsController {
     @Param('attachmentId') attachmentId: string,
   ): Promise<StreamableFile> {
     const { attachment, buffer } =
-      await this.attachmentsService.getFile(attachmentId);
+      await this.attachmentsService.getFileForDownload(attachmentId);
 
     return new StreamableFile(buffer, {
       type: attachment.mime_type,

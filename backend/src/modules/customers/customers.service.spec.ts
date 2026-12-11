@@ -9,6 +9,8 @@ function createService(customer: Record<string, unknown>) {
     {} as any,
     {} as any,
     {} as any,
+    {} as any,
+    {} as any,
   );
 }
 
@@ -59,6 +61,41 @@ function createPayment(
 }
 
 describe('CustomersService customer ledger receipts', () => {
+  it('returns role totals and active-status counts from the distinct party summary query', async () => {
+    const dataSource = {
+      query: vi.fn().mockResolvedValue([
+        {
+          total_customers: '12',
+          active_customers: '9',
+          inactive_customers: '3',
+          total_vendors: '8',
+          both_roles: '3',
+        },
+      ]),
+    };
+    const service = new CustomersService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      dataSource as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+
+    await expect(service.getRoleSummary()).resolves.toEqual({
+      total_customers: 12,
+      active_customers: 9,
+      inactive_customers: 3,
+      total_vendors: 8,
+      both_roles: 3,
+    });
+    expect(dataSource.query.mock.calls[0][0]).toContain(
+      'COUNT(DISTINCT c.party_id)',
+    );
+  });
+
   it('represents fully allocated receipts once and calculates their running balance', async () => {
     const service = createService(
       createCustomer(

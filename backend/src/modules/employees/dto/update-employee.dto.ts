@@ -16,6 +16,15 @@ export class UpdateEmployeeDto {
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @IsNotEmpty()
+  @Matches(/\S/, {
+    message: 'employee_id must contain a non-whitespace character',
+  })
+  @MaxLength(100)
+  employee_id?: string;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @IsNotEmpty()
   @Matches(/\S/, { message: 'name must contain a non-whitespace character' })
   name?: string;
 

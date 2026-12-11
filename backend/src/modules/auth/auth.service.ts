@@ -2,6 +2,7 @@
 import {
   Injectable,
   UnauthorizedException,
+  BadRequestException,
 } from '@nestjs/common';
 
 import { JwtService } from '@nestjs/jwt';
@@ -491,8 +492,8 @@ export class AuthService {
     );
 
     if (!isPasswordValid) {
-      throw new UnauthorizedException(
-        'Current password is incorrect',
+      throw new BadRequestException(
+        'Current password is incorrect. Please enter your correct current password.',
       );
     }
 

@@ -28,6 +28,7 @@ import { JournalStatus } from '../../shared/enums/journal-status.enum';
 import { CreateVendorPaymentDto } from './dto/create-vendor-payment.dto';
 import { VendorPaymentAllocation } from './entities/vendor-payment-allocation.entity';
 import { VendorPayment } from './entities/vendor-payment.entity';
+import { getBusinessDateInIndia, getDueDateAgeing } from '../../shared/utils/ageing.util';
 
 @Injectable()
 export class PayablesService {
@@ -896,7 +897,7 @@ export class PayablesService {
       })
       .getMany();
 
-    const today = new Date();
+    const today = getBusinessDateInIndia();
 
     const result = {
       total_outstanding: 0,
@@ -920,18 +921,18 @@ export class PayablesService {
       result.bills_count++;
       result.total_outstanding += outstanding;
 
-      const diff = Math.floor(
-        (today.getTime() - new Date(bill.due_date).getTime()) /
-          86400000,
+      const { ageing_bucket: bucket } = getDueDateAgeing(
+        bill.due_date,
+        today,
       );
 
-      if (diff <= 0) {
+      if (bucket === 'CURRENT') {
         result.current += outstanding;
-      } else if (diff <= 30) {
+      } else if (bucket === 'DAYS_1_30') {
         result.days_1_30 += outstanding;
-      } else if (diff <= 60) {
+      } else if (bucket === 'DAYS_31_60') {
         result.days_31_60 += outstanding;
-      } else if (diff <= 90) {
+      } else if (bucket === 'DAYS_61_90') {
         result.days_61_90 += outstanding;
       } else {
         result.above_90 += outstanding;

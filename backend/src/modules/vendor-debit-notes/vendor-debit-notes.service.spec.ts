@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ValidationPipe } from '@nestjs/common';
 
 import { BillStatus } from '../../shared/enums/bill-status.enum';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
@@ -7,6 +8,7 @@ import { Vendor } from '../vendors/entities/vendor.entity';
 import { VendorBill } from '../vendor-bills/entities/vendor-bill.entity';
 import { VendorDebitNote } from './entities/vendor-debit-note.entity';
 import { VendorDebitNotesService } from './vendor-debit-notes.service';
+import { VendorDebitNotesQueryDto } from './dto/vendor-debit-notes-query.dto';
 import type { CreateVendorDebitNoteDto } from './dto/create-vendor-debit-note.dto';
 
 const userId = 'user-id';
@@ -56,6 +58,16 @@ function createHarness() {
     where: vi.fn().mockReturnThis(),
     andWhere: vi.fn().mockReturnThis(),
     getRawOne: vi.fn().mockResolvedValue({ sequence: 0 }),
+  };
+  const listQueryBuilder = {
+    leftJoinAndSelect: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    addOrderBy: vi.fn().mockReturnThis(),
+    andWhere: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(),
+    take: vi.fn().mockReturnThis(),
+    getCount: vi.fn().mockResolvedValue(0),
+    getMany: vi.fn().mockResolvedValue([]),
   };
   const postingBillQueryBuilder = {
     leftJoinAndSelect: vi.fn().mockReturnThis(),
@@ -109,8 +121,11 @@ function createHarness() {
   const notificationsService = {
     notifyOtherRoleSafely: vi.fn().mockResolvedValue(undefined),
   };
+  const debitNoteRepository = {
+    createQueryBuilder: vi.fn(() => listQueryBuilder),
+  };
   const service = new VendorDebitNotesService(
-    {} as never,
+    debitNoteRepository as never,
     {} as never,
     dataSource as never,
     accountingService as never,
@@ -125,6 +140,7 @@ function createHarness() {
     auditService,
     accountingService,
     notificationsService,
+    listQueryBuilder,
     note,
     bill,
     wasRolledBack: () => rolledBack,
@@ -137,6 +153,29 @@ const createDto = {
   reason: 'Returned goods',
   amount: 118,
 } as CreateVendorDebitNoteDto;
+
+describe('VendorDebitNotesQueryDto', () => {
+  it('preserves query parameters through the global whitelist validation pipe', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true });
+
+    await expect(
+      pipe.transform(
+        {
+          page: '2',
+          limit: '20',
+          status: 'POSTED',
+          search: 'Example',
+        },
+        { type: 'query', metatype: VendorDebitNotesQueryDto },
+      ),
+    ).resolves.toEqual({
+      page: '2',
+      limit: '20',
+      status: 'POSTED',
+      search: 'Example',
+    });
+  });
+});
 
 describe('VendorDebitNotesService audit logging', () => {
   beforeEach(() => {
@@ -226,5 +265,126 @@ describe('VendorDebitNotesService audit logging', () => {
     expect(
       harness.notificationsService.notifyOtherRoleSafely,
     ).not.toHaveBeenCalled();
+  });
+});
+
+describe('VendorDebitNotesService.findAll', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('filters by status and search while returning server pagination metadata', async () => {
+    const harness = createHarness();
+    harness.listQueryBuilder.getCount.mockResolvedValue(51);
+    harness.listQueryBuilder.getMany.mockResolvedValue([harness.note]);
+
+    const result = await harness.service.findAll({
+      page: '2',
+      limit: '20',
+      status: 'REVERSED',
+      search: '  Example  ',
+    });
+
+    expect(harness.listQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+      'note.journal_entry',
+      'journal_entry',
+    );
+    expect(harness.listQueryBuilder.andWhere).toHaveBeenCalledWith(
+      '(note.status = :status OR journal_entry.status = :reversedStatus)',
+      { status: 'REVERSED', reversedStatus: 'REVERSED' },
+    );
+    expect(harness.listQueryBuilder.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining('CASE'),
+      expect.objectContaining({ search: '%Example%' }),
+    );
+    const searchCondition = harness.listQueryBuilder.andWhere.mock.calls.find(
+      ([condition]) =>
+        typeof condition === 'string' && condition.includes('CASE'),
+    )?.[0];
+    expect(searchCondition).toContain(
+      'bill.vendor_bill_number ILIKE :search',
+    );
+    expect(searchCondition).toContain(
+      'journal_entry.status::text ILIKE :search',
+    );
+    expect(harness.listQueryBuilder.skip).toHaveBeenCalledWith(20);
+    expect(harness.listQueryBuilder.take).toHaveBeenCalledWith(20);
+    expect(harness.listQueryBuilder.getCount).toHaveBeenCalledTimes(1);
+    expect(harness.listQueryBuilder.getMany).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      records: [harness.note],
+      currentPage: 2,
+      limit: 20,
+      rowsPerPage: 20,
+      totalRecords: 51,
+      totalPages: 3,
+    });
+  });
+
+  it('clamps a page that exceeds the filtered result count', async () => {
+    const harness = createHarness();
+    harness.listQueryBuilder.getCount.mockResolvedValue(12);
+
+    const result = await harness.service.findAll({
+      page: '3',
+      limit: '10',
+    });
+
+    expect(harness.listQueryBuilder.skip).toHaveBeenCalledWith(10);
+    expect(result.currentPage).toBe(2);
+    expect(result.totalPages).toBe(2);
+  });
+
+  it('rejects unsupported page sizes and statuses', async () => {
+    const harness = createHarness();
+
+    await expect(
+      harness.service.findAll({ limit: '15' }),
+    ).rejects.toThrow('Limit must be 10, 20, or 30');
+    await expect(
+      harness.service.findAll({ status: 'CANCELLED' }),
+    ).rejects.toThrow('Invalid vendor debit note status');
+  });
+
+  it.each([10, 20, 30])(
+    'supports a page size of %i records',
+    async (pageSize) => {
+      const harness = createHarness();
+
+      const result = await harness.service.findAll({
+        limit: String(pageSize),
+      });
+
+      expect(harness.listQueryBuilder.take).toHaveBeenCalledWith(pageSize);
+      expect(result.limit).toBe(pageSize);
+      expect(result.rowsPerPage).toBe(pageSize);
+    },
+  );
+
+  it('applies Draft and Posted filters without applying a status for All Statuses', async () => {
+    const draftHarness = createHarness();
+    await draftHarness.service.findAll({ status: 'DRAFT' });
+    expect(draftHarness.listQueryBuilder.andWhere).toHaveBeenCalledWith(
+      'note.status = :status',
+      { status: 'DRAFT' },
+    );
+
+    const postedHarness = createHarness();
+    await postedHarness.service.findAll({ status: 'POSTED' });
+    expect(postedHarness.listQueryBuilder.andWhere).toHaveBeenCalledWith(
+      'note.status = :status',
+      { status: 'POSTED' },
+    );
+
+    const allStatusHarness = createHarness();
+    await allStatusHarness.service.findAll({ status: 'ALL' });
+    expect(allStatusHarness.listQueryBuilder.andWhere).not.toHaveBeenCalled();
+
+    const reversedHarness = createHarness();
+    await reversedHarness.service.findAll({ status: 'REVERSED' });
+    expect(reversedHarness.listQueryBuilder.andWhere).toHaveBeenCalledWith(
+      '(note.status = :status OR journal_entry.status = :reversedStatus)',
+      { status: 'REVERSED', reversedStatus: 'REVERSED' },
+    );
   });
 });

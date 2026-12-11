@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Eye,
   CheckCircle,
+  Search,
 } from 'lucide-react';
 
 interface VendorBill {
@@ -45,6 +46,16 @@ interface VendorDebitNote {
   total_amount: number;
   status: string;
   journal_entry_id?: string | null;
+  journal_entry?: { status: string } | null;
+}
+
+interface VendorDebitNotesPageResult {
+  records: VendorDebitNote[];
+  currentPage: number;
+  limit: number;
+  rowsPerPage: number;
+  totalRecords: number;
+  totalPages: number;
 }
 
 interface ApiErrorResponse {
@@ -102,7 +113,36 @@ export default function VendorDebitNotesPage() {
   const [notes, setNotes] = useState<VendorDebitNote[]>([]);
   const [bills, setBills] = useState<VendorBill[]>([]);
   const [loading, setLoading] = useState(true);
+  const [notesLoading, setNotesLoading] = useState(true);
   const [pageError, setPageError] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [rowsPerPage, setRowsPerPage] = useState(10);
+  const appliedSearchRef = React.useRef('');
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [pageInfo, setPageInfo] = useState({
+    totalRecords: 0,
+    totalPages: 0,
+  });
+  const effectiveSearch = debouncedSearch;
+
+  useEffect(() => {
+    const nextSearch = search.trim().length >= 2 ? search.trim() : '';
+    const timeout = window.setTimeout(() => {
+      setCurrentPage(1);
+      if (appliedSearchRef.current === nextSearch) {
+        setNotesLoading(false);
+        return;
+      }
+
+      appliedSearchRef.current = nextSearch;
+      setDebouncedSearch(nextSearch);
+    }, 250);
+
+    return () => window.clearTimeout(timeout);
+  }, [search]);
 
   const [showModal, setShowModal] = useState(false);
   const [showViewModal, setShowViewModal] = useState(false);
@@ -118,48 +158,37 @@ export default function VendorDebitNotesPage() {
   const [postingId, setPostingId] = useState<string | null>(null);
   const [formError, setFormError] = useState('');
 
-  const fetchData = useCallback(async () => {
-    const [notesRes, billsRes] = await Promise.all([
-      api.get('/vendor-debit-notes'),
-      api.get('/vendor-bills'),
-    ]);
-
-    const noteData = getResponseData<VendorDebitNote[]>(notesRes);
+  const fetchBills = useCallback(async () => {
+    const billsRes = await api.get('/vendor-bills');
     const billData = getResponseData<VendorBill[]>(billsRes);
-
-    if (!Array.isArray(noteData) || !Array.isArray(billData)) {
-      throw new Error('Vendor debit notes response has an invalid structure.');
+    if (!Array.isArray(billData)) {
+      throw new Error('Vendor bills response has an invalid structure.');
     }
-
-    const availableNotes = noteData;
-
     const availableBills = billData.filter(
       (bill) =>
         ['POSTED', 'PARTIALLY_PAID'].includes(bill.status) &&
         Number(bill.balance_due) > 0,
     );
 
-    return {
-      notes: availableNotes,
-      bills: availableBills,
-    };
+    return availableBills;
   }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setNotesLoading(true);
+    setNotes([]);
     setPageError('');
 
     try {
-      const data = await fetchData();
-
-      setNotes(data.notes);
-      setBills(data.bills);
+      const availableBills = await fetchBills();
+      setBills(availableBills);
 
       setBillId((previous) =>
-        data.bills.some((bill) => bill.id === previous)
+        availableBills.some((bill) => bill.id === previous)
           ? previous
-          : data.bills[0]?.id || '',
+          : availableBills[0]?.id || '',
       );
+      setRefreshVersion((version) => version + 1);
     } catch (err: unknown) {
       setPageError(
         getErrorMessage(err, 'Unable to load vendor debit notes.'),
@@ -167,24 +196,22 @@ export default function VendorDebitNotesPage() {
     } finally {
       setLoading(false);
     }
-  }, [fetchData, fetchFinancialYears]);
+  }, [fetchBills]);
 
-  // Initial data loading.
   useEffect(() => {
     void fetchFinancialYears();
     let cancelled = false;
 
-    fetchData()
-      .then((data) => {
+    fetchBills()
+      .then((availableBills) => {
         if (cancelled) return;
 
-        setNotes(data.notes);
-        setBills(data.bills);
+        setBills(availableBills);
 
         setBillId((previous) =>
-          data.bills.some((bill) => bill.id === previous)
+          availableBills.some((bill) => bill.id === previous)
             ? previous
-            : data.bills[0]?.id || '',
+            : availableBills[0]?.id || '',
         );
       })
       .catch((err: unknown) => {
@@ -203,7 +230,66 @@ export default function VendorDebitNotesPage() {
     return () => {
       cancelled = true;
     };
-  }, [fetchData]);
+  }, [fetchBills, fetchFinancialYears]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    api
+      .get('/vendor-debit-notes', {
+        params: {
+          page: currentPage,
+          limit: rowsPerPage,
+          status: statusFilter === 'ALL' ? undefined : statusFilter,
+          search: effectiveSearch || undefined,
+        },
+      })
+      .then((response) => {
+        const data = getResponseData<VendorDebitNotesPageResult>(response);
+        if (
+          !data ||
+          !Array.isArray(data.records) ||
+          !Number.isInteger(data.currentPage) ||
+          !Number.isInteger(data.limit) ||
+          !Number.isInteger(data.rowsPerPage) ||
+          !Number.isInteger(data.totalRecords) ||
+          !Number.isInteger(data.totalPages)
+        ) {
+          throw new Error('Vendor debit notes response has an invalid structure.');
+        }
+
+        if (cancelled) return;
+        setNotes(data.records);
+        setPageInfo({
+          totalRecords: data.totalRecords,
+          totalPages: data.totalPages,
+        });
+        if (data.limit !== rowsPerPage) {
+          setNotesLoading(true);
+          setRowsPerPage(data.limit);
+        }
+        if (data.currentPage !== currentPage) {
+          setNotesLoading(true);
+          setCurrentPage(data.currentPage);
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNotes([]);
+        setPageError(
+          getErrorMessage(err, 'Unable to load vendor debit notes.'),
+        );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setNotesLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPage, effectiveSearch, refreshVersion, rowsPerPage, statusFilter]);
 
   const handleRefresh = () => {
     void loadData();
@@ -353,6 +439,18 @@ export default function VendorDebitNotesPage() {
     Number(note.sgst_amount || 0) +
     Number(note.igst_amount || 0);
 
+  const getDisplayedStatus = (note: VendorDebitNote) =>
+    note.journal_entry?.status === 'REVERSED' ? 'REVERSED' : note.status;
+
+  const firstRecord =
+    pageInfo.totalRecords === 0
+      ? 0
+      : (currentPage - 1) * rowsPerPage + 1;
+  const lastRecord = Math.min(
+    currentPage * rowsPerPage,
+    pageInfo.totalRecords,
+  );
+
   return (
     <div className="flex min-h-screen bg-[#f6f8fb]">
       <Sidebar />
@@ -366,13 +464,31 @@ export default function VendorDebitNotesPage() {
 
         <div className="p-6 space-y-6 max-w-7xl mx-auto w-full">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-bold text-[#17223a]">
-                Debit Notes Register
-              </h2>
-              <p className="text-xs text-[#8993a5] mt-1">
-                Create and post debit notes against posted vendor bills
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+              <div>
+                <h2 className="text-sm font-bold text-[#17223a]">
+                  Debit Notes Register
+                </h2>
+                <p className="text-xs text-[#8993a5] mt-1">
+                  Create and post debit notes against posted vendor bills
+                </p>
+              </div>
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#17223a]">
+                <span className="whitespace-nowrap">Rows Per Page</span>
+                <select
+                  value={rowsPerPage}
+                  onChange={(event) => {
+                    setRowsPerPage(Number(event.target.value));
+                    setCurrentPage(1);
+                    setNotesLoading(true);
+                  }}
+                  className="rounded-lg border border-[#e8edf3] bg-white px-3 py-2 text-xs text-[#17223a] outline-none focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20"
+                >
+                  <option value={10}>10</option>
+                  <option value={20}>20</option>
+                  <option value={30}>30</option>
+                </select>
+              </label>
             </div>
 
             <button
@@ -400,6 +516,56 @@ export default function VendorDebitNotesPage() {
             </div>
           )}
 
+          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+            <label className="relative flex-1">
+              <span className="block text-xs font-semibold text-[#17223a] mb-1.5">
+                Search
+              </span>
+              <Search className="absolute left-3 top-[34px] h-4 w-4 text-[#8993a5]" />
+              <input
+                type="search"
+                value={search}
+                onChange={(event) => {
+                  const nextSearch = event.target.value;
+                  const trimmedSearch = nextSearch.trim();
+                  const nextEffectiveSearch =
+                    trimmedSearch.length >= 2 ? trimmedSearch : '';
+                  setSearch(nextSearch);
+                  if (
+                    nextEffectiveSearch !== effectiveSearch ||
+                    currentPage !== 1
+                  ) {
+                    setNotesLoading(true);
+                    setPageError('');
+                  }
+                }}
+                placeholder="Search debit note, vendor or bill"
+                className="w-full rounded-lg border border-[#e8edf3] bg-white py-2.5 pl-9 pr-3 text-xs text-[#17223a] outline-none focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20"
+              />
+            </label>
+
+            <label className="w-full sm:w-52">
+              <span className="block text-xs font-semibold text-[#17223a] mb-1.5">
+                Status
+              </span>
+              <select
+                value={statusFilter}
+                onChange={(event) => {
+                  setStatusFilter(event.target.value);
+                  setCurrentPage(1);
+                  setNotesLoading(true);
+                  setPageError('');
+                }}
+                className="w-full rounded-lg border border-[#e8edf3] bg-white px-3 py-2.5 text-xs text-[#17223a] outline-none focus:border-[#173e48] focus:ring-1 focus:ring-[#173e48]/20"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="DRAFT">Draft</option>
+                <option value="POSTED">Posted</option>
+                <option value="REVERSED">Reversed</option>
+              </select>
+            </label>
+          </div>
+
           <div className="bg-white rounded-xl border border-[#e8edf3] overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
               <table className="w-full min-w-[1000px] text-left text-xs">
@@ -418,7 +584,7 @@ export default function VendorDebitNotesPage() {
                 </thead>
 
                 <tbody className="divide-y divide-[#e8edf3]">
-                  {loading ? (
+                  {loading || notesLoading ? (
                     <tr>
                       <td colSpan={9} className="py-12 text-center text-[#758195]">
                         <RefreshCw className="h-5 w-5 animate-spin mx-auto mb-2" />
@@ -428,7 +594,9 @@ export default function VendorDebitNotesPage() {
                   ) : notes.length === 0 ? (
                     <tr>
                       <td colSpan={9} className="py-12 text-center text-[#758195]">
-                        No vendor debit notes recorded yet.
+                        {effectiveSearch || statusFilter !== 'ALL'
+                          ? 'No records found.'
+                          : 'No vendor debit notes recorded yet.'}
                       </td>
                     </tr>
                   ) : (
@@ -460,12 +628,14 @@ export default function VendorDebitNotesPage() {
                         <td className="py-3.5 px-4 text-center">
                           <span
                             className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
-                              note.status === 'POSTED'
+                              getDisplayedStatus(note) === 'POSTED'
                                 ? 'bg-green-50 text-green-700 border-green-200'
-                                : 'bg-[#fff4df] text-[#c18a2a] border-[#d49422]/20'
+                                : getDisplayedStatus(note) === 'REVERSED'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-[#fff4df] text-[#c18a2a] border-[#d49422]/20'
                             }`}
                           >
-                            {note.status}
+                            {getDisplayedStatus(note)}
                           </span>
                         </td>
                         <td className="py-3.5 px-4">
@@ -496,6 +666,48 @@ export default function VendorDebitNotesPage() {
                   )}
                 </tbody>
               </table>
+            </div>
+            <div className="flex flex-col gap-3 border-t border-[#e8edf3] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-xs text-[#758195]">
+                <span>
+                  Total records: {pageInfo.totalRecords} (showing {firstRecord}–{lastRecord})
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3 sm:justify-end">
+                <span className="text-xs text-[#758195]">
+                  Page {pageInfo.totalRecords === 0 ? 0 : currentPage} of {pageInfo.totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={loading || notesLoading || currentPage <= 1}
+                  onClick={() => {
+                    setNotesLoading(true);
+                    setPageError('');
+                    setCurrentPage((page) => Math.max(1, page - 1));
+                  }}
+                  className="rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-semibold text-[#173e48] hover:bg-[#edf6f4] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    loading || notesLoading ||
+                    pageInfo.totalPages === 0 ||
+                    currentPage >= pageInfo.totalPages
+                  }
+                  onClick={() => {
+                    setNotesLoading(true);
+                    setPageError('');
+                    setCurrentPage((page) =>
+                      Math.min(pageInfo.totalPages, page + 1),
+                    );
+                  }}
+                  className="rounded-lg border border-[#e8edf3] px-3 py-2 text-xs font-semibold text-[#173e48] hover:bg-[#edf6f4] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
             </div>
           </div>
         </div>

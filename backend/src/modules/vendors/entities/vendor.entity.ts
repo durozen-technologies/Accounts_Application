@@ -1,9 +1,17 @@
-import { Entity, Column } from 'typeorm';
+import { Entity, Column, Index, JoinColumn, OneToOne } from 'typeorm';
 import { BaseEntity } from '../../../shared/entities/base.entity';
 import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
+import { Party } from '../../parties/entities/party.entity';
 
 @Entity('vendors')
 export class Vendor extends BaseEntity {
+  @Column({ type: 'uuid' })
+  party_id: string;
+
+  @OneToOne(() => Party, (party) => party.vendor)
+  @JoinColumn({ name: 'party_id' })
+  party?: Party;
+
   @Column({ unique: true })
   vendor_code: string;
 

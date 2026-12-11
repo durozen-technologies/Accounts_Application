@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
@@ -7,12 +7,14 @@ import {
   IsEnum,
   IsInt,
   IsNumber,
+  IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
   Length,
   Matches,
   Max,
+  MaxLength,
   Min,
   Validate,
   ValidateIf,
@@ -22,8 +24,6 @@ import {
   ValidatorConstraintInterface,
 } from 'class-validator';
 import { PaymentMode } from '../../../shared/enums/payment-mode.enum';
-
-const GST_RATES = [0, 5, 12, 18, 28];
 
 @ValidatorConstraint({ name: 'dueDateAfterInvoiceDate', async: false })
 class DueDateAfterInvoiceDateConstraint implements ValidatorConstraintInterface {
@@ -68,15 +68,15 @@ export class InvoiceItemDto {
 
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0.01, { message: 'Unit rate must be greater than zero.' })
-  @Max(500000, { message: 'Unit rate cannot exceed ₹5,00,000.' })
+  @Min(1, { message: 'Rate must be between ₹1 and ₹50,00,000.' })
+  @Max(5000000, { message: 'Rate must be between ₹1 and ₹50,00,000.' })
   unit_price: number;
 
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0, { message: 'Discount must be between 0% and 20%.' })
-  @Max(20, { message: 'Discount must be between 0% and 20%.' })
+  @Min(1, { message: 'Discount must be between 1% and 100%.' })
+  @Max(100, { message: 'Discount must be between 1% and 100%.' })
   discount_percent?: number;
 
   @IsOptional()
@@ -85,10 +85,33 @@ export class InvoiceItemDto {
   @Min(0)
   discount_amount?: number;
 
-  @Type(() => Number)
-  @IsNumber()
-  @IsEnum(GST_RATES, { message: 'Tax rate must be 0%, 5%, 12%, 18%, or 28%.' })
-  tax_rate: number;
+  @Transform(({ value }) =>
+    value === 'OTHER' || value === '' || value === undefined
+      ? value
+      : Number(value),
+  )
+  @ValidateIf((_item, value) => value !== 'OTHER')
+  @IsNumber({ maxDecimalPlaces: 2 }, {
+    message: 'GST rate must be a number from 0% to 100%.',
+  })
+  @Min(0, { message: 'GST rate must be between 0% and 100%.' })
+  @Max(100, { message: 'GST rate must be between 0% and 100%.' })
+  tax_rate: number | 'OTHER';
+
+  @Transform(({ value }) =>
+    value === '' || value === undefined
+      ? undefined
+      : value === null
+        ? null
+        : Number(value),
+  )
+  @ValidateIf((item: InvoiceItemDto) => item.tax_rate === 'OTHER')
+  @IsNumber({ maxDecimalPlaces: 2 }, {
+    message: 'Custom GST must be a valid percentage from 0% to 100%.',
+  })
+  @Min(0, { message: 'Custom GST must be between 0% and 100%.' })
+  @Max(100, { message: 'Custom GST must be between 0% and 100%.' })
+  custom_tax_rate?: number;
 
   @IsOptional()
   @Type(() => Number)
@@ -99,6 +122,21 @@ export class InvoiceItemDto {
 }
 
 export class CreateInvoiceDto {
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsString()
+  @IsNotEmpty({ message: 'PO / Reference Number is required.' })
+  @MaxLength(255)
+  po_reference_number: string;
+
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim() || null : value,
+  )
+  @IsOptional()
+  @IsString()
+  invoice_number?: string | null;
+
   @IsUUID()
   customer_id: string;
 
@@ -147,6 +185,22 @@ export class CreateInvoiceDto {
 }
 
 export class UpdateInvoiceDto {
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty({ message: 'PO / Reference Number is required.' })
+  @MaxLength(255)
+  po_reference_number?: string;
+
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim() || null : value,
+  )
+  @IsOptional()
+  @IsString()
+  invoice_number?: string | null;
+
   @IsOptional()
   @IsUUID()
   customer_id?: string;

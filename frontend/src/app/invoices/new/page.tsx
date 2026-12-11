@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import axios from "axios";
 import Sidebar from "../../../components/Sidebar";
@@ -51,14 +51,26 @@ interface LineItem {
   unit_price: number | "";
   discount_percent: number | "";
   discount_amount: number;
-  tax_rate: number | "";
+  tax_rate: number | "" | "OTHER";
+  custom_tax_rate: number | "";
   cess_rate: number | "";
 }
 
-const MAX_UNIT_PRICE = 500000;
+const MAX_UNIT_PRICE = 5_000_000;
+const RATE_RANGE_ERROR = "Rate must be between ₹1 and ₹50,00,000.";
+const RATE_PRECISION_ERROR = "Rate must have no more than 2 decimal places.";
+const DISCOUNT_RANGE_ERROR = "Discount must be between 1% and 100%.";
+const CUSTOM_GST_RANGE_ERROR =
+  "Custom GST must be between 0% and 100% with no more than 2 decimal places.";
+const CUSTOM_GST_REQUIRED_ERROR =
+  "Enter a custom GST percentage when Other is selected.";
 const HSN_SAC_ERROR = "HSN/SAC must contain exactly 6 digits.";
 const QUANTITY_ERROR = "Quantity must be between 1 and 100.";
 const QUANTITY_MAX_ERROR = "Quantity cannot exceed 100.";
+const hasAtMostTwoDecimalPlaces = (value: number) =>
+  Number.isFinite(value) &&
+  !/[eE]/.test(String(value)) &&
+  (String(value).split(".")[1]?.length ?? 0) <= 2;
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const dateOnly = (value: string) => value.slice(0, 10);
@@ -151,9 +163,17 @@ const GST_UNITS = [
 export default function NewInvoicePage() {
   const router = useRouter();
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [customerSearchValue, setCustomerSearchValue] = useState("");
+  const [customerSearchLoading, setCustomerSearchLoading] = useState(false);
+  const [customerSearchError, setCustomerSearchError] = useState("");
+  const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
+  const [activeCustomerSuggestionIndex, setActiveCustomerSuggestionIndex] = useState(-1);
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [activeFinancialYear, setActiveFinancialYear] = useState<ActiveFinancialYear | null>(null);
   const [activeFinancialYearError, setActiveFinancialYearError] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [poReferenceNumber, setPoReferenceNumber] = useState("");
+  const [invoiceNumber, setInvoiceNumber] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [supplyDate, setSupplyDate] = useState("");
@@ -176,35 +196,136 @@ export default function NewInvoicePage() {
       discount_percent: "",
       discount_amount: 0,
       tax_rate: "",
+      custom_tax_rate: "",
       cess_rate: "",
     },
   ]);
 
   const [submitting, setSubmitting] = useState(false);
+  const customerSearchContainerRef = useRef<HTMLDivElement | null>(null);
+  const duplicateCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const duplicateCheckRequestRef = useRef(0);
+
+  const isDuplicateNumberError = (
+    field: "po_reference_number" | "invoice_number",
+    message?: string,
+  ) =>
+    field === "po_reference_number"
+      ? Boolean(message?.includes("already exists in a posted invoice."))
+      : Boolean(message?.includes("is already posted. Please enter a different invoice number."));
+
+  const getDuplicateNumberErrors = async (
+    poValue: string,
+    invoiceValue: string,
+  ): Promise<{ po_reference_number?: string; invoice_number?: string }> => {
+    const response = await api.get("/invoices/validate-duplicates", {
+      params: {
+        po_reference_number: poValue.trim() || undefined,
+        invoice_number: invoiceValue.trim() || undefined,
+      },
+    });
+    const result = response.data?.data;
+    if (
+      typeof result?.po_reference_number_duplicate !== "boolean" ||
+      typeof result?.invoice_number_duplicate !== "boolean"
+    ) {
+      throw new Error("Duplicate validation response is invalid.");
+    }
+
+    return {
+      ...(result.po_reference_number_duplicate && poValue.trim()
+        ? {
+            po_reference_number: `PO / Reference Number ${poValue.trim()} already exists in a posted invoice.`,
+          }
+        : {}),
+      ...(result.invoice_number_duplicate && invoiceValue.trim()
+        ? {
+            invoice_number: `Invoice Number ${invoiceValue.trim()} is already posted. Please enter a different invoice number.`,
+          }
+        : {}),
+    };
+  };
+
+  const applyDuplicateNumberErrors = (
+    duplicateErrors: {
+      po_reference_number?: string;
+      invoice_number?: string;
+    },
+  ) => {
+    setErrors((previous) => {
+      const next = { ...previous };
+      for (const field of [
+        "po_reference_number",
+        "invoice_number",
+      ] as const) {
+        if (duplicateErrors[field]) {
+          next[field] = duplicateErrors[field];
+        } else if (isDuplicateNumberError(field, next[field])) {
+          delete next[field];
+        }
+      }
+      return next;
+    });
+  };
+
+  const scheduleDuplicateNumberCheck = (
+    poValue: string,
+    invoiceValue: string,
+    delay = 350,
+  ) => {
+    duplicateCheckRequestRef.current += 1;
+    const requestId = duplicateCheckRequestRef.current;
+    if (duplicateCheckTimerRef.current) {
+      clearTimeout(duplicateCheckTimerRef.current);
+    }
+    duplicateCheckTimerRef.current = setTimeout(async () => {
+      try {
+        const duplicateErrors = await getDuplicateNumberErrors(
+          poValue,
+          invoiceValue,
+        );
+        if (requestId !== duplicateCheckRequestRef.current) return;
+        applyDuplicateNumberErrors(duplicateErrors);
+        setFormError((current) =>
+          current.startsWith("Unable to validate duplicate invoice numbers.")
+            ? ""
+            : current,
+        );
+      } catch (error: unknown) {
+        if (requestId !== duplicateCheckRequestRef.current) return;
+        console.error("Unable to validate invoice number duplicates:", error);
+        const detail =
+          error instanceof Error ? ` ${error.message}` : "";
+        setFormError(
+          `Unable to validate duplicate invoice numbers.${detail}`,
+        );
+      }
+    }, delay);
+  };
+
+  useEffect(
+    () => () => {
+      if (duplicateCheckTimerRef.current) {
+        clearTimeout(duplicateCheckTimerRef.current);
+      }
+      duplicateCheckRequestRef.current += 1;
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
-    api.get("/customers")
-      .then((res) => {
-        if (!Array.isArray(res.data?.data)) {
-          throw new Error('Customers response has an invalid structure.');
-        }
-        if (active) setCustomers(res.data.data);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
-        if (axios.isAxiosError(err) && !err.response) {
-          setFormError("Unable to connect to the server. Check that the backend API is running and try again.");
-          return;
-        }
-        const requestError = typeof err === "object" && err !== null ? err as ApiError : {};
-        setFormError(requestError.response?.data?.error?.message || "Unable to load customers.");
-      });
-    api.get("/company/financial-years/active")
-      .then((res) => {
-        if (!active) return;
+    let activeYearRequest = 0;
+    const loadActiveFinancialYear = async () => {
+      const request = ++activeYearRequest;
+      try {
+        const res = await api.get("/company/financial-years/active");
+        if (!active || request !== activeYearRequest) return;
         const financialYear = res.data?.data as ActiveFinancialYear | null;
         if (!financialYear?.start_date || !financialYear?.end_date) {
+          setActiveFinancialYear(null);
           setActiveFinancialYearError("No active Financial Year is configured.");
           return;
         }
@@ -213,29 +334,119 @@ export default function NewInvoicePage() {
           (currentDate) => currentDate || getBusinessDateInputValue(),
         );
         setActiveFinancialYearError("");
-      })
-      .catch(() => {
-        if (active) setActiveFinancialYearError("Unable to load the active Financial Year.");
-      });
+      } catch {
+        if (active && request === activeYearRequest) {
+          setActiveFinancialYear(null);
+          setActiveFinancialYearError("Unable to load the active Financial Year.");
+        }
+      }
+    };
+
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        void loadActiveFinancialYear();
+      }
+    };
+
+    void loadActiveFinancialYear();
+    window.addEventListener("focus", loadActiveFinancialYear);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    const refreshInterval = window.setInterval(
+      () => void loadActiveFinancialYear(),
+      60_000,
+    );
+
     return () => {
       active = false;
+      window.removeEventListener("focus", loadActiveFinancialYear);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+      window.clearInterval(refreshInterval);
     };
   }, []);
 
-  const handleCustomerChange = (custId: string) => {
-    setSelectedCustomerId(custId);
-    const cust = customers.find((c) => c.id === custId);
-    if (cust && cust.state) {
-      setPlaceOfSupply(cust.state);
+  useEffect(() => {
+    const searchTerm = customerSearchValue.trim();
+    if (searchTerm.length < 2) return;
+
+    let active = true;
+
+    const timeout = window.setTimeout(async () => {
+      try {
+        const response = await api.get("/customers", {
+          params: { search: searchTerm, page: 1, limit: 10 },
+        });
+        if (!Array.isArray(response.data?.data)) {
+          throw new Error("Customers response has an invalid structure.");
+        }
+        if (active) {
+          setCustomers(response.data.data);
+          setActiveCustomerSuggestionIndex(-1);
+        }
+      } catch (error: unknown) {
+        if (!active) return;
+        if (axios.isAxiosError(error) && !error.response) {
+          setCustomerSearchError(
+            "Unable to connect to the server. Check that the backend API is running and try again.",
+          );
+        } else {
+          const requestError =
+            typeof error === "object" && error !== null
+              ? (error as ApiError)
+              : {};
+          setCustomerSearchError(
+            requestError.response?.data?.error?.message ||
+              requestError.response?.data?.message ||
+              (error instanceof Error
+                ? error.message
+                : "Unable to search customers."),
+          );
+        }
+      } finally {
+        if (active) setCustomerSearchLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [customerSearchValue]);
+
+  useEffect(() => {
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (
+        customerSearchContainerRef.current &&
+        !customerSearchContainerRef.current.contains(event.target as Node)
+      ) {
+        setShowCustomerSuggestions(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    return () =>
+      document.removeEventListener("pointerdown", handleOutsidePointerDown);
+  }, []);
+
+  const handleCustomerChange = (customer: Customer) => {
+    setSelectedCustomerId(customer.id);
+    setSelectedCustomer(customer);
+    setCustomerSearchValue("");
+    setCustomers([]);
+    setCustomerSearchLoading(false);
+    setCustomerSearchError("");
+    setShowCustomerSuggestions(false);
+    setActiveCustomerSuggestionIndex(-1);
+    if (customer.state) {
+      setPlaceOfSupply(customer.state);
     }
     setErrors((prev) => {
       const copy = { ...prev };
       delete copy.customer_id;
       return copy;
     });
+    if (errors.customer_id) setFormError("");
   };
 
-  const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
   const financialYearStart = activeFinancialYear
     ? dateOnly(activeFinancialYear.start_date)
     : undefined;
@@ -262,6 +473,7 @@ export default function NewInvoicePage() {
         discount_percent: "",
         discount_amount: 0,
         tax_rate: "",
+        custom_tax_rate: "",
         cess_rate: "",
       },
     ]);
@@ -319,12 +531,56 @@ export default function NewInvoicePage() {
       return;
     }
 
-    if (field === "unit_price" && Number(val) > MAX_UNIT_PRICE) {
-      setErrors((prev) => ({
-        ...prev,
-        [`item_${idx}_unit_price`]: "Rate cannot exceed ₹5,00,000.",
-      }));
-      return;
+    if (field === "unit_price" && val !== "") {
+      const rate = Number(val);
+      const rateError =
+        !Number.isFinite(rate) || rate < 1 || rate > MAX_UNIT_PRICE
+          ? RATE_RANGE_ERROR
+          : !hasAtMostTwoDecimalPlaces(rate)
+            ? RATE_PRECISION_ERROR
+            : "";
+      if (rateError) {
+        setErrors((prev) => ({
+          ...prev,
+          [`item_${idx}_unit_price`]: rateError,
+        }));
+        return;
+      }
+    }
+
+    if (field === "discount_percent" && val !== "") {
+      const discountPercent = Number(val);
+      const discountError =
+        !Number.isFinite(discountPercent) ||
+        discountPercent < 1 ||
+        discountPercent > 100
+          ? DISCOUNT_RANGE_ERROR
+          : !hasAtMostTwoDecimalPlaces(discountPercent)
+            ? "Discount percentage must have no more than 2 decimal places."
+            : "";
+      if (discountError) {
+        setErrors((prev) => ({
+          ...prev,
+          [`item_${idx}_discount_percent`]: discountError,
+        }));
+        return;
+      }
+    }
+
+    if (field === "custom_tax_rate" && val !== "") {
+      const customRate = Number(val);
+      if (
+        !Number.isFinite(customRate) ||
+        customRate < 0 ||
+        customRate > 100 ||
+        !hasAtMostTwoDecimalPlaces(customRate)
+      ) {
+        setErrors((prev) => ({
+          ...prev,
+          [`item_${idx}_custom_tax_rate`]: CUSTOM_GST_RANGE_ERROR,
+        }));
+        return;
+      }
     }
 
     const updated = [...items];
@@ -334,6 +590,21 @@ export default function NewInvoicePage() {
       const copy = { ...prev };
       const errorKey = `item_${idx}_${field}`;
       delete copy[errorKey];
+      if (field === "tax_rate") {
+        const customGstErrorKey = `item_${idx}_custom_tax_rate`;
+        if (val !== "OTHER") {
+          delete copy[customGstErrorKey];
+        } else if (updated[idx].custom_tax_rate === "") {
+          copy[customGstErrorKey] = CUSTOM_GST_REQUIRED_ERROR;
+        }
+      }
+      if (
+        field === "custom_tax_rate" &&
+        val === "" &&
+        items[idx].tax_rate === "OTHER"
+      ) {
+        copy[errorKey] = CUSTOM_GST_REQUIRED_ERROR;
+      }
 
       if (
         field === "quantity" &&
@@ -343,12 +614,6 @@ export default function NewInvoicePage() {
           Number(val) > 100)
       ) {
         copy[errorKey] = QUANTITY_ERROR;
-      }
-      if (field === "discount_percent" && val !== "") {
-        const discountPercent = Number(val);
-        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 20) {
-          copy[errorKey] = "Discount must be between 0% and 20%.";
-        }
       }
       if (field === "cess_rate" && val !== "") {
         const cessRate = Number(val);
@@ -398,7 +663,10 @@ export default function NewInvoicePage() {
         ? Number(((lineSub * discPct) / 100).toFixed(2))
         : Number((Number(itm.discount_amount) || 0).toFixed(2));
     const taxable = Math.max(0, Number((lineSub - lineDisc).toFixed(2)));
-    const taxRate = Number(itm.tax_rate) || 0;
+    const taxRate =
+      itm.tax_rate === "OTHER"
+        ? Number(itm.custom_tax_rate) || 0
+        : Number(itm.tax_rate) || 0;
     const cessRate = Number(itm.cess_rate) || 0;
 
     grossSubtotal += lineSub;
@@ -450,7 +718,14 @@ export default function NewInvoicePage() {
 
   const validateForm = () => {
     const errs: { [key: string]: string } = {};
-    if (!selectedCustomerId) {
+    if (!poReferenceNumber.trim()) {
+      errs.po_reference_number = "PO / Reference Number is required.";
+    }
+    if (
+      !selectedCustomerId ||
+      !selectedCustomer ||
+      selectedCustomer.id !== selectedCustomerId
+    ) {
       errs.customer_id = "Please select a customer.";
     }
     if (!activeFinancialYear) {
@@ -490,7 +765,10 @@ export default function NewInvoicePage() {
         const quantity = Number(itm.quantity);
         const unitPrice = Number(itm.unit_price);
         const lineSubtotal = quantity * unitPrice;
-        const discountPercent = Number(itm.discount_percent) || 0;
+        const hasDiscountPercent = itm.discount_percent !== "";
+        const discountPercent = hasDiscountPercent
+          ? Number(itm.discount_percent)
+          : 0;
         const discountAmount = Number(itm.discount_amount) || 0;
         const quantityErrorKey = `item_${idx}_quantity`;
         if (errors[quantityErrorKey] === QUANTITY_MAX_ERROR) {
@@ -498,13 +776,30 @@ export default function NewInvoicePage() {
         } else if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
           errs[quantityErrorKey] = QUANTITY_ERROR;
         }
-        if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-          errs[`item_${idx}_unit_price`] = `Please enter a rate greater than zero for line item #${idx + 1}.`;
-        } else if (unitPrice > MAX_UNIT_PRICE) {
-          errs[`item_${idx}_unit_price`] = `Rate cannot exceed ₹5,00,000 for line item #${idx + 1}.`;
+        const unitPriceErrorKey = `item_${idx}_unit_price`;
+        if (
+          !Number.isFinite(unitPrice) ||
+          unitPrice < 1 ||
+          unitPrice > MAX_UNIT_PRICE
+        ) {
+          errs[unitPriceErrorKey] = RATE_RANGE_ERROR;
+        } else if (!hasAtMostTwoDecimalPlaces(unitPrice)) {
+          errs[unitPriceErrorKey] = RATE_PRECISION_ERROR;
         }
-        if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 20) {
-          errs[`item_${idx}_discount_percent`] = "Discount must be between 0% and 20%.";
+        const discountErrorKey = `item_${idx}_discount_percent`;
+        if (
+          hasDiscountPercent &&
+          (!Number.isFinite(discountPercent) ||
+            discountPercent < 1 ||
+            discountPercent > 100)
+        ) {
+          errs[discountErrorKey] = DISCOUNT_RANGE_ERROR;
+        } else if (
+          hasDiscountPercent &&
+          !hasAtMostTwoDecimalPlaces(discountPercent)
+        ) {
+          errs[discountErrorKey] =
+            "Discount percentage must have no more than 2 decimal places.";
         }
         const cessRate = Number(itm.cess_rate) || 0;
         if (!Number.isFinite(cessRate) || cessRate < 0 || cessRate > 20) {
@@ -521,6 +816,28 @@ export default function NewInvoicePage() {
         }
         if (itm.tax_rate === "") {
           errs[`item_${idx}_tax_rate`] = `Please select a GST rate for line item #${idx + 1}.`;
+        } else if (itm.tax_rate === "OTHER") {
+          const customRate = Number(itm.custom_tax_rate);
+          const customErrorKey = `item_${idx}_custom_tax_rate`;
+          if (itm.custom_tax_rate === "") {
+            errs[customErrorKey] = CUSTOM_GST_REQUIRED_ERROR;
+          } else if (
+            !Number.isFinite(customRate) ||
+            customRate < 0 ||
+            customRate > 100 ||
+            !hasAtMostTwoDecimalPlaces(customRate)
+          ) {
+            errs[customErrorKey] = CUSTOM_GST_RANGE_ERROR;
+          }
+          if (errors[customErrorKey]) {
+            errs[customErrorKey] = errors[customErrorKey];
+          }
+        }
+        if (errors[unitPriceErrorKey]) {
+          errs[unitPriceErrorKey] = errors[unitPriceErrorKey];
+        }
+        if (errors[discountErrorKey]) {
+          errs[discountErrorKey] = errors[discountErrorKey];
         }
       });
     }
@@ -546,7 +863,7 @@ export default function NewInvoicePage() {
     if (
       postImmediately &&
       !window.confirm(
-        "Post this invoice? This assigns a unique statutory financial-year invoice number and posts double-entry journal transactions into the ledger.",
+        "Post this invoice? The entered invoice number will be preserved, or a unique financial-year invoice number will be assigned if left blank. This also posts double-entry journal transactions into the ledger.",
       )
     ) {
       return;
@@ -555,9 +872,32 @@ export default function NewInvoicePage() {
     setSubmitting(true);
     setFormError("");
     try {
+      if (duplicateCheckTimerRef.current) {
+        clearTimeout(duplicateCheckTimerRef.current);
+        duplicateCheckTimerRef.current = null;
+      }
+      duplicateCheckRequestRef.current += 1;
+      const requestId = duplicateCheckRequestRef.current;
+      const duplicateErrors = await getDuplicateNumberErrors(
+        poReferenceNumber,
+        invoiceNumber,
+      );
+      if (requestId !== duplicateCheckRequestRef.current) return;
+      applyDuplicateNumberErrors(duplicateErrors);
+      const duplicateMessage =
+        duplicateErrors.po_reference_number ||
+        duplicateErrors.invoice_number;
+      if (duplicateMessage) {
+        setFormError(duplicateMessage);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+
       // 1. Create draft invoice
       const res = await api.post("/invoices", {
         customer_id: selectedCustomerId,
+        po_reference_number: poReferenceNumber.trim(),
+        invoice_number: invoiceNumber.trim() === "" ? undefined : invoiceNumber.trim(),
         invoice_date: invoiceDate,
         due_date: dueDate,
         supply_date: supplyDate || undefined,
@@ -570,9 +910,21 @@ export default function NewInvoicePage() {
           ...item,
           quantity: Number(item.quantity),
           unit_price: Number(item.unit_price),
-          discount_percent: Number(item.discount_percent) || 0,
+          discount_percent:
+            item.discount_percent === ""
+              ? undefined
+              : Number(item.discount_percent),
           discount_amount: Number(item.discount_amount) || 0,
-          tax_rate: Number(item.tax_rate) || 0,
+          tax_rate:
+            item.tax_rate === "OTHER"
+              ? "OTHER"
+              : item.tax_rate === ""
+                ? undefined
+                : Number(item.tax_rate),
+          custom_tax_rate:
+            item.tax_rate === "OTHER" && item.custom_tax_rate !== ""
+              ? Number(item.custom_tax_rate)
+              : undefined,
           cess_rate: Number(item.cess_rate) || 0,
         })),
       });
@@ -582,9 +934,7 @@ export default function NewInvoicePage() {
       // 2. If post immediately, post to accounting engine with statutory number
       if (postImmediately) {
         await api.post(`/invoices/${invoiceId}/post`);
-        alert(
-          "Invoice created & posted successfully with unique financial-year statutory number!",
-        );
+        alert("Invoice created & posted successfully!");
       } else {
         alert(
           "Draft invoice saved successfully! (Drafts do not consume statutory numbers)",
@@ -594,7 +944,25 @@ export default function NewInvoicePage() {
       router.push("/invoices");
     } catch (err: unknown) {
       const requestError = err as ApiError;
-      const msg = requestError.response?.data?.error?.message || "Failed to save invoice";
+      const responseMessage =
+        requestError.response?.data?.error?.message ??
+        requestError.response?.data?.message;
+      const msg = Array.isArray(responseMessage)
+        ? responseMessage.join(" ")
+        : responseMessage || "Failed to save invoice";
+      if (typeof msg === "string") {
+        if (msg.includes("PO / Reference Number")) {
+          setErrors((previous) => ({
+            ...previous,
+            po_reference_number: msg,
+          }));
+        } else if (msg.includes("Invoice Number")) {
+          setErrors((previous) => ({
+            ...previous,
+            invoice_number: msg,
+          }));
+        }
+      }
       setFormError(msg);
       alert(msg);
     } finally {
@@ -631,7 +999,7 @@ export default function NewInvoicePage() {
             </button>
             <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3">
               <button
-                disabled={submitting}
+                disabled={submitting || Object.keys(errors).length > 0}
                 onClick={() => handleSubmit(false)}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#e8edf3] bg-white px-4 py-2 text-xs font-semibold text-[#17223a] shadow-xs hover:bg-[#f6f8fb] sm:w-auto"
               >
@@ -639,34 +1007,87 @@ export default function NewInvoicePage() {
                 <span>Save Draft (No Statutory #)</span>
               </button>
               <button
-                disabled={submitting}
+                disabled={submitting || Object.keys(errors).length > 0}
                 onClick={() => handleSubmit(true)}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#173e48] px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#2059bd] sm:w-auto"
               >
                 <Send className="h-4 w-4 text-[#d5ad78]" />
-                <span>Post & Assign Statutory #</span>
+                <span>
+                  {invoiceNumber
+                    ? "Post Invoice"
+                    : "Post & Assign Statutory #"}
+                </span>
               </button>
             </div>
           </div>
 
           <div className="space-y-6 rounded-xl border border-[#e8edf3] bg-white p-4 shadow-xs sm:p-6">
             {/* Header Details Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <div className="md:col-span-2">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-12">
+              <div
+                className="relative md:col-span-2 xl:col-span-3"
+                ref={customerSearchContainerRef}
+              >
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
                   Customer Record <span className="text-[#d75a67]">*</span>
                 </label>
-                <select
+                <input
+                  type="text"
                   required
-                  value={selectedCustomerId}
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={showCustomerSuggestions}
+                  aria-controls="customer-search-suggestions"
+                  aria-activedescendant={
+                    activeCustomerSuggestionIndex >= 0
+                      ? `customer-suggestion-${activeCustomerSuggestionIndex}`
+                      : undefined
+                  }
+                  autoComplete="off"
+                  placeholder="Search customer..."
+                  value={selectedCustomer?.name ?? customerSearchValue}
+                  onFocus={() => {
+                    if (!selectedCustomer) {
+                      setShowCustomerSuggestions(true);
+                    }
+                  }}
                   onChange={(e) => {
-                    handleCustomerChange(e.target.value);
-                    if (errors.customer_id) {
-                      setErrors((prev) => {
-                        const copy = { ...prev };
-                        delete copy.customer_id;
-                        return copy;
-                      });
+                    const value = e.target.value;
+                    setCustomerSearchValue(value);
+                    setSelectedCustomer(null);
+                    setSelectedCustomerId("");
+                    setCustomers([]);
+                    setCustomerSearchLoading(value.trim().length >= 2);
+                    setCustomerSearchError("");
+                    setShowCustomerSuggestions(true);
+                    setActiveCustomerSuggestionIndex(-1);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "ArrowDown" && customers.length > 0) {
+                      event.preventDefault();
+                      setShowCustomerSuggestions(true);
+                      setActiveCustomerSuggestionIndex((current) =>
+                        current >= customers.length - 1 ? 0 : current + 1,
+                      );
+                    } else if (
+                      event.key === "ArrowUp" &&
+                      customers.length > 0
+                    ) {
+                      event.preventDefault();
+                      setActiveCustomerSuggestionIndex((current) =>
+                        current <= 0 ? customers.length - 1 : current - 1,
+                      );
+                    } else if (
+                      event.key === "Enter" &&
+                      showCustomerSuggestions &&
+                      activeCustomerSuggestionIndex >= 0
+                    ) {
+                      event.preventDefault();
+                      const customer =
+                        customers[activeCustomerSuggestionIndex];
+                      if (customer) handleCustomerChange(customer);
+                    } else if (event.key === "Escape") {
+                      setShowCustomerSuggestions(false);
                     }
                   }}
                   className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
@@ -674,16 +1095,66 @@ export default function NewInvoicePage() {
                       ? "border-[#d75a67] focus:ring-[#d75a67]"
                       : "border-[#e8edf3] focus:ring-[#367b80]"
                   }`}
-                >
-                  <option value="">-- Select Customer --</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} —{" "}
-                      {c.gstin ? `GSTIN: ${c.gstin}` : "Unregistered (B2C)"} (
-                      {c.state || "Tamil Nadu"})
-                    </option>
-                  ))}
-                </select>
+                />
+                {showCustomerSuggestions && (
+                  <div
+                    id="customer-search-suggestions"
+                    role="listbox"
+                    className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-[#e8edf3] bg-white py-1 shadow-lg"
+                  >
+                    {customerSearchValue.trim().length < 2 ? (
+                      <div className="px-3 py-2 text-[11px] text-[#758195]">
+                        Type at least 2 characters to search.
+                      </div>
+                    ) : customerSearchLoading ? (
+                      <div
+                        role="status"
+                        className="flex items-center gap-2 px-3 py-2 text-[11px] text-[#758195]"
+                      >
+                        <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-[#367b80] border-t-transparent" />
+                        Searching customers...
+                      </div>
+                    ) : customerSearchError ? (
+                      <div
+                        role="alert"
+                        className="px-3 py-2 text-[11px] text-[#d75a67]"
+                      >
+                        {customerSearchError}
+                      </div>
+                    ) : customers.length === 0 ? (
+                      <div className="px-3 py-2 text-[11px] text-[#758195]">
+                        No customers found.
+                      </div>
+                    ) : (
+                      customers.map((customer, index) => (
+                        <button
+                          key={customer.id}
+                          id={`customer-suggestion-${index}`}
+                          type="button"
+                          role="option"
+                          aria-selected={
+                            index === activeCustomerSuggestionIndex
+                          }
+                          onMouseEnter={() =>
+                            setActiveCustomerSuggestionIndex(index)
+                          }
+                          onClick={() => handleCustomerChange(customer)}
+                          className={`block w-full px-3 py-2 text-left text-xs ${
+                            index === activeCustomerSuggestionIndex
+                              ? "bg-[#edf6f4] text-[#173e48]"
+                              : "text-[#17223a] hover:bg-[#f6f8fb]"
+                          }`}
+                        >
+                          {customer.name} —{" "}
+                          {customer.gstin
+                            ? `GSTIN: ${customer.gstin}`
+                            : "Unregistered (B2C)"}{" "}
+                          ({customer.state || "Tamil Nadu"})
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
                 {errors.customer_id && (
                   <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
                     {errors.customer_id}
@@ -706,7 +1177,7 @@ export default function NewInvoicePage() {
                 )}
               </div>
 
-              <div>
+              <div className="xl:col-span-2">
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
                   Invoice Date <span className="text-[#d75a67]">*</span>
                 </label>
@@ -760,7 +1231,7 @@ export default function NewInvoicePage() {
                 )}
               </div>
 
-              <div>
+              <div className="xl:col-span-2">
                 <label className="block text-xs font-bold text-[#17223a] mb-1.5">
                   Due Date <span className="text-[#d75a67]">*</span>
                 </label>
@@ -790,6 +1261,110 @@ export default function NewInvoicePage() {
                 {errors.due_date && (
                   <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
                     {errors.due_date}
+                  </span>
+                )}
+              </div>
+
+              <div className="xl:col-span-3">
+                <label className="block text-xs font-bold text-[#17223a] mb-1.5">
+                  PO / Reference Number <span className="text-[#d75a67]">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={255}
+                  value={poReferenceNumber}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setPoReferenceNumber(value);
+                    scheduleDuplicateNumberCheck(value, invoiceNumber);
+                    if (value.trim()) {
+                      setFormError((current) =>
+                        current.includes("PO / Reference Number") ? "" : current,
+                      );
+                    }
+                    setErrors((previous) => {
+                      const next = { ...previous };
+                      if (
+                        value.trim() &&
+                        next.po_reference_number ===
+                          "PO / Reference Number is required."
+                      ) {
+                        delete next.po_reference_number;
+                      }
+                      else if (next.po_reference_number) {
+                        next.po_reference_number =
+                          "PO / Reference Number is required.";
+                      }
+                      return next;
+                    });
+                  }}
+                  onBlur={() =>
+                    scheduleDuplicateNumberCheck(
+                      poReferenceNumber,
+                      invoiceNumber,
+                      0,
+                    )
+                  }
+                  placeholder="Enter PO / Reference Number"
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.po_reference_number
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
+                />
+                {errors.po_reference_number && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.po_reference_number}
+                  </span>
+                )}
+              </div>
+
+              <div className="xl:col-span-2">
+                <label className="block text-xs font-bold text-[#17223a] mb-1.5">
+                  Invoice Number
+                </label>
+                <input
+                  type="text"
+                  value={invoiceNumber}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setInvoiceNumber(value);
+                    scheduleDuplicateNumberCheck(poReferenceNumber, value);
+                    setFormError((current) =>
+                      current.includes("Invoice Number") ? "" : current,
+                    );
+                    setErrors((previous) => {
+                      const next = { ...previous };
+                      if (
+                        !value.trim() &&
+                        isDuplicateNumberError(
+                          "invoice_number",
+                          next.invoice_number,
+                        )
+                      ) {
+                        delete next.invoice_number;
+                      }
+                      return next;
+                    });
+                  }}
+                  onBlur={() =>
+                    scheduleDuplicateNumberCheck(
+                      poReferenceNumber,
+                      invoiceNumber,
+                      0,
+                    )
+                  }
+                  placeholder="Enter invoice number (optional)"
+                  className={`w-full px-3 py-2 rounded-lg border text-xs font-medium text-[#17223a] focus:outline-none focus:ring-2 ${
+                    errors.invoice_number
+                      ? "border-[#d75a67] focus:ring-[#d75a67]"
+                      : "border-[#e8edf3] focus:ring-[#367b80]"
+                  }`}
+                />
+                {errors.invoice_number && (
+                  <span className="text-[11px] text-[#d75a67] font-medium mt-1 block">
+                    {errors.invoice_number}
                   </span>
                 )}
               </div>
@@ -952,7 +1527,10 @@ export default function NewInvoicePage() {
                   const disc =
                     (lineSub * (Number(itm.discount_percent) || 0)) / 100;
                   const taxable = Math.max(0, lineSub - disc);
-                  const taxRate = Number(itm.tax_rate) || 0;
+                  const taxRate =
+                    itm.tax_rate === "OTHER"
+                      ? Number(itm.custom_tax_rate) || 0
+                      : Number(itm.tax_rate) || 0;
                   const cessRate = Number(itm.cess_rate) || 0;
                   const taxAmt = (taxable * taxRate) / 100;
                   const cessAmt = (taxable * cessRate) / 100;
@@ -1100,8 +1678,8 @@ export default function NewInvoicePage() {
                               id={`invoice-item-${idx}-unit-price`}
                               type="number"
                               required
-                              min="0.01"
-                              step="any"
+                              min="1"
+                              step="0.01"
                               value={itm.unit_price}
                               onChange={(e) =>
                                 updateItem(
@@ -1135,9 +1713,9 @@ export default function NewInvoicePage() {
                             <input
                               id={`invoice-item-${idx}-discount`}
                               type="number"
-                              min="0"
-                              max="20"
-                              step="any"
+                              min="1"
+                              max="100"
+                              step="0.01"
                               value={itm.discount_percent}
                               onChange={(e) =>
                                 updateItem(
@@ -1177,7 +1755,9 @@ export default function NewInvoicePage() {
                                   "tax_rate",
                                   e.target.value === ""
                                     ? ""
-                                    : Number(e.target.value),
+                                    : e.target.value === "OTHER"
+                                      ? "OTHER"
+                                      : Number(e.target.value),
                                 )
                               }
                               className={`${inputClass} px-0.5 font-semibold ${
@@ -1192,11 +1772,44 @@ export default function NewInvoicePage() {
                               <option value="5">5%</option>
                               <option value="28">28%</option>
                               <option value="0">0%</option>
+                              <option value="OTHER">Other</option>
                             </select>
                             {errors[`item_${idx}_tax_rate`] && (
                               <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
                                 {errors[`item_${idx}_tax_rate`]}
                               </span>
+                            )}
+                            {itm.tax_rate === "OTHER" && (
+                              <div className="mt-2">
+                                <input
+                                  id={`invoice-item-${idx}-custom-tax-rate`}
+                                  type="number"
+                                  min="0"
+                                  max="100"
+                                  step="0.01"
+                                  value={itm.custom_tax_rate}
+                                  onChange={(e) =>
+                                    updateItem(
+                                      idx,
+                                      "custom_tax_rate",
+                                      e.target.value === ""
+                                        ? ""
+                                        : Number(e.target.value),
+                                    )
+                                  }
+                                  placeholder="Enter GST %"
+                                  className={`${inputClass} ${
+                                    errors[`item_${idx}_custom_tax_rate`]
+                                      ? "border-[#d75a67] bg-[#fff8f8] focus:border-[#d75a67] focus:ring-[#d75a67]/15"
+                                      : ""
+                                  }`}
+                                />
+                                {errors[`item_${idx}_custom_tax_rate`] && (
+                                  <span className="mt-1 block whitespace-normal text-[10px] leading-tight text-[#d75a67]">
+                                    {errors[`item_${idx}_custom_tax_rate`]}
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
                           <div className="min-w-0">
@@ -1370,13 +1983,6 @@ export default function NewInvoicePage() {
                     </span>
                   </div>
                 )}
-
-                <div className="flex justify-between text-[#c8d8d8] pt-1 border-t border-[#42636b]/60">
-                  <span>Net Taxable Value:</span>
-                  <span className="font-bold text-white">
-                    {formatINR(finalTaxableSubtotal)}
-                  </span>
-                </div>
 
                 {isInterState ? (
                   <div className="flex justify-between text-[#c8d8d8]">

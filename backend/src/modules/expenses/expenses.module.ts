@@ -18,6 +18,8 @@ import { AccountingModule } from '../accounting/accounting.module';
 import { CompanyModule } from '../company/company.module';
 import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { AttachmentsModule } from '../attachments/attachments.module';
+import { ReversalPermissionGuard } from '../auth/guards/reversal-permission.guard';
 
 @Module({
   imports: [
@@ -32,12 +34,14 @@ import { NotificationsModule } from '../notifications/notifications.module';
     CompanyModule,
     AuditModule,
     NotificationsModule,
+    AttachmentsModule,
   ],
   controllers: [ExpensesController],
   providers: [
     ExpensesService,
     EmployeeReimbursementService,
     RecurringExpenseService,
+    ReversalPermissionGuard,
   ],
   exports: [
     ExpensesService,

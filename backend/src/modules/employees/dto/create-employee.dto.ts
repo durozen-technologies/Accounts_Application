@@ -15,6 +15,14 @@ import { EmployeeStatus } from '../../../shared/enums/employee-status.enum';
 export class CreateEmployeeDto {
   @IsString()
   @IsNotEmpty()
+  @Matches(/\S/, {
+    message: 'employee_id must contain a non-whitespace character',
+  })
+  @MaxLength(100)
+  employee_id: string;
+
+  @IsString()
+  @IsNotEmpty()
   @Matches(/\S/, { message: 'name must contain a non-whitespace character' })
   name: string;
 

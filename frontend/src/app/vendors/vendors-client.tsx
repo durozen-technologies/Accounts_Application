@@ -6,6 +6,7 @@ import axios from 'axios';
 import Sidebar from '../../components/Sidebar';
 import Header from '../../components/Header';
 import api from '../../lib/api';
+import { INDIAN_GST_STATES } from '../../lib/indian-gst-states';
 import {
   PlusCircle,
   Building,
@@ -23,6 +24,7 @@ import {
 
 interface Vendor {
   id: string;
+  party_id?: string;
   vendor_code: string;
   name: string;
   contact_person?: string;
@@ -49,6 +51,7 @@ interface VendorSummary {
 
 interface VendorForm {
   status: 'ACTIVE' | 'INACTIVE';
+  businessRoles: Array<'CUSTOMER' | 'VENDOR'>;
   name: string;
   contact_person: string;
   mobile: string;
@@ -63,6 +66,8 @@ interface VendorForm {
   bank_account_number: string;
   bank_ifsc: string;
 }
+
+type VendorFormField = Exclude<keyof VendorForm, 'businessRoles'>;
 
 interface LedgerData {
   vendor?: {
@@ -96,6 +101,7 @@ interface ApiErrorResponse {
 
 const emptyForm: VendorForm = {
   status: 'ACTIVE',
+  businessRoles: ['VENDOR'],
   name: '',
   contact_person: '',
   mobile: '',
@@ -160,7 +166,11 @@ export default function VendorsPage() {
   const [showModal, setShowModal] = useState(false);
   const [editingVendor, setEditingVendor] = useState<Vendor | null>(null);
   const [form, setForm] = useState<VendorForm>(emptyForm);
+  const [stateSuggestionsOpen, setStateSuggestionsOpen] = useState(false);
+  const [activeStateSuggestionIndex, setActiveStateSuggestionIndex] =
+    useState(-1);
   const [formError, setFormError] = useState('');
+  const [gstinError, setGstinError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const [ledgerVendor, setLedgerVendor] = useState<Vendor | null>(null);
@@ -232,17 +242,78 @@ export default function VendorsPage() {
     await Promise.all([loadVendors(), loadSummary()]);
   };
 
-  const updateField = (field: keyof VendorForm, value: string) => {
+  const updateField = (field: VendorFormField, value: string) => {
+    const updatedValue =
+      field === 'gstin'
+        ? value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15)
+        : value;
     setForm((previous) => ({
       ...previous,
-      [field]: value,
+      [field]: updatedValue,
     }));
+    if (field === 'gstin') {
+      setGstinError('');
+      setFormError('');
+    }
+  };
+
+  const stateSuggestions =
+    form.state.trim().length >= 2
+      ? INDIAN_GST_STATES.filter((state) =>
+          state.name.toLowerCase().includes(form.state.trim().toLowerCase()),
+        )
+      : [];
+
+  const selectStateSuggestion = (state: (typeof INDIAN_GST_STATES)[number]) => {
+    setForm((previous) => ({
+      ...previous,
+      state: state.name,
+      state_code: state.code,
+    }));
+    setStateSuggestionsOpen(false);
+    setActiveStateSuggestionIndex(-1);
+  };
+
+  const handleStateKeyDown = (
+    event: React.KeyboardEvent<HTMLInputElement>,
+  ) => {
+    if (event.key === 'Escape') {
+      setStateSuggestionsOpen(false);
+      setActiveStateSuggestionIndex(-1);
+      return;
+    }
+
+    if (!stateSuggestionsOpen || stateSuggestions.length === 0) return;
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActiveStateSuggestionIndex((index) =>
+        index < stateSuggestions.length - 1 ? index + 1 : 0,
+      );
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setActiveStateSuggestionIndex((index) =>
+        index > 0 ? index - 1 : stateSuggestions.length - 1,
+      );
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      selectStateSuggestion(
+        stateSuggestions[
+          activeStateSuggestionIndex >= 0
+            ? activeStateSuggestionIndex
+            : 0
+        ],
+      );
+    }
   };
 
   const openAddModal = () => {
     setEditingVendor(null);
     setForm({ ...emptyForm });
+    setStateSuggestionsOpen(false);
+    setActiveStateSuggestionIndex(-1);
     setFormError('');
+    setGstinError('');
     setShowModal(true);
   };
 
@@ -254,6 +325,7 @@ export default function VendorsPage() {
         String(vendor.status || 'ACTIVE').toUpperCase() === 'INACTIVE'
           ? 'INACTIVE'
           : 'ACTIVE',
+      businessRoles: ['VENDOR'],
       name: vendor.name || '',
       contact_person: vendor.contact_person || '',
       mobile: vendor.mobile || '',
@@ -269,7 +341,10 @@ export default function VendorsPage() {
       bank_ifsc: vendor.bank_ifsc || '',
     });
 
+    setStateSuggestionsOpen(false);
+    setActiveStateSuggestionIndex(-1);
     setFormError('');
+    setGstinError('');
     setShowModal(true);
   };
 
@@ -277,12 +352,16 @@ export default function VendorsPage() {
     setShowModal(false);
     setEditingVendor(null);
     setForm({ ...emptyForm });
+    setStateSuggestionsOpen(false);
+    setActiveStateSuggestionIndex(-1);
     setFormError('');
+    setGstinError('');
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setFormError('');
+    setGstinError('');
 
     if (!form.name.trim()) {
       setFormError('Vendor name is required.');
@@ -323,11 +402,27 @@ export default function VendorsPage() {
 
     const gstin = form.gstin.trim().toUpperCase();
 
-    if (
-      gstin &&
-      !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin)
-    ) {
-      setFormError('Enter a valid GSTIN.');
+    if (gstin && gstin.length !== 15) {
+      setGstinError('GSTIN must be exactly 15 characters.');
+      setFormError('GSTIN must be exactly 15 characters.');
+      return;
+    }
+
+    if (gstin && !/^[A-Z0-9]{15}$/.test(gstin)) {
+      setGstinError('GSTIN may contain only letters and numbers.');
+      setFormError('GSTIN may contain only letters and numbers.');
+      return;
+    }
+
+    const duplicateVendor = vendors.some(
+      (vendor) =>
+        vendor.id !== editingVendor?.id &&
+        String(vendor.gstin || '').trim().toUpperCase() === gstin &&
+        Boolean(gstin),
+    );
+    if (duplicateVendor) {
+      setGstinError('This GSTIN is already registered.');
+      setFormError('This GSTIN is already registered.');
       return;
     }
 
@@ -391,10 +486,34 @@ export default function VendorsPage() {
       bank_name: bankName || undefined,
       bank_account_number: accountNumber || undefined,
       bank_ifsc: ifsc || undefined,
+      ...(!editingVendor ? { business_roles: form.businessRoles } : {}),
       ...(editingVendor ? { status: form.status } : {}),
     };
 
     try {
+      if (gstin) {
+        const customerResponse = await api.get('/customers');
+        const customerResult =
+          customerResponse.data?.data?.customers ??
+          customerResponse.data?.data;
+        if (!Array.isArray(customerResult)) {
+          throw new Error('Customer response has an invalid structure.');
+        }
+        const duplicateCustomer = (
+          customerResult as Array<{ gstin?: string; party_id?: string }>
+        ).some(
+          (customer) =>
+            String(customer.gstin || '').trim().toUpperCase() === gstin &&
+            (!editingVendor?.party_id ||
+              customer.party_id !== editingVendor.party_id),
+        );
+        if (duplicateCustomer) {
+          setGstinError('This GSTIN is already registered.');
+          setFormError('This GSTIN is already registered.');
+          return;
+        }
+      }
+
       if (editingVendor) {
         await api.patch(`/vendors/${editingVendor.id}`, payload);
       } else {
@@ -404,14 +523,16 @@ export default function VendorsPage() {
       closeFormModal();
       await refreshVendorData();
     } catch (err: unknown) {
-      setFormError(
-        getErrorMessage(
-          err,
-          editingVendor
-            ? 'Failed to update vendor.'
-            : 'Failed to create vendor.',
-        ),
+      const message = getErrorMessage(
+        err,
+        editingVendor
+          ? 'Failed to update vendor.'
+          : 'Failed to create vendor.',
       );
+      setFormError(message);
+      if (message.toLowerCase().includes('gstin')) {
+        setGstinError(message);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -516,13 +637,14 @@ export default function VendorsPage() {
 
   const renderInput = (
     label: string,
-    field: keyof VendorForm,
+    field: VendorFormField,
     options: {
       required?: boolean;
       type?: string;
       maxLength?: number;
       placeholder?: string;
       uppercase?: boolean;
+      readOnly?: boolean;
     } = {},
   ) => (
     <div>
@@ -535,6 +657,7 @@ export default function VendorsPage() {
         required={options.required}
         maxLength={options.maxLength}
         placeholder={options.placeholder || ''}
+        readOnly={options.readOnly}
         value={form[field]}
         onChange={(e) =>
           updateField(
@@ -674,7 +797,7 @@ export default function VendorsPage() {
               </div>
             </div>
 
-            <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
+            {/* <div className="bg-white rounded-xl border border-[#e8edf3] p-5 shadow-sm">
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-xs font-semibold text-[#8993a5]">
@@ -692,7 +815,7 @@ export default function VendorsPage() {
                   <Wallet className="h-5 w-5 text-amber-600" />
                 </div>
               </div>
-            </div>
+            </div> */}
           </div>
 
           {summaryError && (
@@ -935,6 +1058,46 @@ export default function VendorsPage() {
             </div>
 
             <form onSubmit={handleSubmit} className="p-5 space-y-6">
+              {!editingVendor && (
+                <fieldset className="rounded-lg border border-[#d5e0dd] p-3">
+                  <legend className="px-1 text-xs font-bold text-[#17223a]">
+                    Business Role <span className="text-red-500">*</span>
+                  </legend>
+                  <div className="flex flex-wrap gap-5">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#17223a]">
+                      <input
+                        type="checkbox"
+                        checked={form.businessRoles.includes('VENDOR')}
+                        disabled
+                        className="h-4 w-4 accent-[#2769d7]"
+                      />
+                      Vendor
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#17223a]">
+                      <input
+                        type="checkbox"
+                        checked={form.businessRoles.includes('CUSTOMER')}
+                        onChange={(event) => {
+                          const businessRoles: VendorForm['businessRoles'] =
+                            event.target.checked
+                              ? ['VENDOR', 'CUSTOMER']
+                              : ['VENDOR'];
+                          setForm((previous) => ({
+                            ...previous,
+                            businessRoles,
+                          }));
+                        }}
+                        className="h-4 w-4 accent-[#2769d7]"
+                      />
+                      Customer
+                    </label>
+                  </div>
+                  <p className="mt-2 text-[10px] text-[#758195]">
+                    Vendor is required here. Select Customer to add both roles to the same party.
+                  </p>
+                </fieldset>
+              )}
+
               <section className="space-y-4">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-[#173e48] border-b pb-2">
                   Basic Information
@@ -982,11 +1145,18 @@ export default function VendorsPage() {
                     type: 'email',
                   })}
 
-                  {renderInput('GSTIN', 'gstin', {
-                    maxLength: 15,
-                    uppercase: true,
-                    placeholder: '15-character GSTIN',
-                  })}
+                  <div>
+                    {renderInput('GSTIN', 'gstin', {
+                      maxLength: 15,
+                      uppercase: true,
+                      placeholder: '15-character GSTIN',
+                    })}
+                    {gstinError && (
+                      <p role="alert" className="mt-1 text-[11px] font-semibold text-[#d75a67]">
+                        {gstinError}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </section>
 
@@ -1004,12 +1174,84 @@ export default function VendorsPage() {
 
                   {renderInput('City', 'city', { required: true })}
 
-                  {renderInput('State', 'state', { required: true })}
+                  <div className="relative">
+                    <label className={labelClass}>
+                      State <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.state}
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={stateSuggestionsOpen}
+                      aria-controls="vendor-state-suggestions"
+                      aria-activedescendant={
+                        activeStateSuggestionIndex >= 0
+                          ? `vendor-state-suggestion-${activeStateSuggestionIndex}`
+                          : undefined
+                      }
+                      onFocus={() => {
+                        if (form.state.trim().length >= 2) {
+                          setStateSuggestionsOpen(true);
+                        }
+                      }}
+                      onBlur={() => {
+                        window.setTimeout(
+                          () => setStateSuggestionsOpen(false),
+                          100,
+                        );
+                      }}
+                      onKeyDown={handleStateKeyDown}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setForm((previous) => ({
+                          ...previous,
+                          state: value,
+                          state_code: '',
+                        }));
+                        setStateSuggestionsOpen(value.trim().length >= 2);
+                        setActiveStateSuggestionIndex(-1);
+                      }}
+                      className={inputClass}
+                    />
+                    {stateSuggestionsOpen && stateSuggestions.length > 0 && (
+                      <div
+                        id="vendor-state-suggestions"
+                        role="listbox"
+                        className="absolute left-0 right-0 top-full z-50 mt-1 max-h-56 overflow-y-auto rounded-lg border border-[#d5e0dd] bg-white py-1 shadow-lg"
+                      >
+                        {stateSuggestions.map((state, index) => (
+                          <button
+                            key={`${state.code}-${state.name}`}
+                            id={`vendor-state-suggestion-${index}`}
+                            type="button"
+                            role="option"
+                            aria-selected={activeStateSuggestionIndex === index}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={() => selectStateSuggestion(state)}
+                            className={`flex w-full items-center justify-between px-3 py-2.5 text-left text-sm text-[#17223a] hover:bg-[#f1f4f8] ${
+                              activeStateSuggestionIndex === index
+                                ? 'bg-[#f1f4f8]'
+                                : ''
+                            }`}
+                          >
+                            <span>{state.name}</span>
+                            <span className="ml-3 shrink-0 text-xs text-[#758195]">
+                              {state.code}
+                              {state.legacy ? ' — legacy' : ''}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
                   {renderInput('State Code', 'state_code', {
                     required: true,
                     maxLength: 2,
                     placeholder: '2-digit code',
+                    readOnly: true,
                   })}
 
                   {renderInput('Pincode', 'pincode', {

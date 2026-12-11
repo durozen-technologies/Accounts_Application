@@ -26,6 +26,11 @@ export enum RecurringFrequency {
   YEARLY = 'YEARLY',
 }
 
+export enum ExpenseVoucherType {
+  VOUCHER = 'VOUCHER',
+  NON_VOUCHER = 'NON_VOUCHER',
+}
+
 @Entity('expenses')
 @Index('IDX_expenses_draft_number', ['draft_number'], { unique: true })
 export class Expense extends BaseEntity {
@@ -83,6 +88,18 @@ export class Expense extends BaseEntity {
 
   @Column({ type: 'text', nullable: true })
   remarks: string | null;
+
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  voucher_type: ExpenseVoucherType | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  voucher_no: string | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  voucher_id: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  non_voucher_reference: string | null;
 
   @Column({
     type: 'enum',

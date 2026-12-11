@@ -45,41 +45,19 @@ export const INDIAN_STATES: IndianState[] = [
 ];
 
 export function validateGSTINFormat(gstin: string): { valid: boolean; error?: string } {
-  const cleanGstin = gstin.trim().toUpperCase();
+  const cleanGstin = gstin.toUpperCase();
   if (cleanGstin.length !== 15) {
     return {
       valid: false,
-      error: `GSTIN must be exactly 15 characters (currently entered ${cleanGstin.length} characters).`,
+      error: 'GSTIN must be exactly 15 characters.',
     };
   }
 
-  if (!INDIAN_STATES.some((state) => state.code === cleanGstin.slice(0, 2))) {
+  if (!/^[A-Z0-9]{15}$/.test(cleanGstin)) {
     return {
       valid: false,
-      error: `GSTIN state code "${cleanGstin.slice(0, 2)}" is not valid.`,
+      error: 'GSTIN may contain only letters and numbers.',
     };
-  }
-
-  if (!/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanGstin)) {
-    return {
-      valid: false,
-      error: 'GSTIN format is invalid. Expected state code, PAN, entity, Z and checksum characters.',
-    };
-  }
-
-  const checksumAlphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  let checksumTotal = 0;
-  let factor = 2;
-  for (let index = cleanGstin.length - 2; index >= 0; index--) {
-    const characterValue = checksumAlphabet.indexOf(cleanGstin[index]);
-    const product = characterValue * factor;
-    checksumTotal += Math.floor(product / checksumAlphabet.length) + (product % checksumAlphabet.length);
-    factor = factor === 2 ? 1 : 2;
-  }
-  const expectedCheckCharacter =
-    checksumAlphabet[(checksumAlphabet.length - (checksumTotal % checksumAlphabet.length)) % checksumAlphabet.length];
-  if (cleanGstin[14] !== expectedCheckCharacter) {
-    return { valid: false, error: 'GSTIN checksum is invalid.' };
   }
 
   return { valid: true };

@@ -11,6 +11,23 @@ const APPROVED_MIGRATIONS = [
   'AddPayrollEmploymentDayBreakdown1796500000001',
   'AddSalaryPaymentIdempotencyKey1796600000000',
   'AddPayrollRefundAndReversalLinks1796600000001',
+  'AddEmployeePayrollReversalPermission1796680000000',
+  'AddEmployeeId1796700000000',
+  'AddPayrollItemLifecycle1796800000000',
+  'AllowOptionalDraftInvoiceNumbers1796900000000',
+  'AddExpenseVoucherClassification1797000000000',
+  'CreateSharedParties1797100000000',
+  'AddPdfFooterTextToCompanySettings1797200000000',
+  'UpdateDefaultCompanyPdfFooterText1797300000000',
+  'AddInvoicePoReferenceNumber1797400000000',
+  'PostedInvoiceNumberUniqueness1797500000000',
+  'AddReceiptNumberNormalizedUniqueness1797600000000',
+];
+const EMPLOYEE_ID_MIGRATION = 'AddEmployeeId1796700000000';
+const DEFERRED_PAYROLL_PERMISSION_MIGRATION = 'AddEmployeePayrollReversalPermission1796680000000';
+const PDF_FOOTER_MIGRATIONS = [
+  'AddPdfFooterTextToCompanySettings1797200000000',
+  'UpdateDefaultCompanyPdfFooterText1797300000000',
 ];
 const EXPECTED_REGISTERED_MIGRATIONS = [
   'InitialSchema1795167913012',
@@ -42,17 +59,31 @@ const EXPECTED_REGISTERED_MIGRATIONS = [
   'AddPayrollEmploymentDayBreakdown1796500000001',
   'AddSalaryPaymentIdempotencyKey1796600000000',
   'AddPayrollRefundAndReversalLinks1796600000001',
+  'AddEmployeePayrollReversalPermission1796680000000',
+  'AddEmployeeId1796700000000',
+  'AddPayrollItemLifecycle1796800000000',
+  'AllowOptionalDraftInvoiceNumbers1796900000000',
+  'AddExpenseVoucherClassification1797000000000',
+  'CreateSharedParties1797100000000',
+  'AddPdfFooterTextToCompanySettings1797200000000',
+  'UpdateDefaultCompanyPdfFooterText1797300000000',
+  'AddInvoicePoReferenceNumber1797400000000',
+  'PostedInvoiceNumberUniqueness1797500000000',
+  'AddReceiptNumberNormalizedUniqueness1797600000000',
 ];
 const BACKUP_FILE = process.env.DEPLOYMENT_BACKUP_FILE;
 const ADVISORY_LOCK_KEY = 1795407000000;
 const PROTECTED_TABLES = [
   'users',
+  'employees',
   'vendors',
+  'customers',
   'vendor_bills',
   'expenses',
   'journal_entries',
   'cash_bank_accounts',
   'account_transactions',
+  'invoices',
 ];
 
 type MigrationRow = { name: string; timestamp: string };
@@ -115,21 +146,49 @@ async function verifySchema(queryRunner: QueryRunner): Promise<void> {
   'payroll_runs',
   'salary_payments',
   'account_transactions',
+  'parties',
 ]],
   );
   const actualTables = new Set(tables.map((row: { table_name: string }) => row.table_name));
-  for (const table of ['bank_statements', 'bank_statement_lines', 'vendor_bill_itc_classifications']) {
+  for (const table of ['bank_statements', 'bank_statement_lines', 'vendor_bill_itc_classifications', 'parties']) {
     if (!actualTables.has(table)) fail(`Required table is missing after migration: ${table}`);
   }
 
   const expectedColumns: Record<string, string[]> = {
-    vendors: ['bank_verification_status', 'bank_verified_by_id', 'bank_verified_at', 'bank_verification_notes'],
+    customers: ['party_id'],
+    vendors: ['party_id', 'bank_verification_status', 'bank_verified_by_id', 'bank_verified_at', 'bank_verification_notes'],
+    parties: [
+      'name',
+      'business_name',
+      'contact_person',
+      'mobile',
+      'email',
+      'gstin',
+      'address',
+      'city',
+      'state',
+      'state_code',
+      'pincode',
+    ],
     vendor_bills: ['cess_amount', 'is_reverse_charge', 'itc_eligible', 'itc_blocked_reason', 'notes'],
     vendor_bill_items: ['cess_rate', 'cess_amount'],
-    expenses: ['employee_id', 'attachment_path', 'recurring_frequency', 'next_recurring_date', 'recurring_end_date', 'is_fixed_asset', 'fixed_asset_account_id'],
+    expenses: [
+      'employee_id',
+      'attachment_path',
+      'recurring_frequency',
+      'next_recurring_date',
+      'recurring_end_date',
+      'is_fixed_asset',
+      'fixed_asset_account_id',
+      'voucher_type',
+      'voucher_no',
+      'voucher_id',
+      'non_voucher_reference',
+    ],
     employees: [
   'employment_history_complete',
   'termination_effective_date',
+  'employee_id',
 ],
 
 payroll_items: [
@@ -137,10 +196,15 @@ payroll_items: [
   'paid_inactive_days',
   'unpaid_inactive_days',
   'unpaid_salary_deduction',
+  'posting_journal_entry_id',
+  'reversal_journal_entry_id',
+  'reversed_at',
 ],
 payroll_runs: ['reversal_journal_entry_id'],
 salary_payments: ['idempotency_key'],
 account_transactions: ['salary_payment_id'],
+company_settings: ['pdf_footer_text'],
+invoices: ['po_reference_number'],
   };
   for (const [table, columns] of Object.entries(expectedColumns)) {
     const rows = await queryRunner.query(
@@ -159,7 +223,11 @@ account_transactions: ['salary_payment_id'],
      FROM information_schema.columns
      WHERE table_schema = 'public'
        AND (table_name, column_name) IN (
+         ('employees', 'employee_id'),
          ('payroll_runs', 'reversal_journal_entry_id'),
+         ('payroll_items', 'posting_journal_entry_id'),
+         ('payroll_items', 'reversal_journal_entry_id'),
+         ('payroll_items', 'reversed_at'),
          ('salary_payments', 'idempotency_key'),
          ('account_transactions', 'salary_payment_id')
        )`,
@@ -169,8 +237,8 @@ account_transactions: ['salary_payment_id'],
       fail(`Expected nullable payroll link column: ${column.table_name}.${column.column_name}`);
     }
   }
-  if (nullablePayrollColumns.length !== 3) {
-    fail('Required nullable payroll reversal/refund columns are missing.');
+  if (nullablePayrollColumns.length !== 7) {
+    fail('Required nullable employee ID and payroll lifecycle/refund columns are missing.');
   }
 
   const indexes = await queryRunner.query(
@@ -183,6 +251,9 @@ account_transactions: ['salary_payment_id'],
     'uq_bank_statement_lines_matched_journal_line',
     'IDX_employee_inactive_periods_employee_from',
     'IDX_account_transactions_salary_payment_id',
+    'UQ_parties_gstin',
+    'UQ_invoices_invoice_number_normalized',
+    'UQ_invoices_po_reference_number_normalized',
   ]],
 );
 
@@ -196,20 +267,63 @@ for (const index of [
   'uq_bank_statement_lines_matched_journal_line',
   'IDX_employee_inactive_periods_employee_from',
   'IDX_account_transactions_salary_payment_id',
+  'UQ_parties_gstin',
+  'UQ_invoices_invoice_number_normalized',
+  'UQ_invoices_po_reference_number_normalized',
 ]) {
   if (!actualIndexes.has(index)) {
     fail(`Required index is missing after migration: ${index}`);
   }
 }
 
+const invoiceTriggers = await queryRunner.query(
+  `SELECT tgname FROM pg_trigger
+   WHERE tgrelid = 'public.invoices'::regclass
+     AND NOT tgisinternal
+     AND tgname = ANY($1::text[])`,
+  [['TR_invoices_po_reference_number_required']],
+);
+if (
+  !invoiceTriggers.some(
+    (trigger: { tgname: string }) =>
+      trigger.tgname === 'TR_invoices_po_reference_number_required',
+  )
+) {
+  fail('Required invoice PO reference trigger is missing.');
+}
+
   const constraints = await queryRunner.query(
     `SELECT conname FROM pg_constraint
      WHERE connamespace = 'public'::regnamespace
        AND conname = ANY($1::text[])`,
-    [['bank_statements_period_order', 'bank_statement_lines_amount_direction', 'bank_statement_lines_status_valid']],
+    [[
+      'bank_statements_period_order',
+      'bank_statement_lines_amount_direction',
+      'bank_statement_lines_status_valid',
+      'UQ_payroll_items_run_employee',
+      'FK_payroll_items_posting_journal_entry',
+      'FK_payroll_items_reversal_journal_entry',
+      'FK_customers_party',
+      'FK_vendors_party',
+      'UQ_customers_party_id',
+      'UQ_vendors_party_id',
+      'CHK_parties_gstin_normalized',
+    ]],
   );
   const actualConstraints = new Set(constraints.map((row: { conname: string }) => row.conname));
-  for (const constraint of ['bank_statements_period_order', 'bank_statement_lines_amount_direction', 'bank_statement_lines_status_valid']) {
+  for (const constraint of [
+    'bank_statements_period_order',
+    'bank_statement_lines_amount_direction',
+    'bank_statement_lines_status_valid',
+    'UQ_payroll_items_run_employee',
+    'FK_payroll_items_posting_journal_entry',
+    'FK_payroll_items_reversal_journal_entry',
+    'FK_customers_party',
+    'FK_vendors_party',
+    'UQ_customers_party_id',
+    'UQ_vendors_party_id',
+    'CHK_parties_gstin_normalized',
+  ]) {
     if (!actualConstraints.has(constraint)) fail(`Required constraint is missing after migration: ${constraint}`);
   }
 
@@ -222,10 +336,15 @@ for (const index of [
       AND tc.table_name = kcu.table_name
      WHERE tc.constraint_schema = 'public'
        AND tc.constraint_type = 'UNIQUE'
-       AND (tc.table_name, kcu.column_name) = ('salary_payments', 'idempotency_key')`,
+       AND (tc.table_name, kcu.column_name) IN (
+         ('salary_payments', 'idempotency_key'),
+         ('employees', 'employee_id'),
+         ('payroll_items', 'payroll_run_id'),
+         ('payroll_items', 'employee_id')
+       )`,
   );
-  if (uniquePayrollColumns.length !== 1) {
-    fail('Required salary payment idempotency uniqueness constraint is missing.');
+  if (uniquePayrollColumns.length !== 4) {
+    fail('Required employee ID, salary payment, and payroll item uniqueness constraints are missing.');
   }
 
   const foreignKeys = await queryRunner.query(
@@ -252,6 +371,7 @@ for (const index of [
     'expenses',
     'employee_inactive_periods',
     'payroll_runs',
+    'payroll_items',
     'account_transactions',
   ],
 ],
@@ -269,6 +389,8 @@ for (const index of [
     'employee_inactive_periods.employee_id->employees.id',
 'employee_inactive_periods.created_by_id->users.id',
     'payroll_runs.reversal_journal_entry_id->journal_entries.id',
+'payroll_items.posting_journal_entry_id->journal_entries.id',
+'payroll_items.reversal_journal_entry_id->journal_entries.id',
     'account_transactions.salary_payment_id->salary_payments.id',
   ]) {
     if (!fkKeys.has(key)) fail(`Required foreign key is missing after migration: ${key}`);
@@ -290,7 +412,14 @@ async function verifyIdentity(queryRunner: QueryRunner): Promise<void> {
   }
 }
 
-async function verifyMigrationPolicy(queryRunner: QueryRunner): Promise<void> {
+async function verifyMigrationPolicy(
+  queryRunner: QueryRunner,
+  phase?:
+    | 'employee-id-pending'
+    | 'employee-id-complete'
+    | 'pdf-footer-pending'
+    | 'pdf-footer-complete',
+): Promise<void> {
   const registered = (await getRegisteredMigrationNames(deploymentDataSource)).sort(
     (left, right) => migrationTimestamp(left) - migrationTimestamp(right),
   );
@@ -303,7 +432,34 @@ async function verifyMigrationPolicy(queryRunner: QueryRunner): Promise<void> {
   const pending = registered
     .filter((name) => !appliedNames.has(name))
     .sort((left, right) => migrationTimestamp(left) - migrationTimestamp(right));
-  const expectedPending = APPROVED_MIGRATIONS
+  if (phase === 'employee-id-pending' && appliedNames.has(EMPLOYEE_ID_MIGRATION)) {
+    fail('Employee ID migration is already applied; refusing to run it again.');
+  }
+  if (phase === 'employee-id-complete' && !appliedNames.has(EMPLOYEE_ID_MIGRATION)) {
+    fail('Employee ID migration was not recorded as applied.');
+  }
+  if (
+    phase === 'pdf-footer-pending' &&
+    PDF_FOOTER_MIGRATIONS.every((name) => appliedNames.has(name))
+  ) {
+    fail('PDF footer migrations are already applied; refusing to run them again.');
+  }
+  if (
+    phase === 'pdf-footer-complete' &&
+    PDF_FOOTER_MIGRATIONS.some((name) => !appliedNames.has(name))
+  ) {
+    fail('PDF footer migrations were not recorded as applied.');
+  }
+  const allowedPending = phase?.startsWith('employee-id')
+    ? phase === 'employee-id-pending'
+      ? [EMPLOYEE_ID_MIGRATION, DEFERRED_PAYROLL_PERMISSION_MIGRATION]
+      : [DEFERRED_PAYROLL_PERMISSION_MIGRATION]
+    : phase?.startsWith('pdf-footer')
+      ? phase === 'pdf-footer-pending'
+        ? PDF_FOOTER_MIGRATIONS
+        : []
+      : APPROVED_MIGRATIONS;
+  const expectedPending = allowedPending
     .filter((name) => !appliedNames.has(name))
     .sort((left, right) => migrationTimestamp(left) - migrationTimestamp(right));
   if (pending.length !== expectedPending.length || pending.some((name, index) => name !== expectedPending[index])) {
@@ -312,6 +468,11 @@ async function verifyMigrationPolicy(queryRunner: QueryRunner): Promise<void> {
 }
 async function main(): Promise<void> {
   const preflightOnly = process.argv.includes('--preflight-only');
+  const employeeIdOnly = process.argv.includes('--employee-id-only');
+  const pdfFooterOnly = process.argv.includes('--pdf-footer-only');
+  if (employeeIdOnly && pdfFooterOnly) {
+    fail('Only one targeted migration mode can be selected.');
+  }
 
   if (!preflightOnly) {
     validateBackup();
@@ -324,7 +485,14 @@ async function main(): Promise<void> {
   try {
     await queryRunner.connect();
     await verifyIdentity(queryRunner);
-    await verifyMigrationPolicy(queryRunner);
+    await verifyMigrationPolicy(
+      queryRunner,
+      employeeIdOnly
+        ? 'employee-id-pending'
+        : pdfFooterOnly
+          ? 'pdf-footer-pending'
+          : undefined,
+    );
     const beforeCounts = await getProtectedCounts(queryRunner);
     if (process.argv.includes('--preflight-only')) {
       console.log('Deployment migration preflight succeeded; no migration was executed.');
@@ -334,12 +502,46 @@ async function main(): Promise<void> {
     await queryRunner.query('SELECT pg_advisory_lock($1)', [ADVISORY_LOCK_KEY]);
     lockAcquired = true;
     await verifyIdentity(queryRunner);
-    await verifyMigrationPolicy(queryRunner);
+    await verifyMigrationPolicy(
+      queryRunner,
+      employeeIdOnly
+        ? 'employee-id-pending'
+        : pdfFooterOnly
+          ? 'pdf-footer-pending'
+          : undefined,
+    );
     await queryRunner.startTransaction();
     transactionStarted = true;
     const executor = new MigrationExecutor(deploymentDataSource, queryRunner);
     executor.transaction = 'none';
-    await executor.executePendingMigrations();
+    if (employeeIdOnly || pdfFooterOnly) {
+      const selectedNames = employeeIdOnly
+        ? [EMPLOYEE_ID_MIGRATION]
+        : PDF_FOOTER_MIGRATIONS;
+      const pendingMigrations = await executor.getPendingMigrations();
+      const selectedMigrations = pendingMigrations.filter((pending) =>
+        selectedNames.includes(pending.name),
+      );
+      if (selectedMigrations.length !== pendingMigrations.length) {
+        fail('Unexpected non-footer migration is pending in targeted migration mode.');
+      }
+      if (selectedMigrations.length === 0) {
+        fail(`Required migration is not pending: ${selectedNames.join(', ')}`);
+      }
+      for (const migration of selectedMigrations) {
+        await executor.executeMigration(migration);
+      }
+    } else {
+      await executor.executePendingMigrations();
+    }
+    await verifyMigrationPolicy(
+      queryRunner,
+      employeeIdOnly
+        ? 'employee-id-complete'
+        : pdfFooterOnly
+          ? 'pdf-footer-complete'
+          : undefined,
+    );
     await verifySchema(queryRunner);
     const afterCounts = await getProtectedCounts(queryRunner);
     if (JSON.stringify(beforeCounts) !== JSON.stringify(afterCounts)) {
@@ -347,7 +549,13 @@ async function main(): Promise<void> {
     }
     await queryRunner.commitTransaction();
     transactionStarted = false;
-    console.log('Deployment migration preflight, migration execution and schema verification succeeded.');
+    console.log(
+      employeeIdOnly
+        ? 'Employee ID migration executed and verified; all other pending migrations were left untouched.'
+        : pdfFooterOnly
+          ? 'PDF footer migration executed and verified; all other pending migrations were left untouched.'
+          : 'Deployment migration preflight, migration execution and schema verification succeeded.',
+    );
   } catch (error) {
     if (transactionStarted && queryRunner.isTransactionActive) {
       await queryRunner.rollbackTransaction();

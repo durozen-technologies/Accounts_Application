@@ -24,9 +24,9 @@ async function initializeFreshDatabase(): Promise<void> {
     console.log('Database verified:', currentDatabase);
 
     // Verify that all expected migrations are registered.
-    if (AppDataSource.migrations.length !== 25) {
+    if (AppDataSource.migrations.length !== 38) {
       throw new Error(
-        `Expected 25 migrations, found ${AppDataSource.migrations.length}`,
+        `Expected 38 migrations, found ${AppDataSource.migrations.length}`,
       );
     }
 

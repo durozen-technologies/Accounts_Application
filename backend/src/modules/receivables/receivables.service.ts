@@ -5,7 +5,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager } from 'typeorm';
+import { QueryFailedError, Repository, DataSource, EntityManager } from 'typeorm';
 import { CustomerPayment } from './entities/customer-payment.entity';
 import { PaymentAllocation } from './entities/payment-allocation.entity';
 import { Invoice } from '../invoices/entities/invoice.entity';
@@ -13,18 +13,40 @@ import { CashBankAccount } from '../cash-bank/entities/cash-bank-account.entity'
 import { AccountingService } from '../accounting/accounting.service';
 import { ChartOfAccounts } from '../accounting/entities/chart-of-accounts.entity';
 import { CompanyService } from '../company/company.service';
+import { CompanyPdfHeader } from '../company/company-pdf-header';
+import { CompanyPdfFooter } from '../company/company-pdf-footer';
 import { FinancialYear } from '../company/entities/financial-year.entity';
 import { FinancialYearStatus } from '../../shared/enums/financial-year-status.enum';
 import { PaymentStatus } from '../../shared/enums/payment-status.enum';
+import { getBusinessDateInIndia, getDueDateAgeing } from '../../shared/utils/ageing.util';
 import { InvoiceStatus } from '../../shared/enums/invoice-status.enum';
 import { JournalSourceType } from '../../shared/enums/journal-source-type.enum';
 import { AccountType } from '../../shared/enums/account-type.enum';
 import { Customer } from '../customers/entities/customer.entity';
 import { AuditService } from '../audit/audit.service';
-import { CreateReceiptDto, AllocateAdvanceDto, ReverseReceiptDto } from './dto/receipt.dto';
+import {
+  AllocateAdvanceDto,
+  CreateReceiptDto,
+  MAX_RECEIPT_AMOUNT,
+  ReverseReceiptDto,
+} from './dto/receipt.dto';
 import { PaymentMode } from '../../shared/enums/payment-mode.enum';
 import { NotificationsService } from '../notifications/notifications.service';
-import PDFDocument = require('pdfkit');
+import PDFDocument from 'pdfkit';
+
+const RECEIPT_NUMBER_UNIQUE_CONSTRAINT =
+  'UQ_97d7755106d3aad226830593662';
+const NEW_INVOICE_NUMBER_PATTERN =
+  /^DZT\/INV\/[0-9]{4}-[0-9]{2}\/[0-9]{4,}$/;
+
+const hasAtMostTwoDecimalPlaces = (value: number): boolean => {
+  const stringValue = String(value);
+  return (
+    Number.isFinite(value) &&
+    !/[eE]/.test(stringValue) &&
+    (stringValue.split('.')[1]?.length ?? 0) <= 2
+  );
+};
 
 @Injectable()
 export class ReceivablesService {
@@ -45,6 +67,64 @@ export class ReceivablesService {
     private readonly dataSource: DataSource,
     private readonly notificationsService: NotificationsService,
   ) {}
+
+  private normalizeReceiptNumber(value: string | null | undefined): string | null {
+    const normalized = value?.trim();
+    return normalized ? normalized : null;
+  }
+
+  private duplicateReceiptNumberMessage(receiptNumber: string): string {
+    return `Receipt ID ${receiptNumber.trim()} is already registered. Please enter a different Receipt ID.`;
+  }
+
+  async checkDuplicateReceiptNumber(
+    receiptNumber?: string,
+  ): Promise<{ duplicate: boolean }> {
+    const normalized = this.normalizeReceiptNumber(receiptNumber);
+    if (!normalized) return { duplicate: false };
+
+    const rows = (await this.dataSource.query(
+      `SELECT EXISTS (
+        SELECT 1
+        FROM "customer_payments"
+        WHERE LOWER(BTRIM("receipt_number")) = LOWER(BTRIM($1))
+      ) AS "duplicate"`,
+      [normalized],
+    )) as { duplicate: boolean }[];
+
+    return { duplicate: Boolean(rows[0]?.duplicate) };
+  }
+
+  private async assertReceiptNumberAvailable(
+    manager: EntityManager,
+    receiptNumber: string,
+    excludeReceiptId?: string,
+  ): Promise<void> {
+    const normalized = this.normalizeReceiptNumber(receiptNumber);
+    if (!normalized) return;
+
+    const parameters: (string | null)[] = [normalized];
+    let excludeClause = '';
+    if (excludeReceiptId) {
+      parameters.push(excludeReceiptId);
+      excludeClause = 'AND "id" <> $2';
+    }
+
+    const existing = (await manager.query(
+      `SELECT "id"
+       FROM "customer_payments"
+       WHERE LOWER(BTRIM("receipt_number")) = LOWER(BTRIM($1))
+       ${excludeClause}
+       LIMIT 1`,
+      parameters,
+    )) as { id: string }[];
+
+    if (existing.length > 0) {
+      throw new ConflictException(
+        this.duplicateReceiptNumberMessage(normalized),
+      );
+    }
+  }
 
   private toDateOnly(value: string | Date | null | undefined): string | null {
     if (!value) return null;
@@ -127,23 +207,46 @@ export class ReceivablesService {
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new BadRequestException('Amount must be a valid number greater than zero.');
     }
-    if (amount > 500000) {
-      throw new BadRequestException('Receipt amount cannot exceed ₹5,00,000.');
+    if (!hasAtMostTwoDecimalPlaces(amount)) {
+      throw new BadRequestException('Receipt amount must have no more than 2 decimal places.');
+    }
+    if (amount > MAX_RECEIPT_AMOUNT) {
+      throw new BadRequestException(
+        'Maximum receipt amount allowed is ₹50,00,000.',
+      );
+    }
+    if (
+      dto.receipt_number !== undefined &&
+      dto.receipt_number !== null &&
+      (dto.receipt_number.trim().length === 0 ||
+        dto.receipt_number.length > 100)
+    ) {
+      throw new BadRequestException(
+        'Receipt ID must contain 1 to 100 non-whitespace characters.',
+      );
     }
     if (!Object.values(PaymentMode).includes(dto.payment_mode)) {
       throw new BadRequestException('A valid payment mode is required.');
     }
-    const paymentDate = new Date(dto.payment_date);
-    if (!dto.payment_date || Number.isNaN(paymentDate.getTime())) {
+    const paymentDateOnly = dto.payment_date ?? '';
+    const paymentDate = new Date(`${paymentDateOnly}T00:00:00.000Z`);
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(paymentDateOnly) ||
+      Number.isNaN(paymentDate.getTime()) ||
+      paymentDate.toISOString().slice(0, 10) !== paymentDateOnly
+    ) {
       throw new BadRequestException('A valid payment date is required.');
     }
     if (dto.reference_number && dto.reference_number.trim().length > 100) {
       throw new BadRequestException('Reference / UTR number must not exceed 100 characters');
     }
 
+    const requestedReceiptNumber =
+      this.normalizeReceiptNumber(dto.receipt_number);
+
     const matchesIdempotentRequest = (existing: CustomerPayment) => {
-      const requestDate = paymentDate.toISOString().slice(0, 10);
-      const existingDate = new Date(existing.payment_date).toISOString().slice(0, 10);
+      const requestDate = paymentDateOnly;
+      const existingDate = this.toDateOnly(existing.payment_date);
       const allocationsMatch =
         !dto.allocations?.length ||
         ((existing.allocations || []).length === dto.allocations.length &&
@@ -161,6 +264,9 @@ export class ReceivablesService {
         existing.receiving_account_id === dto.receiving_account_id &&
         existingDate === requestDate &&
         existing.reference_number === (dto.reference_number || null) &&
+        (!requestedReceiptNumber ||
+          this.normalizeReceiptNumber(existing.receipt_number)?.toLowerCase() ===
+            requestedReceiptNumber.toLowerCase()) &&
         allocationsMatch
       );
     };
@@ -234,13 +340,32 @@ export class ReceivablesService {
       const allocationByInvoice = new Map<string, number>();
       for (const alloc of requestedAllocations) {
         const rawAllocation = Number(alloc.allocated_amount);
-        if (!Number.isFinite(rawAllocation) || rawAllocation <= 0) {
-          throw new BadRequestException('Allocation amounts must be valid positive numbers.');
+        if (
+          !Number.isFinite(rawAllocation) ||
+          rawAllocation <= 0 ||
+          !hasAtMostTwoDecimalPlaces(rawAllocation)
+        ) {
+          throw new BadRequestException(
+            'Allocation amounts must be valid positive amounts with no more than 2 decimal places.',
+          );
         }
-        const allocAmount = Number(rawAllocation.toFixed(2));
+        if (rawAllocation > MAX_RECEIPT_AMOUNT) {
+          throw new BadRequestException(
+            'Maximum allocation amount allowed is ₹50,00,000.',
+          );
+        }
+        const allocAmount = rawAllocation;
+        const nextAmount = Number(
+          ((allocationByInvoice.get(alloc.invoice_id) || 0) + allocAmount).toFixed(2),
+        );
+        if (nextAmount > MAX_RECEIPT_AMOUNT) {
+          throw new BadRequestException(
+            'Maximum allocation amount allowed is ₹50,00,000.',
+          );
+        }
         allocationByInvoice.set(
           alloc.invoice_id,
-          Number(((allocationByInvoice.get(alloc.invoice_id) || 0) + allocAmount).toFixed(2)),
+          nextAmount,
         );
       }
 
@@ -253,7 +378,7 @@ export class ReceivablesService {
         if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
           throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
         }
-        if (allocAmount > Number(inv.balance_due) + 0.01) {
+        if (allocAmount > Number(inv.balance_due)) {
           throw new BadRequestException(
             `Allocated amount ₹${allocAmount} exceeds invoice ${inv.invoice_number} remaining balance due ₹${inv.balance_due}`,
           );
@@ -293,10 +418,46 @@ export class ReceivablesService {
         throw new BadRequestException('Receiving cash/bank account not found');
       }
 
-      const count = await manager.count(CustomerPayment, {
-        where: { financial_year_id: lockedFinancialYear.id },
-      });
-      const receiptNumber = `DZT/REC/${lockedFinancialYear.name}/${String(count + 1).padStart(4, '0')}`;
+      let receiptNumber = requestedReceiptNumber;
+      if (receiptNumber) {
+        await this.assertReceiptNumberAvailable(
+          manager,
+          receiptNumber,
+        );
+      } else {
+        const escapedFinancialYearName = lockedFinancialYear.name.replace(
+          /[.*+?^${}()|[\]\\]/g,
+          '\\$&',
+        );
+        const numberPattern =
+          `^DZT/REC/${escapedFinancialYearName}/([0-9]{4,})$`;
+        const existingNumbers = await manager
+          .createQueryBuilder(CustomerPayment, 'receipt')
+          .select('receipt.receipt_number', 'receipt_number')
+          .where('receipt.receipt_number ~ :numberPattern', {
+            numberPattern,
+          })
+          .getRawMany<{ receipt_number: string }>();
+        let sequence = existingNumbers.reduce((maximum, row) => {
+          const match = row.receipt_number.match(new RegExp(numberPattern));
+          return match
+            ? Math.max(maximum, Number.parseInt(match[1], 10) || 0)
+            : maximum;
+        }, 0) + 1;
+
+        while (!receiptNumber) {
+          const candidate =
+            `DZT/REC/${lockedFinancialYear.name}/${String(sequence).padStart(4, '0')}`;
+          const duplicate = await manager.findOne(CustomerPayment, {
+            where: { receipt_number: candidate },
+          });
+          if (!duplicate) {
+            receiptNumber = candidate;
+          } else {
+            sequence += 1;
+          }
+        }
+      }
 
       // 1. Create CustomerPayment record
       const payment = manager.create(CustomerPayment, {
@@ -331,7 +492,7 @@ export class ReceivablesService {
         if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
           throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
         }
-        if (item.amount > Number(inv.balance_due) + 0.01) {
+        if (item.amount > Number(inv.balance_due)) {
           throw new BadRequestException(
             `Allocated amount ₹${item.amount} exceeds invoice ${inv.invoice_number} remaining balance due ₹${inv.balance_due}`,
           );
@@ -411,34 +572,70 @@ export class ReceivablesService {
 
         return savedPayment.id;
       });
-    } catch (error: any) {
-      if (key && (error?.driverError?.code === '23505' || error?.code === '23505')) {
+    } catch (error: unknown) {
+      const databaseError =
+        error instanceof QueryFailedError
+          ? (error.driverError as {
+              code?: string;
+              constraint?: string;
+              detail?: string;
+            })
+          : (error as {
+              code?: string;
+              constraint?: string;
+              detail?: string;
+            });
+      if (key && databaseError?.code === '23505') {
         const concurrentReceipt = await this.paymentRepository.findOne({
           where: { idempotency_key: key },
           relations: ['customer', 'receiving_account', 'allocations', 'allocations.invoice', 'journal_entry'],
         });
-        if (concurrentReceipt && matchesIdempotentRequest(concurrentReceipt)) {
-          return concurrentReceipt;
+        if (concurrentReceipt) {
+          if (matchesIdempotentRequest(concurrentReceipt)) {
+            return concurrentReceipt;
+          }
+          throw new ConflictException(
+            'Idempotency key was already used for a different receipt.',
+          );
         }
       }
+
+      if (
+        databaseError?.code === '23505' &&
+        (databaseError.constraint === RECEIPT_NUMBER_UNIQUE_CONSTRAINT ||
+          databaseError.constraint === 'UQ_customer_payments_receipt_number_normalized' ||
+          databaseError.detail?.includes('(receipt_number)'))
+      ) {
+        const duplicateMessage = this.duplicateReceiptNumberMessage(
+          requestedReceiptNumber || '',
+        );
+        throw new ConflictException(
+          requestedReceiptNumber
+            ? duplicateMessage
+            : 'Receipt ID already exists. Enter a different receipt ID.',
+        );
+      }
+
       throw error;
     }
 
- const auditLog = await this.auditService.log({
+const createdPayment = await this.findById(paymentId);
+
+const auditLog = await this.auditService.log({
   user_id: userId,
   action: 'CREATE_RECEIPT',
   entity_type: 'RECEIPT',
   entity_id: paymentId,
   new_values: {
     customer_id: dto.customer_id,
+    receipt_number: createdPayment.receipt_number,
+    payment_date: this.toDateOnly(createdPayment.payment_date),
     amount: totalAmount,
     unallocated_amount: unallocatedAmount,
     payment_mode: dto.payment_mode,
     reference_number: dto.reference_number,
   },
 });
-
-const createdPayment = await this.findById(paymentId);
 
 await this.notificationsService.notifyOtherRoleSafely(userId, {
   title: 'Customer Payment Received',
@@ -484,19 +681,38 @@ return createdPayment;
     const allocationByInvoice = new Map<string, number>();
     for (const alloc of dto.allocations) {
       const rawAmount = Number(alloc.allocated_amount);
-      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
-        throw new BadRequestException('Allocation amounts must be valid positive numbers.');
+      if (
+        !Number.isFinite(rawAmount) ||
+        rawAmount <= 0 ||
+        !hasAtMostTwoDecimalPlaces(rawAmount)
+      ) {
+        throw new BadRequestException(
+          'Allocation amounts must be valid positive amounts with no more than 2 decimal places.',
+        );
+      }
+      if (rawAmount > MAX_RECEIPT_AMOUNT) {
+        throw new BadRequestException(
+          'Maximum allocation amount allowed is ₹50,00,000.',
+        );
+      }
+      const combinedAmount = Number(
+        ((allocationByInvoice.get(alloc.invoice_id) || 0) + rawAmount).toFixed(2),
+      );
+      if (combinedAmount > MAX_RECEIPT_AMOUNT) {
+        throw new BadRequestException(
+          'Maximum allocation amount allowed is ₹50,00,000.',
+        );
       }
       allocationByInvoice.set(
         alloc.invoice_id,
-        Number(((allocationByInvoice.get(alloc.invoice_id) || 0) + rawAmount).toFixed(2)),
+        combinedAmount,
       );
     }
 
     const requestedTotal = Number(
       Array.from(allocationByInvoice.values()).reduce((sum, amount) => sum + amount, 0).toFixed(2),
     );
-    if (requestedTotal > availableAdvance + 0.01) {
+    if (requestedTotal > availableAdvance) {
       throw new BadRequestException(
         `Total allocation (₹${requestedTotal}) exceeds available advance (₹${availableAdvance})`,
       );
@@ -513,7 +729,7 @@ return createdPayment;
       }
 
       const currentAvailableAdvance = Number(lockedPayment.unallocated_amount) || 0;
-      if (requestedTotal > currentAvailableAdvance + 0.01) {
+      if (requestedTotal > currentAvailableAdvance) {
         throw new BadRequestException(
           `Total allocation (₹${requestedTotal}) exceeds available advance (₹${currentAvailableAdvance})`,
         );
@@ -533,7 +749,7 @@ return createdPayment;
         if (inv.status === InvoiceStatus.DRAFT || inv.status === InvoiceStatus.CANCELLED) {
           throw new BadRequestException(`Cannot allocate to invoice in ${inv.status} status`);
         }
-        if (allocAmount > Number(inv.balance_due) + 0.01) {
+        if (allocAmount > Number(inv.balance_due)) {
           throw new BadRequestException(
             `Allocated amount ₹${allocAmount} exceeds invoice ${inv.invoice_number} balance due ₹${inv.balance_due}`,
           );
@@ -939,8 +1155,9 @@ return this.findById(payment.id);
 
   async generateReceiptPdf(paymentId: string): Promise<{ filename: string; buffer: Buffer }> {
     const payment = await this.findById(paymentId);
+    const branding = await CompanyPdfHeader.loadBranding(this.companyService);
     const buffer = await new Promise<Buffer>((resolve, reject) => {
-      const doc = new PDFDocument({ size: 'A4', margin: 42 });
+      const doc = new PDFDocument({ size: 'A4', margin: 0, bufferPages: true });
       const chunks: Buffer[] = [];
       doc.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -956,10 +1173,41 @@ return this.findById(payment.id);
         green: '#1b9e76',
         red: '#d75a67',
       };
-      const left = 42;
-      const right = doc.page.width - 42;
+      const left = 28;
+      const right = doc.page.width - 28;
       const width = right - left;
-      const bottom = doc.page.height - 42;
+      const bottom = doc.page.height - 28;
+      const receiptBranding = {
+        ...branding,
+        gstin: branding.gstin.trim()
+          ? `GSTIN: ${branding.gstin.trim().replace(/^GSTIN:\s*/i, '')}`
+          : '',
+      };
+      const drawPageFrame = () => {
+        doc
+          .lineWidth(0.7)
+          .roundedRect(
+            16,
+            16,
+            doc.page.width - 32,
+            doc.page.height - 32,
+            4,
+          )
+          .strokeColor(colors.border)
+          .stroke();
+      };
+      const drawCompanyHeader = () => {
+        drawPageFrame();
+        CompanyPdfHeader.drawPdfKitHeader(doc, receiptBranding, {
+          left,
+          top: 22,
+          logoWidth: 42,
+          logoHeight: 42,
+          textWidth: 350,
+        });
+        doc.moveTo(left, 78).lineTo(right, 78)
+          .strokeColor(colors.border).lineWidth(1).stroke();
+      };
       const formatINR = (value: number | string | null | undefined) =>
         `INR ${new Intl.NumberFormat('en-IN', {
           minimumFractionDigits: 2,
@@ -968,13 +1216,14 @@ return this.findById(payment.id);
       const formatDate = (value: Date | string | null | undefined) => {
         if (!value) return '-';
         const dateValue = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
-        const date = new Date(`${dateValue}T12:00:00`);
+        const date = new Date(`${dateValue}T00:00:00.000Z`);
         return Number.isNaN(date.getTime())
           ? '-'
           : new Intl.DateTimeFormat('en-IN', {
               day: '2-digit',
               month: 'short',
               year: 'numeric',
+              timeZone: 'Asia/Kolkata',
             }).format(date);
       };
       const amountInWords = (value: number | string) => {
@@ -1021,14 +1270,14 @@ return this.findById(payment.id);
         doc.roundedRect(x, y, w, h, 7).fillAndStroke(fill, colors.border);
       };
       const allocations = payment.allocations || [];
-      const tableWidths = [24, 164, 80, 105, width - 373];
-      const tableLabels = ['#', 'INVOICE NUMBER', 'INVOICE DATE', 'INVOICE AMOUNT', 'AMOUNT SETTLED'];
+      const tableWidths = [32, 156, 82, 105, width - 375];
+      const tableLabels = ['No.', 'INVOICE NUMBER', 'INVOICE DATE', 'INVOICE AMOUNT', 'AMOUNT SETTLED'];
       const drawTableHeader = (y: number) => {
-        doc.roundedRect(left, y, width, 25, 4).fill(colors.light);
+        doc.roundedRect(left, y, width, 22, 4).fill(colors.light);
         let x = left;
         tableLabels.forEach((label, index) => {
           const colWidth = tableWidths[index];
-          doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted).text(
+          doc.font('Helvetica-Bold').fontSize(index === 1 ? 6.1 : 6.5).fillColor(colors.muted).text(
             label,
             x + 7,
             y + 8,
@@ -1036,57 +1285,61 @@ return this.findById(payment.id);
           );
           x += colWidth;
         });
-        return y + 25;
+        return y + 22;
       };
 
       const statusColor = payment.status === PaymentStatus.REVERSED ? colors.red : colors.green;
-      doc.font('Helvetica-Bold').fontSize(15).fillColor(colors.teal)
-        .text('DUROZEN TECHNOLOGIES PRIVATE LIMITED', left, 42, { width: 360 });
-      doc.font('Helvetica').fontSize(8.5).fillColor(colors.muted)
-        .text('123 Tech Park, Anna Salai, Chennai, Tamil Nadu - 600002', left, 63);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(colors.ink)
-        .text('GSTIN: 33AABCD1234E1Z5  |  State Code: 33 (Tamil Nadu)', left, 77);
-      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-        .text('CIN: U72200TN2026PTC123456  |  Email: billing@durozen.com', left, 91);
-
-      const badgeWidth = 142;
-      doc.roundedRect(right - badgeWidth, 42, badgeWidth, 23, 4).fill(colors.teal);
-      doc.font('Helvetica-Bold').fontSize(9).fillColor('#ffffff')
-        .text('PAYMENT RECEIPT', right - badgeWidth, 49, { width: badgeWidth, align: 'center' });
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
-        .text(payment.receipt_number, right - 180, 73, { width: 180, align: 'right' });
-      doc.font('Helvetica').fontSize(8.5).fillColor(colors.muted)
-        .text('Status:', right - 95, 91, { width: 42, align: 'right' });
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(statusColor)
-        .text(payment.status, right - 48, 91, { width: 48, align: 'right' });
-      doc.moveTo(left, 112).lineTo(right, 112).strokeColor(colors.border).lineWidth(1).stroke();
-
-      const panelY = 126;
-      const panelHeight = 112;
-      const gap = 14;
+      const drawReceiptHeader = () => {
+        drawCompanyHeader();
+        const badgeWidth = 142;
+        doc.roundedRect(right - badgeWidth, 22, badgeWidth, 21, 4).fill(colors.teal);
+        doc.font('Helvetica-Bold').fontSize(9).fillColor('#ffffff')
+          .text('PAYMENT RECEIPT', right - badgeWidth, 28, {
+            width: badgeWidth,
+            align: 'center',
+          });
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(colors.ink)
+          .text(payment.receipt_number, right - 165, 49, {
+            width: 165,
+            align: 'right',
+          });
+        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
+          .text('Status:', right - 95, 66, { width: 42, align: 'right' });
+        doc.font('Helvetica-Bold').fontSize(8).fillColor(statusColor)
+          .text(payment.status, right - 48, 66, { width: 48, align: 'right' });
+      };
+      drawReceiptHeader();
+      let unexpectedPageAdded = false;
+      doc.on('pageAdded', () => {
+        unexpectedPageAdded = true;
+      });
+      const failPdfLayout = (message: string): never => {
+        doc.end();
+        throw new BadRequestException(message);
+      };
+      const panelY = 88;
+      const gap = 10;
       const customerWidth = 252;
       const metadataX = left + customerWidth + gap;
       const metadataWidth = width - customerWidth - gap;
-      roundedPanel(left, panelY, customerWidth, panelHeight);
-      roundedPanel(metadataX, panelY, metadataWidth, panelHeight);
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
-        .text('RECEIVED WITH THANKS FROM:', left + 12, panelY + 12);
-      doc.font('Helvetica-Bold').fontSize(10).fillColor(colors.ink)
-        .text(payment.customer?.name || '-', left + 12, panelY + 28, { width: customerWidth - 24 });
-      doc.font('Helvetica').fontSize(8.5).fillColor(colors.muted)
-        .text(payment.customer?.billing_address || 'Address on file', left + 12, panelY + 44, {
-          width: customerWidth - 24,
-          height: 24,
-          ellipsis: true,
-        });
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.ink)
-        .text(`GSTIN: ${payment.customer?.gstin || 'Unregistered / B2C'}`, left + 12, panelY + 73, {
-          width: customerWidth - 24,
-          ellipsis: true,
-        });
-      doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-        .text(`State: ${payment.customer?.state || 'Tamil Nadu'} (Code: ${payment.customer?.state_code || '33'})`,
-          left + 12, panelY + 89, { width: customerWidth - 24, ellipsis: true });
+      const customerName = payment.customer?.name || '-';
+      const customerAddress = payment.customer?.billing_address || 'Address on file';
+      const customerGstin = `GSTIN: ${payment.customer?.gstin || 'Unregistered / B2C'}`;
+      const customerState =
+        `State: ${payment.customer?.state || 'Tamil Nadu'} ` +
+        `(Code: ${payment.customer?.state_code || '33'})`;
+      const customerTextWidth = customerWidth - 24;
+      const customerNameHeight = doc.font('Helvetica-Bold').fontSize(9)
+        .heightOfString(customerName, { width: customerTextWidth });
+      const customerAddressHeight = doc.font('Helvetica').fontSize(7.5)
+        .heightOfString(customerAddress, { width: customerTextWidth });
+      const customerGstinHeight = doc.font('Helvetica-Bold').fontSize(7.2)
+        .heightOfString(customerGstin, { width: customerTextWidth });
+      const customerStateHeight = doc.font('Helvetica').fontSize(7.2)
+        .heightOfString(customerState, { width: customerTextWidth });
+      const customerContentHeight =
+        34 + customerNameHeight + customerAddressHeight +
+        customerGstinHeight + customerStateHeight;
 
       doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
         .text('RECEIPT METADATA:', metadataX + 12, panelY + 12);
@@ -1096,48 +1349,62 @@ return this.findById(payment.id);
         ['Deposited Account:', payment.receiving_account?.account_name || 'Bank'],
         ['Reference / UTR #:', payment.reference_number || '-'],
       ];
-      metadata.forEach(([label, value], index) => {
-        const rowY = panelY + 31 + index * 17;
-        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-          .text(label, metadataX + 12, rowY, { width: 96 });
-        doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.ink)
-          .text(value, metadataX + 109, rowY, {
-            width: metadataWidth - 121,
+      const metadataValueWidth = metadataWidth - 121;
+      const metadataRows = metadata.map(([label, value]) => {
+        const height = doc.font('Helvetica-Bold').fontSize(7.4)
+          .heightOfString(value, { width: metadataValueWidth });
+        return { label, value, height: Math.max(11, height + 2) };
+      });
+      const metadataContentHeight =
+        36 + metadataRows.reduce((total, row) => total + row.height + 2, 0);
+      const panelHeight = Math.max(82, customerContentHeight, metadataContentHeight);
+      roundedPanel(left, panelY, customerWidth, panelHeight);
+      roundedPanel(metadataX, panelY, metadataWidth, panelHeight);
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('RECEIVED WITH THANKS FROM:', left + 12, panelY + 9, { lineBreak: false });
+      let customerY = panelY + 22;
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.ink)
+        .text(customerName, left + 12, customerY, { width: customerTextWidth, lineGap: 0 });
+      customerY += customerNameHeight + 2;
+      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
+        .text(customerAddress, left + 12, customerY, { width: customerTextWidth, lineGap: 0 });
+      customerY += customerAddressHeight + 2;
+      doc.font('Helvetica-Bold').fontSize(7.2).fillColor(colors.ink)
+        .text(customerGstin, left + 12, customerY, { width: customerTextWidth, lineGap: 0 });
+      customerY += customerGstinHeight + 2;
+      doc.font('Helvetica').fontSize(7.2).fillColor(colors.muted)
+        .text(customerState, left + 12, customerY, { width: customerTextWidth, lineGap: 0 });
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
+        .text('RECEIPT METADATA:', metadataX + 12, panelY + 9, { lineBreak: false });
+      let metadataY = panelY + 23;
+      metadataRows.forEach(({ label, value, height }) => {
+        doc.font('Helvetica').fontSize(7.2).fillColor(colors.muted)
+          .text(label, metadataX + 12, metadataY, { width: 96, lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(7.4).fillColor(colors.ink)
+          .text(value, metadataX + 109, metadataY, {
+            width: metadataValueWidth,
             align: 'right',
-            ellipsis: true,
+            lineGap: 0,
           });
+        metadataY += height + 2;
       });
 
-      let y = panelY + panelHeight + 20;
+      let y = panelY + panelHeight + 9;
       doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.muted)
-        .text('INVOICE SETTLEMENT ALLOCATIONS', left, y);
-      y += 14;
+        .text('INVOICE SETTLEMENT ALLOCATIONS', left, y, { lineBreak: false });
+      y += 11;
       y = drawTableHeader(y);
       if (allocations.length === 0) {
-        doc.rect(left, y, width, 36).fillAndStroke('#ffffff', colors.border);
-        doc.font('Helvetica').fontSize(8.5).fillColor(colors.muted)
+        doc.rect(left, y, width, 28).fillAndStroke('#ffffff', colors.border);
+        doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
           .text('No invoice allocations. Entire amount is held as Customer Advance (Liability).',
-            left + 10, y + 13, { width: width - 20, align: 'center' });
-        y += 36;
+            left + 10, y + 9, { width: width - 20, align: 'center', lineBreak: false });
+        y += 28;
       } else {
+        const rowBudget = (bottom - y - 158) / allocations.length;
+        const allocationFontSize = Math.max(5.2, Math.min(8.2, (rowBudget - 4) / 1.15));
         for (const [index, allocation] of allocations.entries()) {
           const invoiceNumber = allocation.invoice?.invoice_number || allocation.invoice_id;
-          const rowHeight = Math.max(
-            27,
-            doc.font('Helvetica').fontSize(8.5).heightOfString(invoiceNumber, {
-              width: tableWidths[1] - 14,
-            }) + 12,
-          );
-          if (y + rowHeight > bottom - 24) {
-            doc.addPage();
-            y = 44;
-            doc.font('Helvetica-Bold').fontSize(10).fillColor(colors.teal)
-              .text(`PAYMENT RECEIPT - ${payment.receipt_number} (CONTINUED)`, left, y);
-            y += 22;
-            y = drawTableHeader(y);
-          }
-          doc.rect(left, y, width, rowHeight)
-            .fillAndStroke(index % 2 === 0 ? '#ffffff' : '#fbfcfd', colors.border);
           const values = [
             String(index + 1),
             invoiceNumber,
@@ -1145,15 +1412,30 @@ return this.findById(payment.id);
             formatINR(allocation.invoice?.total_amount),
             formatINR(allocation.allocated_amount),
           ];
+          const cellHeights = values.map((value, columnIndex) =>
+            doc
+              .font(columnIndex === 4 ? 'Helvetica-Bold' : 'Helvetica')
+              .fontSize(allocationFontSize)
+              .heightOfString(value, { width: tableWidths[columnIndex] - 10 }),
+          );
+          const rowHeight = Math.max(16, Math.max(...cellHeights) + 6);
+          if (y + rowHeight > bottom - 150) {
+            failPdfLayout(
+              'The complete receipt voucher cannot fit legibly on one A4 page.',
+            );
+          }
+          doc.rect(left, y, width, rowHeight)
+            .fillAndStroke(index % 2 === 0 ? '#ffffff' : '#fbfcfd', colors.border);
           let x = left;
           values.forEach((value, columnIndex) => {
+            const cellHeight = cellHeights[columnIndex];
             doc.font(columnIndex === 4 ? 'Helvetica-Bold' : 'Helvetica')
-              .fontSize(8.5)
+              .fontSize(allocationFontSize)
               .fillColor(columnIndex === 4 ? colors.green : colors.ink)
-              .text(value, x + 7, y + 9, {
-                width: tableWidths[columnIndex] - 14,
+              .text(value, x + 5, y + (rowHeight - cellHeight) / 2, {
+                width: tableWidths[columnIndex] - 10,
                 align: columnIndex > 2 ? 'right' : 'left',
-                ellipsis: true,
+                lineGap: 0,
               });
             x += tableWidths[columnIndex];
           });
@@ -1162,83 +1444,126 @@ return this.findById(payment.id);
       }
 
       const wordsText = amountInWords(payment.amount);
-      const wordsHeight = doc.font('Helvetica-Bold').fontSize(9).heightOfString(wordsText, {
-        width: 265 - 24,
-      });
-      let finalSummaryY = y + 18;
-      const summaryHeight = Math.max(76, wordsHeight + 42);
-      if (finalSummaryY + summaryHeight > bottom - 72) {
-        doc.addPage();
-        y = 44;
-        doc.font('Helvetica-Bold').fontSize(10).fillColor(colors.teal)
-          .text(`PAYMENT RECEIPT - ${payment.receipt_number} (CONTINUED)`, left, y);
-        y += 22;
-        finalSummaryY = y + 18;
-      }
-      const summaryGap = 14;
-      const wordsWidth = 265;
+      const wordsWidth = 255;
+      const summaryGap = 10;
       const totalsX = left + wordsWidth + summaryGap;
       const totalsWidth = width - wordsWidth - summaryGap;
+      const wordsHeight = doc.font('Helvetica-Bold').fontSize(7.5).heightOfString(wordsText, {
+        width: wordsWidth - 24,
+      });
+      const advanceText = Number(payment.unallocated_amount) > 0
+        ? `Unallocated Customer Advance: ${formatINR(payment.unallocated_amount)}`
+        : '';
+      const advanceHeight = advanceText
+        ? doc.font('Helvetica').fontSize(7).heightOfString(advanceText, {
+            width: totalsWidth - 24,
+          })
+        : 0;
+      const summaryHeight = Math.max(
+        60,
+        wordsHeight + 28,
+        advanceText ? 43 + advanceHeight : 0,
+      );
+      const finalSummaryY = y + 8;
+      if (finalSummaryY + summaryHeight + 72 > bottom) {
+        failPdfLayout(
+          'The complete receipt voucher cannot fit legibly on one A4 page.',
+        );
+      }
       roundedPanel(left, finalSummaryY, wordsWidth, summaryHeight);
       roundedPanel(totalsX, finalSummaryY, totalsWidth, summaryHeight, colors.light);
       doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.muted)
-        .text('AMOUNT IN WORDS:', left + 12, finalSummaryY + 12);
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(colors.teal)
-        .text(wordsText, left + 12, finalSummaryY + 29, {
+        .text('AMOUNT IN WORDS:', left + 12, finalSummaryY + 8, { lineBreak: false });
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.teal)
+        .text(wordsText, left + 12, finalSummaryY + 21, {
           width: wordsWidth - 24,
+          lineGap: 0,
         });
-      doc.font('Helvetica').fontSize(8.5).fillColor(colors.muted)
-        .text('Total Amount Received:', totalsX + 12, finalSummaryY + 27, {
-          width: 130,
+      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
+        .text('Total Amount Received:', totalsX + 12, finalSummaryY + 8, {
+          width: totalsWidth - 24,
+          lineBreak: false,
         });
-      doc.font('Helvetica-Bold').fontSize(13).fillColor(colors.teal)
-        .text(formatINR(payment.amount), totalsX + 12, finalSummaryY + 43, {
+      doc.font('Helvetica-Bold').fontSize(10).fillColor(colors.teal)
+        .text(formatINR(payment.amount), totalsX + 12, finalSummaryY + 21, {
           width: totalsWidth - 24,
           align: 'right',
+          lineBreak: false,
         });
-      if (Number(payment.unallocated_amount) > 0) {
-        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-          .text(`Unallocated Customer Advance: ${formatINR(payment.unallocated_amount)}`,
-            totalsX + 12, finalSummaryY + 61, { width: totalsWidth - 24, align: 'right' });
+      if (advanceText) {
+        doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+          .text(advanceText, totalsX + 12, finalSummaryY + 37, {
+            width: totalsWidth - 24,
+            align: 'right',
+            lineGap: 0,
+          });
       }
 
-      let footerY = finalSummaryY + summaryHeight + 16;
+      let footerY = finalSummaryY + summaryHeight + 8;
       if (payment.remarks) {
-        const remarksHeight = doc.font('Helvetica').fontSize(8).heightOfString(payment.remarks, {
-          width: width - 24,
+        const remarksText = String(payment.remarks);
+        const remarksHeight = doc.font('Helvetica').fontSize(7).heightOfString(remarksText, {
+          width: width - 45,
         });
-        if (footerY + remarksHeight + 12 > bottom - 68) {
-          doc.addPage();
-          footerY = 48;
+        if (footerY + Math.max(remarksHeight, 10) + 56 > bottom) {
+          failPdfLayout(
+            'The complete receipt voucher cannot fit legibly on one A4 page.',
+          );
         }
-        doc.font('Helvetica-Bold').fontSize(8).fillColor(colors.ink)
-          .text('Remarks:', left, footerY);
-        doc.font('Helvetica').fontSize(8).fillColor(colors.muted)
-          .text(payment.remarks, left + 45, footerY, { width: width - 45 });
-        footerY += Math.max(remarksHeight, 10) + 10;
+        doc.font('Helvetica-Bold').fontSize(7).fillColor(colors.ink)
+          .text('Remarks:', left, footerY, { lineBreak: false });
+        doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
+          .text(remarksText, left + 45, footerY, { width: width - 45, lineGap: 0 });
+        footerY += Math.max(remarksHeight, 10) + 7;
       }
 
-      if (footerY + 58 > bottom) {
-        doc.addPage();
-        footerY = 48;
+      if (footerY + 105 > bottom) {
+        failPdfLayout(
+          'The complete receipt voucher cannot fit legibly on one A4 page.',
+        );
       }
       doc.moveTo(left, footerY).lineTo(right, footerY).strokeColor(colors.border).lineWidth(1).stroke();
-      doc.font('Helvetica').fontSize(7.5).fillColor(colors.muted)
-        .text('This is a computer-generated official payment receipt voucher.', left, footerY + 12);
-      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
-        .text('Subject to Chennai jurisdiction.', left, footerY + 25);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(colors.teal)
-        .text('For DUROZEN TECHNOLOGIES PVT. LTD.', right - 205, footerY + 12, {
+      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(colors.teal)
+        .text('For DUROZEN TECHNOLOGIES PVT. LTD.', right - 205, footerY + 9, {
           width: 205,
           align: 'center',
+          lineBreak: false,
         });
-      doc.moveTo(right - 150, footerY + 48).lineTo(right - 55, footerY + 48)
+      doc.moveTo(right - 150, footerY + 35).lineTo(right - 55, footerY + 35)
         .strokeColor(colors.muted).lineWidth(0.6).stroke();
-      doc.font('Helvetica').fontSize(7).fillColor(colors.muted)
-        .text('Authorized Signatory', right - 150, footerY + 51, {
+      doc.font('Helvetica').fontSize(6.5).fillColor(colors.muted)
+        .text('Authorized Signatory', right - 150, footerY + 38, {
           width: 95,
           align: 'center',
+          lineBreak: false,
         });
+      const dividerWidth = 180;
+      const dividerY = footerY + 68;
+      doc
+        .moveTo((left + right - dividerWidth) / 2, dividerY)
+        .lineTo((left + right + dividerWidth) / 2, dividerY)
+        .strokeColor(colors.border)
+        .lineWidth(0.6)
+        .stroke();
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(8)
+        .fillColor(colors.muted)
+        .text('Thankyou For Your Business..', left, dividerY + 10, {
+          width,
+          align: 'center',
+          lineBreak: false,
+        });
+      CompanyPdfFooter.draw(doc, receiptBranding.pdfFooterText, dividerY + 28);
+      if (unexpectedPageAdded || doc.bufferedPageRange().count !== 1) {
+        reject(
+          new BadRequestException(
+            'The receipt voucher PDF must contain exactly one A4 page.',
+          ),
+        );
+        doc.end();
+        return;
+      }
       doc.end();
     });
 
@@ -1260,47 +1585,41 @@ return this.findById(payment.id);
       order: { due_date: 'ASC' },
     });
 
-    const now = new Date();
-    now.setHours(0, 0, 0, 0);
-    const nowMs = now.getTime();
+    const today = getBusinessDateInIndia();
 
     let current = 0;
     let days1_30 = 0;
     let days31_60 = 0;
     let days61_90 = 0;
     let above90 = 0;
+    let outstandingCents = 0;
+    let newReceivablesCents = 0;
 
     const customerMap = new Map<string, any>();
     const invoiceList: any[] = [];
 
     for (const inv of invoices) {
-      const dueDate = new Date(inv.due_date);
-      dueDate.setHours(0, 0, 0, 0);
-      const dueMs = dueDate.getTime();
       const bal = Number(inv.balance_due) || 0;
       if (bal <= 0) continue;
+      const balanceCents = Math.round(bal * 100);
+      outstandingCents += balanceCents;
+      if (NEW_INVOICE_NUMBER_PATTERN.test(inv.invoice_number || '')) {
+        newReceivablesCents += balanceCents;
+      }
 
-      let bucket = 'CURRENT';
-      let daysPast = 0;
+      const { ageing_bucket: bucket, days_overdue: daysPast } =
+        getDueDateAgeing(inv.due_date, today);
 
-      if (dueMs >= nowMs) {
+      if (bucket === 'CURRENT') {
         current += bal;
-        bucket = 'CURRENT';
+      } else if (bucket === 'DAYS_1_30') {
+        days1_30 += bal;
+      } else if (bucket === 'DAYS_31_60') {
+        days31_60 += bal;
+      } else if (bucket === 'DAYS_61_90') {
+        days61_90 += bal;
       } else {
-        daysPast = Math.floor((nowMs - dueMs) / (1000 * 60 * 60 * 24));
-        if (daysPast <= 30) {
-          days1_30 += bal;
-          bucket = 'DAYS_1_30';
-        } else if (daysPast <= 60) {
-          days31_60 += bal;
-          bucket = 'DAYS_31_60';
-        } else if (daysPast <= 90) {
-          days61_90 += bal;
-          bucket = 'DAYS_61_90';
-        } else {
-          above90 += bal;
-          bucket = 'ABOVE_90';
-        }
+        above90 += bal;
       }
 
       invoiceList.push({
@@ -1356,7 +1675,9 @@ return this.findById(payment.id);
       days31_60: Number(days31_60.toFixed(2)),
       days61_90: Number(days61_90.toFixed(2)),
       above90: Number(above90.toFixed(2)),
-      total_outstanding: Number((current + days1_30 + days31_60 + days61_90 + above90).toFixed(2)),
+      total_outstanding: Number((outstandingCents / 100).toFixed(2)),
+      new_receivables: Number((newReceivablesCents / 100).toFixed(2)),
+      existing_receivables: Number(((outstandingCents - newReceivablesCents) / 100).toFixed(2)),
       total_advances: Number(totalAdvances.toFixed(2)),
     };
 

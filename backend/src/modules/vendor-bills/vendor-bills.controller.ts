@@ -9,7 +9,9 @@ import {
   Post,
   Query,
   UseGuards,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 
 import { VendorBillsService } from './vendor-bills.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -79,6 +81,21 @@ export class VendorBillsController {
       message: 'Vendor bill summary retrieved successfully',
       data,
     };
+  }
+
+  @Get(':id/pdf')
+  async downloadPdf(
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const pdf =
+      await this.vendorBillsService.generatePurchaseBillPdf(id);
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${pdf.filename}"`,
+      'Content-Length': pdf.buffer.length,
+    });
+    res.end(pdf.buffer);
   }
 
   // GET SINGLE VENDOR BILL

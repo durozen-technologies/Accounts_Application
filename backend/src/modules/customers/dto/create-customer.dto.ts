@@ -8,9 +8,12 @@ import {
   IsEnum,
   MaxLength,
   Length,
+  IsArray,
+  ArrayNotEmpty,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { CustomerStatus } from '../../../shared/enums/customer-status.enum';
+import { BusinessRole } from '../../../shared/enums/business-role.enum';
 
 export class CreateCustomerDto {
   @IsString()
@@ -47,8 +50,8 @@ export class CreateCustomerDto {
   @IsString()
   @Transform(({ value }) => (value === '' ? undefined : value))
   @Length(15, 15, { message: 'GSTIN must be exactly 15 characters.' })
-  @Matches(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/i, {
-    message: 'GSTIN format is invalid.',
+  @Matches(/^[A-Z0-9]*$/i, {
+    message: 'GSTIN may contain only letters and numbers.',
   })
   gstin?: string;
 
@@ -86,4 +89,10 @@ export class CreateCustomerDto {
   @IsOptional()
   @IsString()
   customer_code?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayNotEmpty({ message: 'Select at least one business role.' })
+  @IsEnum(BusinessRole, { each: true })
+  business_roles?: BusinessRole[];
 }

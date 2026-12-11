@@ -54,6 +54,55 @@ function createService(overrides: any = {}) {
 }
 
 describe('PayablesService payment validation', () => {
+  it('groups outstanding bills by exact calendar-day ageing boundaries in India', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T00:00:00.000Z'));
+
+    const bills = [
+      { vendor_id: 'v1', due_date: '2026-12-10', balance_due: 100 },
+      { vendor_id: 'v2', due_date: '2026-12-11', balance_due: 50 },
+      { vendor_id: 'v3', due_date: '2026-12-09', balance_due: 10 },
+      { vendor_id: 'v4', due_date: '2026-11-10', balance_due: 20 },
+      { vendor_id: 'v5', due_date: '2026-11-09', balance_due: 30 },
+      { vendor_id: 'v6', due_date: '2026-10-11', balance_due: 40 },
+      { vendor_id: 'v7', due_date: '2026-10-10', balance_due: 50 },
+      { vendor_id: 'v8', due_date: '2026-09-11', balance_due: 60 },
+      { vendor_id: 'v9', due_date: '2026-09-10', balance_due: 70 },
+      { vendor_id: 'v10', due_date: '2026-12-10', balance_due: 0 },
+    ];
+    const queryBuilder = {
+      leftJoinAndSelect: vi.fn(() => queryBuilder),
+      where: vi.fn(() => queryBuilder),
+      getMany: vi.fn().mockResolvedValue(bills),
+    };
+    const service = new PayablesService(
+      {} as never,
+      {} as never,
+      { createQueryBuilder: vi.fn(() => queryBuilder) } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+
+    try {
+      await expect(service.getPayablesAgeing()).resolves.toMatchObject({
+        current: 150,
+        days_1_30: 30,
+        days_31_60: 70,
+        days_61_90: 110,
+        above_90: 70,
+        total_outstanding: 430,
+        bills_count: 9,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects non-finite payment amounts before opening a transaction', async () => {
     const transaction = vi.fn();
     const service = createService({

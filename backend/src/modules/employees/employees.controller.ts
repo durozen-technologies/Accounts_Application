@@ -43,6 +43,7 @@ export class EmployeesController {
     return {
       id: employee.id,
       employee_code: employee.employee_code,
+      employee_id: employee.employee_id,
       name: employee.name,
       department: employee.department,
       designation: employee.designation,

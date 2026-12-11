@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as bcrypt from 'bcrypt';
-import { UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { Role } from '../../shared/enums/role.enum';
 import { UserStatus } from '../../shared/enums/user-status.enum';
@@ -100,6 +103,95 @@ describe('AuthService credential validation', () => {
   });
 });
 
+describe('AuthService current password verification', () => {
+  it('returns HTTP 400 without changing the hash for an incorrect current password', async () => {
+    let storedPasswordHash = await bcrypt.hash('Admin@123', 4);
+    const user = {
+      id: 'ceo-id',
+      name: 'CEO Administrator',
+      email: 'admin@durozen.com',
+      role: Role.CEO,
+      status: UserStatus.ACTIVE,
+      get password_hash() {
+        return storedPasswordHash;
+      },
+    };
+    const updatePassword = vi.fn(
+      async (_userId: string, passwordHash: string) => {
+        storedPasswordHash = passwordHash;
+      },
+    );
+    const usersService = {
+      findByIdForAuthentication: vi.fn().mockResolvedValue(user),
+      findByEmailForAuthentication: vi.fn().mockResolvedValue(user),
+      updatePasswordAndIncrementTokenVersion: updatePassword,
+    };
+    const auditService = { log: vi.fn() };
+    const loginLockService = {
+      recordFailedLogin: vi.fn().mockResolvedValue({ locked: false }),
+      createLockedException: vi.fn(),
+      recordSuccessfulLogin: vi.fn(),
+    };
+    const sessionRepository = {
+      update: vi.fn().mockResolvedValue({ affected: 1 }),
+    };
+    const service = new AuthService(
+      usersService as any,
+      {} as any,
+      auditService as any,
+      {} as any,
+      {} as any,
+      loginLockService as any,
+      sessionRepository as any,
+    );
+
+    let error: unknown;
+    try {
+      await service.changePassword(
+        'ceo-id',
+        'Incorrect@123',
+        'NewAdmin@456',
+        '127.0.0.1',
+      );
+    } catch (caughtError: unknown) {
+      error = caughtError;
+    }
+
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect((error as BadRequestException).getStatus()).toBe(400);
+    expect((error as Error).message).toContain(
+      'Current password is incorrect. Please enter your correct current password.',
+    );
+    expect(updatePassword).not.toHaveBeenCalled();
+    expect(sessionRepository.update).not.toHaveBeenCalled();
+    expect(auditService.log).not.toHaveBeenCalled();
+    await expect(
+      bcrypt.compare('Admin@123', storedPasswordHash),
+    ).resolves.toBe(true);
+
+    await service.changePassword(
+      'ceo-id',
+      'Admin@123',
+      'NewAdmin@456',
+      '127.0.0.1',
+    );
+
+    expect(updatePassword).toHaveBeenCalledOnce();
+    await expect(
+      bcrypt.compare('NewAdmin@456', storedPasswordHash),
+    ).resolves.toBe(true);
+    await expect(
+      bcrypt.compare('Admin@123', storedPasswordHash),
+    ).resolves.toBe(false);
+    await expect(
+      service.validateUser('admin@durozen.com', 'Admin@123', '127.0.0.1'),
+    ).rejects.toThrow('Invalid email or password');
+    await expect(
+      service.validateUser('admin@durozen.com', 'NewAdmin@456', '127.0.0.1'),
+    ).resolves.toMatchObject({ id: 'ceo-id' });
+  });
+});
+
 describe('ReversalPermissionGuard', () => {
   it('allows CEO without loading page permissions and enforces ACCOUNTANT permissions safely', async () => {
     const { ReversalPermissionGuard } = await import('./guards/reversal-permission.guard');
@@ -149,6 +241,68 @@ describe('ReversalPermissionGuard', () => {
       } as any),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
+
+  it.each([
+    {
+      page: 'PAYABLES',
+      permissions: { PAYABLES: false, EXPENSES: false },
+      allowed: false,
+    },
+    {
+      page: 'EXPENSES',
+      permissions: { PAYABLES: false, EXPENSES: false },
+      allowed: false,
+    },
+    {
+      page: 'PAYABLES',
+      permissions: { PAYABLES: true, EXPENSES: false },
+      allowed: true,
+    },
+    {
+      page: 'EXPENSES',
+      permissions: { PAYABLES: false, EXPENSES: true },
+      allowed: true,
+    },
+    {
+      page: 'EXPENSES',
+      permissions: { PAYABLES: true, EXPENSES: true },
+      allowed: true,
+    },
+  ])(
+    'enforces independent $page reversal permissions',
+    async ({ page, permissions, allowed }) => {
+      const { ReversalPermissionGuard } = await import('./guards/reversal-permission.guard');
+      const { ReversalPage } = await import('../../shared/enums/reversal-page.enum');
+      const reflector = {
+        getAllAndOverride: vi.fn(() =>
+          page === 'PAYABLES'
+            ? ReversalPage.PAYABLES
+            : ReversalPage.EXPENSES,
+        ),
+      };
+      const guard = new ReversalPermissionGuard(reflector as any, {
+        isInitialized: true,
+        query: vi.fn(async () => [{ reversal_page_permissions: permissions }]),
+      } as any);
+      const context = {
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: { id: 'accountant-id', role: Role.ACCOUNTANT },
+          }),
+        }),
+        getHandler: () => ({}),
+        getClass: () => ({}),
+      } as any;
+
+      if (allowed) {
+        await expect(guard.canActivate(context)).resolves.toBe(true);
+      } else {
+        await expect(guard.canActivate(context)).rejects.toMatchObject({
+          status: 403,
+        });
+      }
+    },
+  );
 
   it('allows and denies Employee Payroll reversal from the persisted permission value', async () => {
     const { ReversalPermissionGuard } = await import('./guards/reversal-permission.guard');
