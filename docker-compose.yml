@@ -42,6 +42,9 @@ services:
       FRONTEND_URL: ${FRONTEND_URL:?FRONTEND_URL must be set to your frontend domain}
       ENABLE_AUTOMATIC_FY_CLOSING: ${ENABLE_AUTOMATIC_FY_CLOSING:-false}
       TRUST_PROXY: ${TRUST_PROXY:-false}
+      SUPERADMIN_NAME: ${SUPERADMIN_NAME:-Founder}
+      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-founder@durozen.in}
+      SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:-}
     expose:
       - "4000"
     volumes:
